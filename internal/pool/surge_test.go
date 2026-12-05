@@ -703,28 +703,6 @@ func TestEachTiersWorkGoesToTheFirstChoiceThatCouldPlaceIt(t *testing.T) {
 	}
 }
 
-// WORK NO CHOICE COULD PLACE IS SAID ONCE, as it begins and as it ends, not every step: a
-// tier the deployment's own hosts run may wait beside the pool for hours.
-func TestWorkNoChoiceCouldPlaceIsSaidOnce(t *testing.T) {
-	t.Parallel()
-	var logs bytes.Buffer
-	wide := firecrackerTier("wide")
-	wide.VCPU, wide.Memory = 64, 256*config.GiB
-	r := newRig(t, Policy{Max: 20, Choices: []Choice{sizedChoice()}}, wide)
-	r.pool.log = slog.New(slog.NewTextHandler(&logs, nil))
-	r.reportShort("wide", jobs(4))
-	step(t, r)
-	step(t, r)
-	if got := strings.Count(logs.String(), "no choice's host could place"); got != 1 {
-		t.Fatalf("said %d times over two steps, want once:\n%s", got, logs.String())
-	}
-	r.reportQuiet("wide", 0)
-	step(t, r)
-	if got := strings.Count(logs.String(), "no choice's host could place"); got != 2 || !strings.Contains(logs.String(), "waiting=false") {
-		t.Fatalf("its end was not said once:\n%s", logs.String())
-	}
-}
-
 // A DEMAND READ THAT FAILED FOR ONE TIER GROWS FOR NONE, whatever the tiers that could be
 // read say: the floor is kept and nothing more ordered.
 func TestADemandReadThatFailedForOneTierGrowsForNone(t *testing.T) {
@@ -789,5 +767,216 @@ func TestTheCeilingsMemoryIsSharedByTheTiers(t *testing.T) {
 	step(t, r)
 	if got := len(r.first.requests()); got != 2 {
 		t.Fatalf("two tiers of eight under a ceiling of 80 GiB: ordered %d hosts, want 2 (five jobs)", got)
+	}
+}
+
+// smallAndBig are two choices of different sizes: a nested type offering 3 vCPU and 10
+// GiB of its 4 and 16, and a 16-vCPU, 64-GiB host from the second source.
+func smallAndBig() (Choice, Choice) {
+	return Choice{Source: "first", Shape: "z1d.metal", VCPU: 3, Memory: 10 * config.GiB,
+			WholeVCPU: 4, WholeMemory: 16 * config.GiB},
+		Choice{Source: "second", Shape: "s2.c2.small", Location: "PHX", VCPU: 16, Memory: 64 * config.GiB}
+}
+
+// shapedAs is a Firecracker tier of a shape.
+func shapedAs(label string, vcpu int, memory config.ByteSize) config.Tier {
+	t := firecrackerTier(label)
+	t.VCPU, t.Memory = vcpu, memory
+
+	return t
+}
+
+// reportShortAnswered sets a tier's report as short of hosts with its count in hand and
+// its poll answered now, so it is work waiting that is known, not could-not-tell.
+func (r *rig) reportShortAnswered(label string, unstarted int) {
+	r.ledger.mu.Lock()
+	defer r.ledger.mu.Unlock()
+	now := r.now.UTC().Format(time.RFC3339Nano)
+	r.ledger.reports[label] = alloc.TierCapacity{ObservedAt: now, Listener: alloc.ListenerCapacity{
+		HostShortage: true, Unstarted: &unstarted, AnsweredAt: now,
+	}}
+}
+
+// A HOST COMING TAKES FROM ITS OWN CHOICE'S PART: bigger hosts on their way for the wide
+// work are not credited with the narrow work small hosts that joined were ordered for, so
+// nothing more is ordered while both are coming.
+func TestAHostComingTakesFromItsOwnChoicesPart(t *testing.T) {
+	t.Parallel()
+	small, big := smallAndBig()
+	r := newRig(t, Policy{Max: 20, Choices: []Choice{small, big}}, shapedAs("narrow", 2, 8*config.GiB),
+		shapedAs("wide", 8, 32*config.GiB))
+	r.reportShort("narrow", jobs(3))
+	r.reportShort("wide", jobs(4))
+	step(t, r)
+	if first, second := len(r.first.requests()), len(r.second.requests()); first != 3 || second != 2 {
+		t.Fatalf("the first step ordered %d small and %d big, want 3 and 2", first, second)
+	}
+	for _, req := range r.first.requests() {
+		r.joinPlaced(req.Order)
+	}
+	step(t, r)
+	if first, second := len(r.first.requests()), len(r.second.requests()); first != 3 || second != 2 {
+		t.Fatalf("with the small hosts settling and the big ones on their way: %d small and %d big in all, "+
+			"want 3 and 2", first, second)
+	}
+}
+
+// ONE HOST FOR EACH PART BEFORE MORE FOR ANY: a surge that would fill the maximum with one
+// choice's hosts leaves room for the part only a later choice could place.
+func TestEachPartGetsAHostBeforeAnyGetsMore(t *testing.T) {
+	t.Parallel()
+	small, big := smallAndBig()
+	r := newRig(t, Policy{Max: 3, Choices: []Choice{small, big}}, shapedAs("narrow", 2, 8*config.GiB),
+		shapedAs("wide", 8, 32*config.GiB))
+	r.reportShort("narrow", jobs(4))
+	r.reportShort("wide", jobs(1))
+	step(t, r)
+	if first, second := len(r.first.requests()), len(r.second.requests()); first != 2 || second != 1 {
+		t.Fatalf("a maximum of three: ordered %d small and %d big, want 2 and 1", first, second)
+	}
+}
+
+// AN ANSWER NOT KNOWN ENDS THE STEP'S ORDERS, every part's: the next choice is not ordered
+// from in the same step, since the unknown order may hold a host already.
+func TestAnAnswerNotKnownEndsEveryPartsOrders(t *testing.T) {
+	t.Parallel()
+	small, big := smallAndBig()
+	r := newRig(t, Policy{Max: 20, Choices: []Choice{small, big}}, shapedAs("narrow", 2, 8*config.GiB),
+		shapedAs("wide", 8, 32*config.GiB))
+	r.first.answer = func(hostsource.Request) (hostsource.Host, error) {
+		return hostsource.Host{}, errors.New("the connection was reset")
+	}
+	r.reportShort("narrow", jobs(3))
+	r.reportShort("wide", jobs(4))
+	step(t, r)
+	if second := len(r.second.requests()); second != 0 {
+		t.Fatalf("an answer not known from the first choice, then %d orders of the second in the same step", second)
+	}
+}
+
+// EACH PART WHOSE NEED CANNOT BE TOLD GETS ITS OWN HOST, one at a time while none is
+// coming for it, and a host coming for one part of a size billet does not know stops no
+// other part's count.
+func TestEachUntoldPartGrowsOnItsOwn(t *testing.T) {
+	t.Parallel()
+	smallMetal := Choice{Source: "first", Shape: "z1d.metal", WholeVCPU: 8, WholeMemory: 32 * config.GiB}
+	bigMetal := Choice{Source: "second", Shape: "s2.c2.small", Location: "PHX", WholeVCPU: 48, WholeMemory: 384 * config.GiB}
+	r := newRig(t, Policy{Max: 20, Choices: []Choice{smallMetal, bigMetal}}, shapedTier("narrow"),
+		shapedAs("wide", 16, 64*config.GiB))
+	r.reportShort("narrow", jobs(8))
+	r.reportShort("wide", jobs(8))
+	step(t, r)
+	if first, second := len(r.first.requests()), len(r.second.requests()); first != 1 || second != 1 {
+		t.Fatalf("two unsized parts: ordered %d and %d, want one each", first, second)
+	}
+	// An unsized big host on its way for the wide work leaves the sized narrow work counted.
+	sized := Choice{Source: "first", Shape: "z1d.metal", VCPU: 16, Memory: 64 * config.GiB}
+	r = newRig(t, Policy{Max: 20, Choices: []Choice{sized, bigMetal}}, shapedTier("narrow"),
+		shapedAs("wide", 32, 128*config.GiB))
+	r.ledger.orders = append(r.ledger.orders, alloc.PoolOrder{
+		ID: "o-big", Source: "second", Scope: "second:acct", Shape: "s2.c2.small", Location: "PHX",
+		Arch: config.ArchX64, State: alloc.PoolPlaced, HostID: "host-big", FirstAttempt: r.now, Updated: r.now,
+	})
+	r.reportShort("narrow", jobs(8))
+	r.reportShort("wide", jobs(1))
+	step(t, r)
+	if first, second := len(r.first.requests()), len(r.second.requests()); first != 2 || second != 0 {
+		t.Fatalf("an unsized host coming for the wide work: ordered %d sized and %d unsized, want 2 and 0",
+			first, second)
+	}
+}
+
+// EVERY CHOICE REFUSED IS SAID ONCE A STEP, and only when something waits to be ordered.
+func TestEveryChoiceRefusedIsSaidOnceAStep(t *testing.T) {
+	t.Parallel()
+	var logs bytes.Buffer
+	r := newRig(t, Policy{Floor: 2, Max: 4, Choices: []Choice{sizedChoice()}}, shapedTier("t"))
+	r.pool.log = slog.New(slog.NewTextHandler(&logs, nil))
+	r.ledger.orders = append(r.ledger.orders, alloc.PoolOrder{
+		ID: "o-refused", Source: "first", Scope: "first:us-west-2", Shape: "z1d.metal", Arch: config.ArchX64,
+		State: alloc.PoolRefused, FirstAttempt: r.now, Updated: r.now,
+	})
+	r.reportShort("t", jobs(8))
+	step(t, r)
+	if got := strings.Count(logs.String(), "every choice for this architecture was refused recently"); got != 1 {
+		t.Fatalf("said %d times in one step, want once:\n%s", got, logs.String())
+	}
+}
+
+// A HOST NOTHING WAITING COULD USE IS RELEASED, though work waits that only another
+// choice's host could place; work it could place keeps it.
+func TestAnIdleHostNothingWaitingCouldUseIsReleased(t *testing.T) {
+	t.Parallel()
+	small, big := smallAndBig()
+	for name, c := range map[string]struct {
+		vcpu   int
+		memory config.ByteSize
+		want   int
+	}{
+		"only the big choice could place it": {8, 32 * config.GiB, 1},
+		"the small host could place it":      {2, 8 * config.GiB, 0},
+		"no choice could place it":           {64, 256 * config.GiB, 1},
+	} {
+		r := shrinkRig(t, Policy{Max: 4, Choices: []Choice{small, big}}, map[string]time.Duration{"o-a": time.Hour})
+		r.pool.cfg.Tiers = append(r.pool.cfg.Tiers, shapedAs("waiting", c.vcpu, c.memory))
+		r.reportShortAnswered("waiting", 1)
+		step(t, r)
+		if got := len(asked(r)); got != c.want {
+			t.Errorf("%s: asked the release of %d idle small hosts, want %d", name, got, c.want)
+		}
+	}
+}
+
+// A PART WITH NOTHING COMING FOR IT GROWS, whatever is coming for another: an unsized
+// host on its way for the narrow work does not hold the wide work back.
+func TestAPartWithNothingComingForItGrows(t *testing.T) {
+	t.Parallel()
+	smallMetal := Choice{Source: "first", Shape: "z1d.metal", WholeVCPU: 8, WholeMemory: 32 * config.GiB}
+	bigMetal := Choice{Source: "second", Shape: "s2.c2.small", Location: "PHX", WholeVCPU: 48, WholeMemory: 384 * config.GiB}
+	r := newRig(t, Policy{Max: 20, Choices: []Choice{smallMetal, bigMetal}}, shapedTier("narrow"),
+		shapedAs("wide", 16, 64*config.GiB))
+	r.ledger.orders = append(r.ledger.orders, alloc.PoolOrder{
+		ID: "o-small", Source: "first", Scope: "first:us-west-2", Shape: "z1d.metal", Arch: config.ArchX64,
+		State: alloc.PoolPlaced, HostID: "host-small", FirstAttempt: r.now, Updated: r.now,
+	})
+	r.reportShort("narrow", jobs(8))
+	r.reportShort("wide", jobs(8))
+	step(t, r)
+	if first, second := len(r.first.requests()), len(r.second.requests()); first != 0 || second != 1 {
+		t.Fatalf("a small host coming for the narrow work: ordered %d small and %d big, want 0 and 1", first, second)
+	}
+}
+
+// EVERY CHOICE REFUSED IS NOT SAID when nothing waits to be ordered: work the ceiling left
+// nothing to buy for is none.
+func TestEveryChoiceRefusedIsNotSaidWithNothingToOrder(t *testing.T) {
+	t.Parallel()
+	var logs bytes.Buffer
+	r := newRig(t, Policy{Max: 4, Choices: []Choice{sizedChoice()}}, shapedTier("t"))
+	r.pool.log = slog.New(slog.NewTextHandler(&logs, nil))
+	r.pool.cfg.CeilingVCPU, r.pool.cfg.CeilingMemory = 2, 1024*config.GiB
+	r.ledger.orders = append(r.ledger.orders, alloc.PoolOrder{
+		ID: "o-refused", Source: "first", Scope: "first:us-west-2", Shape: "z1d.metal", Arch: config.ArchX64,
+		State: alloc.PoolRefused, FirstAttempt: r.now, Updated: r.now,
+	})
+	r.reportShort("t", jobs(8))
+	step(t, r)
+	if strings.Contains(logs.String(), "refused recently") {
+		t.Fatalf("a step with nothing it could buy for warned of refusals:\n%s", logs.String())
+	}
+}
+
+// A TIER NO CHOICE COULD PLACE SPENDS NONE OF THE CEILING, which a tier the pool could
+// serve then has whole.
+func TestATierNoChoiceCouldPlaceSpendsNoneOfTheCeiling(t *testing.T) {
+	t.Parallel()
+	r := newRig(t, Policy{Max: 20, Choices: []Choice{sizedChoice()}}, shapedAs("wide", 64, 256*config.GiB),
+		shapedTier("narrow"))
+	r.pool.cfg.CeilingVCPU, r.pool.cfg.CeilingMemory = 64, 1024*config.GiB
+	r.reportShort("wide", jobs(1))
+	r.reportShort("narrow", jobs(8))
+	step(t, r)
+	if got := len(r.first.requests()); got != 2 {
+		t.Fatalf("a 64-vCPU tier no choice holds beside eight 4-vCPU jobs, under 64 vCPU: ordered %d, want 2", got)
 	}
 }
