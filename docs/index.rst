@@ -95,7 +95,7 @@ billet
 
 **Fast GitHub Actions runners on machines you own, with the cloud as fallback and caches beside the jobs.**
 
-billet runs your GitHub Actions jobs on machines you control: a Linux server, a Mac mini or bare metal you rent, with your own AWS account taking what they cannot. On Firecracker, tart and EC2 each job runs in a fresh VM, on Firecracker hosts and EC2 its caches are served from storage at the same site, and one ``runs-on`` label fills your machines first and spills the rest to EC2. It is open source and one static binary, and nothing is hosted: the control plane talks to GitHub over an outbound long-poll, so GitHub never connects to you, and a single-box deployment accepts no connection from outside the machine.
+billet runs your GitHub Actions jobs on machines you control: a Linux server, a Mac mini, or bare metal or a cloud host you rent, with your own AWS account taking what they cannot. On Firecracker, tart and EC2 each job runs in a fresh VM, on Firecracker hosts and EC2 its caches are served from storage at the same site, and one ``runs-on`` label fills your machines first and spills the rest to EC2. It is open source and one static binary, and nothing is hosted: the control plane talks to GitHub over an outbound long-poll, so GitHub never connects to you, and a single-box deployment accepts no connection from outside the machine.
 
 .. code-block:: bash
 

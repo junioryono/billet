@@ -13,6 +13,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/junioryono/billet/internal/app"
 	"github.com/junioryono/billet/internal/cli"
 	"github.com/junioryono/billet/internal/config"
 	"github.com/junioryono/billet/internal/deploymentid"
@@ -758,6 +759,14 @@ func Init(ctx context.Context, env cli.Env, args []string) error {
 		}
 
 		params.VCPU, params.Memory = vcpu, memory
+		// A FIRECRACKER HOST OF A PROBED EC2 TYPE IS GIVEN WHAT ITS HOST WAS MEASURED TO
+		// HOLD (#1030), in place of the nominal headroom, so the node's config, its own
+		// detection and the pool's sizing say the same of it.
+		// Only when measured here: a declared size is another host's, or one the operator
+		// chose, and this machine's type says nothing of it.
+		if measured {
+			params.HostType = app.ProbedHostType(kind, readHostType)
+		}
 		report = func() {
 			source := "you declared  "
 			if measured {
@@ -765,8 +774,13 @@ func Init(ctx context.Context, env cli.Env, args []string) error {
 			}
 
 			fmt.Fprintf(notes, "  %s  %d vCPU, %s\n", source, vcpu, memory.Approx())
-			fmt.Fprintf(notes, "  billet ceiling  %d vCPU, %s (the rest is left for the host)\n",
-				initconfig.CeilingVCPU(vcpu), initconfig.CeilingMemory(memory).Approx())
+			ceilVCPU, ceilMemory := params.Ceiling()
+			left := "the rest is left for the host"
+			if params.HostType.Name != "" {
+				left = "the rest is what a " + params.HostType.Name + "'s host was measured to hold, " +
+					config.HostTypesRecord
+			}
+			fmt.Fprintf(notes, "  billet ceiling  %d vCPU, %s (%s)\n", ceilVCPU, ceilMemory.Approx(), left)
 		}
 	}
 

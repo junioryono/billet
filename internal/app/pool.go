@@ -23,6 +23,29 @@ import (
 	"github.com/junioryono/billet/internal/wirecert"
 )
 
+// poolPolicies is each architecture's floor, maximum and choices, each choice carrying
+// what a host of it offers, measured (config.HostType.Offers), so a surge is ordered at
+// once (#1030); a size billet never measured stays zero, and grows the pool one at a time.
+func poolPolicies(pc *config.PoolConfig) map[config.Arch]pool.Policy {
+	archs := make(map[config.Arch]pool.Policy, len(pc.Architectures))
+	for arch, pa := range pc.Architectures {
+		choices := make([]pool.Choice, 0, len(pa.Order))
+		for _, c := range pa.Order {
+			choice := pool.Choice{Source: c.Source, Shape: c.Shape, Location: c.Location}
+			if host, ok := pc.ChoiceHost(c); ok {
+				choice.VCPU, choice.Memory = host.Offers()
+			}
+			if t, ok := pc.ChoiceType(c); ok {
+				choice.WholeVCPU, choice.WholeMemory = t.VCPU, t.Memory
+			}
+			choices = append(choices, choice)
+		}
+		archs[arch] = pool.Policy{Floor: pa.Floor, Max: pa.Max, Choices: choices}
+	}
+
+	return archs
+}
+
 // maxBootPayload is EC2's user-data limit, which bounds every source's boot.
 const maxBootPayload = 16384
 
@@ -47,27 +70,33 @@ func NewPool(cfg *config.Config, ledger *alloc.Allocator, deployment string, log
 	if _, err := PoolBoot(cfg, string(prelude), "SHA256:"+strings.Repeat("a", 64), "p000000000000", tokenStandIn); err != nil {
 		return nil, 0, err
 	}
-	archs := make(map[config.Arch]pool.Policy, len(pc.Architectures))
-	for arch, pa := range pc.Architectures {
-		choices := make([]pool.Choice, 0, len(pa.Order))
-		for _, c := range pa.Order {
-			choices = append(choices, pool.Choice{Source: c.Source, Shape: c.Shape, Location: c.Location})
-		}
-		archs[arch] = pool.Policy{Floor: pa.Floor, Max: pa.Max, Choices: choices}
-	}
-	p, err := pool.New(ledger, pool.Config{
-		Archs:          archs,
-		Sources:        sources,
-		RefusalBackoff: pc.PoolRefusalBackoff(),
-		IdleAfter:      idleAfter(pc),
-		Tiers:          cfg.Tiers,
-		Boot:           poolBootFor(cfg, string(prelude)),
-	}, pool.WithLogger(log))
+	terms := poolTerms(cfg)
+	terms.Sources, terms.Boot = sources, poolBootFor(cfg, string(prelude))
+	p, err := pool.New(ledger, terms, pool.WithLogger(log))
 	if err != nil {
 		return nil, 0, err
 	}
 
 	return p, pc.PoolInterval(), nil
+}
+
+// poolTerms is what the pool is told of the deployment, but for its sources and its
+// boot: each architecture's choices with what their hosts offer, the tiers whose
+// shortage is its demand, the site its hosts join at, and the ceiling no surge is sized
+// past.
+func poolTerms(cfg *config.Config) pool.Config {
+	pc := cfg.Server.Pool
+	site, _ := pc.SiteStore()
+
+	return pool.Config{
+		Archs:          poolPolicies(pc),
+		RefusalBackoff: pc.PoolRefusalBackoff(),
+		IdleAfter:      idleAfter(pc),
+		Tiers:          cfg.Tiers,
+		Site:           site,
+		CeilingVCPU:    cfg.Server.MaxVCPU,
+		CeilingMemory:  cfg.Server.MaxMemory,
+	}
 }
 
 // idleAfter is how long a joined host holds nothing before the pool asks for its
@@ -154,7 +183,10 @@ func poolSources(pc *config.PoolConfig, deployment string) (map[string]hostsourc
 		}
 		shapes := make([]awsmetal.Shape, 0, len(m.Shapes))
 		for _, s := range m.Shapes {
-			shapes = append(shapes, awsmetal.Shape{Type: s.Type, Arch: s.Arch, Image: m.Images[s.Arch]})
+			// A NESTED TYPE ASKS FOR NESTED VIRTUALISATION AT ITS LAUNCH, and only one the
+			// config's validation accepted, on a dated probe, reaches here.
+			_, nested := config.ProbedNestedType(s.Type)
+			shapes = append(shapes, awsmetal.Shape{Type: s.Type, Arch: s.Arch, Image: m.Images[s.Arch], Nested: nested})
 		}
 		region := m.Region
 		account := func(ctx context.Context) (string, error) {

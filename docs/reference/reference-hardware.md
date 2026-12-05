@@ -6,6 +6,8 @@ There are two, because the two backends need different machines and neither can 
 
 Nothing here is a minimum. A laptop running the `docker` provider is a valid billet deployment; so is a single EC2 spot instance.
 
+The Firecracker host need not be owned. On AWS it can be a `.metal` instance, or an Intel type launched with nested virtualisation, which gives a virtual machine `/dev/kvm`. The types billet has probed, what each one's host holds for itself, and what a CI job and a browser session measured on one against the same CPU on metal are in [the pool hosts record](records/bare-metal-hosts.md#nested-virtualisation-types-a-probe-proved). [A Linux Firecracker host](../deploying/linux-firecracker-host.md#bare-metal-or-a-nested-type) says how to choose. The rest of this page is the owned reference host.
+
 ## The reference host
 
 | | |

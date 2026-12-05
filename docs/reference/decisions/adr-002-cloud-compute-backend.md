@@ -21,7 +21,9 @@ What it has to run is a **GitHub Actions job**, and that is a stronger requireme
 | EKS / Kubernetes | **Disqualified by an earlier decision.** That is actions-runner-controller, and billet exists because ARC does not track individual jobs and Kubernetes absorbs the scheduling billet wants to own. See `docs/reference/upstream-references.md`. |
 | AWS Batch, or an Auto Scaling Group | **Wrong layer.** Both maintain a *count*. billet places a *specific lease on a specific host* and needs the instance id back synchronously, which is also why ADR-001 rejected an ASG for the control plane. |
 
-**Firecracker is not available on EC2 outside `.metal` instances**, so on AWS the instance itself is the isolation boundary rather than a microVM inside it. That is why `provider.ProviderEC2`'s own documentation says so, and why this backend may accept `TrustUntrusted` at all.
+**An `ec2` job instance runs its job directly, with no microVM inside it**, so on AWS the instance itself is the isolation boundary. That is why this backend may accept `TrustUntrusted` at all.
+
+**Amended 2026-12-05 (#1030):** this record first said Firecracker was not available on EC2 outside `.metal` instances. Since February 2026 EC2 offers nested virtualisation on virtual Intel types (C, M and R 7i and 8i and their `d` and `flex` variants, X8i, I7i and I7ie), enabled per instance at launch (`CpuOptions.NestedVirtualization`). billet measured Firecracker running on several of them, so a Firecracker host on AWS may now be one of those types, a probed one in the pool ([ADR-030](adr-030-rented-bare-metal-pool.md)'s amendment), as well as a `.metal` one. Nothing here changes: an `ec2` node still launches one plain instance per job, because a host per job is the boundary this backend offers, and a nested host is a Firecracker node, not this backend.
 
 ## Why billet signs its own requests
 
