@@ -616,6 +616,27 @@ func TestAnOlderPlanesOpenStartIsRefusedWhatAWorkspaceIs(t *testing.T) {
 	}
 }
 
+// A START WHOSE NETWORK NAMES NO DENY LIST RUNS AS A FULL WORKSPACE'S EGRESS REFUSING NONE
+// (#1469): the configuration's default, which is no reason to start nothing.
+func TestAStartNamingNoDenyListIsAFullWorkspaceRefusingNone(t *testing.T) {
+	t.Parallel()
+
+	host := newBrowsingHost(t, &fakeEngine{})
+	r := browsingRunner(t, host)
+
+	cmd := aBrowserLaunch(t)
+	cmd.Network.Deny = nil
+
+	res := r.WorkspaceCommand(t.Context(), nodeapi.CommandBrowserLaunch, cmd, false)
+	if !res.OK || len(host.launched) != 1 {
+		t.Fatalf("the launch answered %+v (%s) after %d launches", res.Workspace, res.Error, len(host.launched))
+	}
+
+	if egress := host.launched[0].Egress; !egress.IsPublic() || len(egress.Deny()) != 0 {
+		t.Errorf("the start's egress is %+v, want a full workspace's with no deny list", egress)
+	}
+}
+
 // A BROWSER LAUNCH THAT CANNOT BE WHAT IT SAYS STARTS NOTHING: no session, an identity the
 // engine would refuse, egress said open beside a network or neither, a network that is a
 // list or names a preview port, a deny list that does not read, or no golden; each refused

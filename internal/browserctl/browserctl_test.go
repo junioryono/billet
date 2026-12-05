@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"slices"
 	"strings"
 	"sync"
@@ -41,6 +42,8 @@ type fakeWire struct {
 	nodes   []string
 	answer  map[nodeapi.CommandKind]func(nodeapi.WorkspaceCommand) nodeapi.CommandResult
 	offline bool
+	// wire, when set, is the wire every host's process speaks; nodeapi.Version otherwise.
+	wire int
 	// held is the hosts whose commands wait until their channel closes.
 	held map[string]chan struct{}
 }
@@ -53,7 +56,12 @@ func (w *fakeWire) WorkspaceTargetOf(name string) (nodeplane.WorkspaceTarget, bo
 		return nodeplane.WorkspaceTarget{}, false
 	}
 
-	return nodeplane.WorkspaceTarget{Node: name, Incarnation: holder, Wire: nodeapi.Version,
+	wire := nodeapi.Version
+	if w.wire != 0 {
+		wire = w.wire
+	}
+
+	return nodeplane.WorkspaceTarget{Node: name, Incarnation: holder, Wire: wire,
 		Provider: config.ProviderFirecracker}, true
 }
 
@@ -549,7 +557,7 @@ func TestAStartRecordedRunningIsAskedForItsAnswerAgain(t *testing.T) {
 
 	again, fence, ok := h.wire.lastOf(nodeapi.CommandBrowserLaunch)
 	if !ok || again.Browser == nil || again.Browser.Identity != s.Asked || again.Compute != s.ComputeID ||
-		fence.Provider != config.ProviderFirecracker {
+		fence.Provider != config.ProviderFirecracker || fence.MinWire != nodeapi.VersionBrowserPublic {
 		t.Errorf("the start asked again sent %+v fenced %+v, want the session's own identity, its compute and "+
 			"its backend", again.Browser, fence)
 	}
@@ -617,6 +625,41 @@ func TestAnIdentityIsCheckedBeforeAnythingIsRecorded(t *testing.T) {
 	if _, err := unconfigured.Start(t.Context(), StartRequest{ApplicationID: h.app.ID}); !errors.Is(err,
 		ErrNotConfigured) {
 		t.Errorf("a start of an unconfigured plane = %v, want ErrNotConfigured", err)
+	}
+}
+
+// A HOST WHOSE PROCESS IS BELOW THE START'S WIRE IS ASKED NOTHING FOR IT (#1469): a session
+// placed there before the plane's upgrade is fetched no golden and sent no start, and waits
+// charged for its start_timeout.
+func TestAHostBelowTheStartsWireIsAskedNothing(t *testing.T) {
+	t.Parallel()
+
+	h := newHarness(t)
+
+	s, err := h.c.Start(t.Context(), StartRequest{ApplicationID: h.app.ID})
+	if err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+
+	h.wire.mu.Lock()
+	h.wire.wire = nodeapi.VersionBrowserPublic - 1
+	h.wire.mu.Unlock()
+
+	if err := h.passed(t); err == nil || !strings.Contains(err.Error(), fmt.Sprintf("runs node wire %d, and its "+
+		"start needs %d", nodeapi.VersionBrowserPublic-1, nodeapi.VersionBrowserPublic)) {
+		t.Errorf("a pass over a host below the start's wire = %v, want it said", err)
+	}
+
+	h.wire.mu.Lock()
+	asked := len(h.wire.bodies)
+	h.wire.mu.Unlock()
+
+	if asked != 0 {
+		t.Errorf("a host below the start's wire was asked %d commands", asked)
+	}
+
+	if got := h.session(t, s.ID); got.State != browser.StateStarting {
+		t.Errorf("its session reads %s, want starting", got.State)
 	}
 }
 

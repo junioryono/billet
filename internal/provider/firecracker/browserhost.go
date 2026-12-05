@@ -134,6 +134,33 @@ func (p *Provider) launchBrowserOnce(
 		}
 	}
 
+	// A FORK WHOSE EGRESS IS NOT THE FULL WORKSPACE'S ITS START ASKS IS ENDED AND RESTORED AFRESH
+	// (#1469): one an older node process started open is refused nothing of its own, and one
+	// started with another deny list refuses another; a start asked again by a plane that holds
+	// sessions to wire 87 is answered by neither. This process serves its rules so or it does not;
+	// could-not-tell ends it too, and its session, never recorded running, loses nothing by a fresh
+	// fork.
+	if spec.Egress.IsPublic() && (p.egress == nil || !p.egress.ServesPublic(spec.Name, spec.Egress.Deny())) {
+		if err := p.destroyGuarded(context.WithoutCancel(ctx), spec.Name, func(j jail) error {
+			res, err := resourcesOf(j)
+			if err != nil {
+				return err
+			}
+
+			if !sessionsFork(res, session) {
+				return errNotThisSession
+			}
+
+			return nil
+		}); err != nil {
+			return nil, fmt.Errorf("firecracker: %s runs without a full workspace's egress, and could not be ended: %w",
+				spec.Name, err)
+		}
+
+		return nil, fmt.Errorf("firecracker: %s ran without a full workspace's egress, and was ended: %w", spec.Name,
+			errEndedAfresh)
+	}
+
 	if err := p.finishBrowser(ctx, spec.Name, session); err != nil {
 		if !errors.Is(err, errNeverReleased) && !errors.Is(err, errNeverProved) {
 			return nil, err

@@ -341,8 +341,8 @@ func (p *Plane) WorkspaceCommand(
 }
 
 // checkBrowserStart refuses, before anything is queued, a browser session's launch that
-// names no session or no identity, or whose egress is not said open with no network, and
-// a browser start on any other command (#1022).
+// names no session or no identity, or whose network is not every public destination and
+// nothing else (#1469), and a browser start on any other command (#1022).
 func checkBrowserStart(kind nodeapi.CommandKind, body nodeapi.WorkspaceCommand) error {
 	// A SAVE NAMES ITS SESSION AND NOTHING A START SAYS: it stops the browser that runs,
 	// whatever it was started with.
@@ -352,7 +352,7 @@ func checkBrowserStart(kind nodeapi.CommandKind, body nodeapi.WorkspaceCommand) 
 			return fmt.Errorf("nodeplane: a %s names its session and its compute by their ids", kind)
 		case b.SaveWithin < 0:
 			return fmt.Errorf("nodeplane: a %s's bound is no time left", kind)
-		case b.Identity != "" || b.Learn || b.Open || b.Profile != nil:
+		case b.Identity != "" || b.Learn || b.Open || b.Profile != nil || body.Network != nil:
 			return fmt.Errorf("nodeplane: a %s names its session and its launch alone", kind)
 		}
 

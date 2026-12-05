@@ -5,6 +5,7 @@ import (
 	"errors"
 	"log/slog"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -165,7 +166,8 @@ func TestABrowserLaunchGoesOnlyToANodeThatKnowsOne(t *testing.T) {
 	cmd, took, err := p.Poll(t.Context(), "n1", "current")
 	if err != nil || !took || cmd.Kind != nodeapi.CommandBrowserLaunch || cmd.Workspace == nil ||
 		cmd.Workspace.Browser == nil || cmd.Workspace.Browser.Session != aSession || !cmd.Workspace.Browser.Learn ||
-		cmd.Workspace.Network == nil || !cmd.Workspace.Network.Public {
+		cmd.Workspace.Network == nil || !cmd.Workspace.Network.Public ||
+		!slices.Equal(cmd.Workspace.Network.Deny, aBrowserStart().Network.Deny) {
 		t.Fatalf("a process at the browser sessions' wire polled %+v, %t, %v, want the launch with its start", cmd,
 			took, err)
 	}

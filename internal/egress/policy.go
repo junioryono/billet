@@ -59,9 +59,17 @@ func (p *Policy) WithDeny(prefixes []netip.Prefix) (*Policy, error) {
 		return nil, err
 	}
 
+	// A TOTAL ORDER, nested prefixes of one address by their length too, so the same list is one
+	// Deny() however it was written: a browser session's fork is compared by it (#1469).
 	q := *p
 	q.deny = slices.Clone(prefixes)
-	slices.SortFunc(q.deny, func(a, b netip.Prefix) int { return a.Addr().Compare(b.Addr()) })
+	slices.SortFunc(q.deny, func(a, b netip.Prefix) int {
+		if c := a.Addr().Compare(b.Addr()); c != 0 {
+			return c
+		}
+
+		return a.Bits() - b.Bits()
+	})
 
 	return &q, nil
 }

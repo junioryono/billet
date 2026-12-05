@@ -577,8 +577,9 @@ func TestALiveWorkspaceWhoseRulesCannotBeWrittenIsClosed(t *testing.T) {
 	}
 }
 
-// AN OPEN ROUTED GUEST'S RULES ARE PUT BACK THOUGH THE HOST'S ROUTES CANNOT BE READ (#1320): a
-// browser session's rules are its DNS alone, which needs none of them.
+// AN OPEN ROUTED GUEST'S RULES ARE PUT BACK THOUGH THE HOST'S ROUTES CANNOT BE READ (#1320): its
+// rules (a browser session an older node started open, before #1469) are its DNS alone, which
+// needs none of them.
 func TestAnOpenRoutedGuestsRulesArePutBackWithoutTheHostsRoutes(t *testing.T) {
 	t.Parallel()
 

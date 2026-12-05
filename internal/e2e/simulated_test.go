@@ -11,6 +11,7 @@ import (
 
 	"github.com/junioryono/billet/internal/alloc"
 	"github.com/junioryono/billet/internal/config"
+	"github.com/junioryono/billet/internal/egress"
 	"github.com/junioryono/billet/internal/fakeactions"
 	"github.com/junioryono/billet/internal/provider"
 	"github.com/junioryono/billet/internal/provider/simulated"
@@ -65,6 +66,34 @@ type gatedProvider struct {
 	// read; failedLists counts those that did.
 	failLists   atomic.Int64
 	failedLists atomic.Int64
+
+	// browserEgress is each browser session's egress as its node asked the backend for it,
+	// by instance name, under mu.
+	browserEgress map[string]*egress.Policy
+}
+
+// LaunchBrowser records the session's egress as its node asked for it, and launches it.
+func (g *gatedProvider) LaunchBrowser(ctx context.Context, spec provider.Spec, snapshot string,
+	want provider.SnapshotEvidence,
+) (*provider.Instance, error) {
+	g.mu.Lock()
+	if g.browserEgress == nil {
+		g.browserEgress = map[string]*egress.Policy{}
+	}
+
+	g.browserEgress[spec.Name] = spec.Egress
+	g.mu.Unlock()
+
+	return g.Provider.LaunchBrowser(ctx, spec, snapshot, want)
+}
+
+// launchedEgress is the egress the backend was asked to give the browser session of name,
+// nil for none asked.
+func (g *gatedProvider) launchedEgress(name string) *egress.Policy {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+
+	return g.browserEgress[name]
 }
 
 // requestOnly makes Destroy answer TeardownRequested, removing nothing, until it is

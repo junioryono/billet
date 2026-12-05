@@ -39,8 +39,8 @@ const (
 //   - 1.1.1.1 and an address on the host's public network are refused at once, not timed out,
 //     and the session's own refusals record both;
 //   - with the session's own chain emptied, 1.1.1.1 answers, so the chain was the reason, and
-//     the address on the host's network is still refused by the host's rules around every
-//     workspace, silently, as the second layer.
+//     the address on the host's network is still dropped by the host's rules around every
+//     workspace, silently, by their counter, as the second layer.
 //
 // It skips wherever requireRealBrowserHost does, and runs in its sandbox, never beside a
 // production node in the host's network namespace (#1257).
@@ -81,9 +81,13 @@ func TestRealFirecrackerRefusesABrowserSessionWhatAWorkspaceIs(t *testing.T) {
 
 	before := egressDenied(t, s.name)
 
-	for _, to := range []string{"https://" + refusedDenied + "/", "http://" + refusedLAN + "/"} {
-		if outcome, took := pg.fetch(t, to); outcome != "refused" || took > 3*time.Second {
-			t.Errorf("the session fetched %s: %s after %s, want refused at once", to, outcome, took)
+	// HTTPS BOTH, since the page is https and Chrome refuses an http fetch from it as mixed content
+	// before any packet leaves.
+	for _, to := range []string{"https://" + refusedDenied + "/", "https://" + refusedLAN + "/"} {
+		// REFUSED, NOT TIMED OUT: a reset answers the connect, where a drop would leave it to its
+		// bound; the session's own record below says it was its chain.
+		if outcome, took := pg.fetch(t, to); outcome != "refused" {
+			t.Errorf("the session fetched %s: %s after %s, want refused", to, outcome, took)
 		}
 	}
 
@@ -92,23 +96,30 @@ func TestRealFirecrackerRefusesABrowserSessionWhatAWorkspaceIs(t *testing.T) {
 	}
 
 	recorded := deniedSet(t, s.name)
-	for _, want := range []string{refusedDenied + " . tcp . 443", refusedLAN + " . tcp . 80"} {
+	for _, want := range []string{refusedDenied + " . tcp . 443", refusedLAN + " . tcp . 443"} {
 		if !strings.Contains(recorded, want) {
 			t.Errorf("the session's refusals do not record %q:\n%s", want, recorded)
 		}
 	}
 
 	// THE CHAIN WAS THE REASON: emptied, the deny list's address answers, and the host's rules
-	// around every workspace still refuse its own network, silently.
+	// around every workspace still refuse its own network, silently, by their own counter (the
+	// dummy link answers nothing either way, so the fetch's timeout alone would prove nothing).
 	sh(t, "nft", "flush", "chain", "inet", "billet_egress_routed", "job_"+s.name)
 
 	if outcome, took := pg.fetch(t, "https://"+refusedDenied+"/"); outcome != "reached" {
 		t.Errorf("with the session's chain emptied, %s was %s after %s, want reached", refusedDenied, outcome, took)
 	}
 
-	if outcome, took := pg.fetch(t, "http://"+refusedLAN+"/"); outcome != "timeout" {
-		t.Errorf("with the session's chain emptied, %s was %s after %s, want the host's rules to drop it", refusedLAN,
-			outcome, took)
+	dropped := internalRangesCounter(t)
+
+	if outcome, took := pg.fetch(t, "https://"+refusedLAN+"/"); outcome != "timeout" {
+		t.Errorf("with the session's chain emptied, %s was %s after %s, want no answer", refusedLAN, outcome, took)
+	}
+
+	if after := internalRangesCounter(t); after <= dropped {
+		t.Errorf("the host's refusal of its own networks counted %d, then %d: it did not drop %s", dropped, after,
+			refusedLAN)
 	}
 
 	s.destroy(t, p)

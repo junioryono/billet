@@ -740,6 +740,14 @@ func (c *Controller) askForRelease(ctx context.Context, s browser.Session) (brow
 // start asks the session's host to restore its golden and start its browser, and
 // records what the answer proves.
 func (c *Controller) start(ctx context.Context, s browser.Session, cmp workspace.Compute) error {
+	// A HOST WHOSE PROCESS COULD NOT TAKE THE START IS ASKED NOTHING FOR IT (launchWire): no golden
+	// fetched and no profile pushed to a node that would never be handed the start, which waits
+	// for its start_timeout (#1469). A host not reached now is the start's own to find out.
+	if target, ok := c.wire.WorkspaceTargetOf(cmp.Node); ok && target.Wire < launchWire {
+		return fmt.Errorf("session %s's host %s runs node wire %d, and its start needs %d", s.ID, cmp.Node,
+			target.Wire, launchWire)
+	}
+
 	g, err := c.alloc.Golden(ctx, s.GoldenID)
 	if err != nil {
 		return err
@@ -761,7 +769,7 @@ func (c *Controller) start(ctx context.Context, s browser.Session, cmp workspace
 	}
 
 	res, started, err := c.computes.StartAt(ctx, cmp, nodeapi.CommandBrowserLaunch, c.launchBody(s, g, profile),
-		launchWire(s))
+		launchWire)
 	if err != nil || !started {
 		return err
 	}
@@ -773,7 +781,9 @@ func (c *Controller) start(ctx context.Context, s browser.Session, cmp workspace
 const startRecordTries = 4
 
 // launchBody is a session's start: the same bytes every time it is asked, its profile
-// the READY version it started from.
+// the READY version it started from; but for the deny list, which is the configuration's
+// now. A start asked again after the list changed is answered by the policy its fork was
+// started under, as a running workspace keeps the list it started with.
 func (c *Controller) launchBody(s browser.Session, g workspace.Golden, profile *nodeapi.BrowserProfile,
 ) nodeapi.WorkspaceCommand {
 	return nodeapi.WorkspaceCommand{
@@ -806,7 +816,7 @@ func (c *Controller) answeredAgain(ctx context.Context, s browser.Session, cmp w
 	// answers a start it took with its first answer, and one a replaced process took by
 	// what its engine runs (#1022).
 	res, _, err := c.computes.Ask(ctx, cmp.Node, nodeapi.CommandBrowserLaunch, body,
-		nodeplane.WorkspaceDispatch{Provider: cmp.Provider, MinWire: launchWire(s)})
+		nodeplane.WorkspaceDispatch{Provider: cmp.Provider, MinWire: launchWire})
 	if err != nil || !res.OK {
 		return workspacectl.ResultErr(res, err)
 	}

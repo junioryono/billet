@@ -298,6 +298,61 @@ func TestABrowserForkNeverProvedIsRestoredAfresh(t *testing.T) {
 	}
 }
 
+// A BROWSER SESSION'S FORK THIS PROCESS DOES NOT SERVE AS THE FULL WORKSPACE ITS START ASKS IS
+// RESTORED AFRESH (#1469): one started with another deny list, or whose rules this process does
+// not hold (an older node process's, started open), is never answered as the start a plane at
+// wire 87 asks; one it serves so is only finished.
+func TestABrowserForkNotServedAsAFullWorkspaceIsRestoredAfresh(t *testing.T) {
+	t.Parallel()
+
+	h, _ := checkoutHarness(t)
+	want := publishWorkspaceGolden(t, h)
+
+	if _, err := launchBrowser(t, h, aBrowserSpec(), want); err != nil {
+		t.Fatalf("LaunchBrowser: %v", err)
+	}
+
+	proofs := countEvents(h.hold.events(), "unique "+theInstance)
+
+	// SERVED AS A FULL WORKSPACE, IT IS FINISHED, never restored.
+	if vmm, err := launchBrowser(t, h, aBrowserSpec(), want); err != nil || vmm != nil {
+		t.Fatalf("a launch asked again of a fork served as a full workspace = %v, restored %t; want it finished",
+			err, vmm != nil)
+	}
+
+	// ASKED WITH ANOTHER DENY LIST, as a plane whose configuration changed asks it.
+	denied := aBrowserSpec()
+
+	var err error
+	if denied.Egress, err = egress.Public().WithDeny([]netip.Prefix{netip.MustParsePrefix("198.51.100.0/24")}); err != nil {
+		t.Fatal(err)
+	}
+
+	if vmm, err := launchBrowser(t, h, denied, want); err != nil || vmm == nil {
+		t.Fatalf("a launch asked again with another deny list = %v, restored %t; want it restored afresh", err,
+			vmm != nil)
+	}
+
+	if !h.p.egress.ServesPublic(theInstance, denied.Egress.Deny()) {
+		t.Error("the fork restored with the deny list does not refuse it")
+	}
+
+	h.p.egress.Detach(t.Context(), theInstance)
+
+	if vmm, err := launchBrowser(t, h, aBrowserSpec(), want); err != nil || vmm == nil {
+		t.Fatalf("a launch asked again of a fork not served as a full workspace = %v, restored %t; want it "+
+			"restored afresh", err, vmm != nil)
+	}
+
+	if got := countEvents(h.hold.events(), "unique "+theInstance); got != proofs+2 {
+		t.Errorf("the launches asked %d proofs, want the two fresh forks' one each", got-proofs)
+	}
+
+	if !h.p.egress.ServesPublic(theInstance, nil) {
+		t.Error("the fresh fork is not served as a full workspace")
+	}
+}
+
 // A BROWSER SESSION THAT IS NOT ONE IS REFUSED BEFORE ANYTHING IS MADE: a volume, a preview
 // port, a registration, no namespace, no session, a session and a namespace of two ids, or
 // egress that is not a full workspace's: none, a list, open, or one reaching a storage network.
