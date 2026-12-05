@@ -325,6 +325,8 @@ func TestAHomeBilletCannotMergeIntoIsNeverOverwritten(t *testing.T) {
 		"a lone surrogate's name":            `{"\ud800":1}`,
 		"a low surrogate alone":              `{"\udc00":1}`,
 		"a low surrogate before a low one":   `{"\udc00\udc00":1}`,
+		"a high surrogate before a private":  `{"\ud800\ue000":1}`,
+		"the last low surrogate alone":       `{"\udfff":1}`,
 		"a high surrogate before a letter":   `{"\ud800\u0041":1}`,
 		"a high surrogate before a high one": `{"\ud800\ud800":1}`,
 		"a lone surrogate's project":         `{"projects":{"/work/\ud800":{}}}`,
@@ -1193,8 +1195,14 @@ func TestLettingGoRemovesOnlyTheLockItTook(t *testing.T) {
 		lock := filepath.Join(t.TempDir(), "x.lock")
 		f := newFakeTrustClock(t)
 
-		// READINGS: the deadline, then asked; a reading after the mkdir comes the margin later.
+		// READINGS: the deadline, then asked, which comes before the directory exists; a reading
+		// after the mkdir comes the margin later.
 		f.jumpOn = map[int]time.Duration{3: trustLockStale - trustLockMargin}
+		f.onRead = map[int]func(){2: func() {
+			if _, err := os.Stat(lock); !errors.Is(err, os.ErrNotExist) {
+				t.Errorf("the hold's time was read after its directory was made: %v", err)
+			}
+		}}
 
 		held, err := takeClaudeLock(lock, f.clock(), trustLockWait)
 		if err != nil {
@@ -1213,10 +1221,9 @@ func TestLettingGoRemovesOnlyTheLockItTook(t *testing.T) {
 	})
 }
 
-// AN UNATTENDED ATTEMPT RECORDS THE TRUST AND BEGINS NOTHING WITHOUT IT; NO ATTEMPT SPENDS ON IT
-// THE TIME ITS LAUNCH AND WATCH NEED: an attended one skips the trust, saying so, when none is
-// left, bounds it otherwise, and says why one it could not record failed and goes on; an
-// unattended one with no time left begins nothing.
+// AN UNATTENDED START RECORDS THE TRUST AND BEGINS NOTHING WITHOUT IT; NONE SPENDS ON IT THE TIME
+// ITS ATTEMPTS NEED, AND ONE ALREADY WITHIN THAT TIME STILL READS IT: an attended one says why one
+// it could not record failed and goes on; an unattended one answers it.
 func TestAnAttemptRecordsTheTrustBeforeItBegins(t *testing.T) {
 	t.Parallel()
 
@@ -1511,6 +1518,11 @@ func TestTheStartKeepsTimeForItsAttempts(t *testing.T) {
 	if left := agentStartBound - trustLaunchReserve - trustWithinMargin; left < trustLockStale {
 		t.Errorf("a start's %s leaves a trust %s once it keeps %s and the trust its %s, too little to break a lock "+
 			"its holder died holding (%s)", agentStartBound, left, trustLaunchReserve, trustWithinMargin, trustLockStale)
+	}
+
+	if slack := trustLaunchReserve - 2*agentWatch - agentEndWait; slack <= trustReadBound+time.Second {
+		t.Errorf("a start's reserve keeps %s beyond its attempts, too little for a read past it (%s) and its "+
+			"kill's wait (1s)", slack, trustReadBound)
 	}
 
 	if trustReadBound >= trustWithinMargin {
@@ -2178,6 +2190,14 @@ func TestAPublishNeverRunsPastItsCallersTime(t *testing.T) {
 		t.Fatalf("trustCheckout past its caller's time = %t, %v; want errTrustNoTime", wrote, err)
 	}
 
+	// READINGS: the wait, the take's deadline and asked, the bound before the staged write, and the
+	// release's three: given up before its lock was set again or anything staged.
+	if f.reads != 7 {
+		t.Errorf("the trust read the clock %d times, not the seven that give up before the staged write", f.reads)
+	}
+
+	noStaging(t, dir)
+
 	if raw, err := os.ReadFile(path); err != nil || string(raw) != `{"mine":1}` {
 		t.Errorf("a trust past its caller's time wrote %q, %v", raw, err)
 	}
@@ -2403,6 +2423,13 @@ func TestABreakingLookThatStalledBreaksNothing(t *testing.T) {
 			f.jumpOn = tc.jumpOn
 			start := f.at
 
+			// THE SCRIPT LANDS AS ITS COMMENT COUNTS: four readings a pass.
+			f.onSleep = func(time.Time) {
+				if f.slept == 100 && f.reads != 401 {
+					t.Errorf("after 100 passes the clock was read %d times, not the 401 the script counts", f.reads)
+				}
+			}
+
 			held, err := takeClaudeLock(lock, f.clock(), trustLockWait)
 			if err != nil {
 				t.Fatalf("a lock nobody set was not broken and taken: %v", err)
@@ -2427,6 +2454,9 @@ func TestANameThatReadsAsItIsWrittenIsKept(t *testing.T) {
 		"a replacement character written": {body: "{\"\ufffd\":1}", key: "\ufffd"},
 		"an escaped pair":                 {body: `{"\ud83d\ude00":1}`, key: "\U0001f600"},
 		"an escaped quote and backslash":  {body: `{"a\"b\\c":1}`, key: "a\"b\\c"},
+		"an escaped backslash before u":   {body: `{"C:\\users":1}`, key: "C:\\users"},
+		"the first pair":                  {body: `{"\ud800\udc00":1}`, key: "\U00010000"},
+		"the last pair":                   {body: `{"\udbff\udfff":1}`, key: "\U0010ffff"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
@@ -2540,4 +2570,106 @@ func TestAStampsSizeAndTimeEachTellAChange(t *testing.T) {
 			}
 		})
 	}
+}
+
+// A VALUE'S ESCAPES ARE NEVER READ AS A NAME'S: a value holding a surrogate alone is kept as its
+// bytes, and the name after it is judged on its own.
+func TestAValuesEscapesAreNotANames(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	writeMode(t, filepath.Join(dir, claudeConfigName), `{"v":"\ud800","w":1}`, 0o600)
+
+	if wrote, err := trustCheckout(dir, trustedCheckout, still(t)); err != nil || !wrote {
+		t.Fatalf("trustCheckout = %t, %v; want the trust written", wrote, err)
+	}
+
+	raw, err := os.ReadFile(filepath.Join(dir, claudeConfigName))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if !bytes.Contains(raw, []byte(`"v":"\ud800"`)) || !bytes.Contains(raw, []byte(`"w":1`)) {
+		t.Errorf("the merge did not keep the value as its bytes: %s", raw)
+	}
+}
+
+// A PUBLISH'S OWN CHECKS ASK WHOSE ITS LOCK IS, AND SET IT AGAIN: a lock another broke and took while
+// the merge was staged is never published over, and a staged write that took 4s, its lock set
+// before it 5s after the take, is published, whatever the set before the write did.
+func TestAPublishAsksForItsLockAtItsRename(t *testing.T) {
+	t.Parallel()
+
+	// staged runs do on the first reading of the clock once a staged copy is in dir.
+	staged := func(t *testing.T, f *fakeTrustClock, dir string, do func()) {
+		t.Helper()
+
+		done := false
+		f.onRead = map[int]func(){}
+
+		for i := 1; i <= 64; i++ {
+			f.onRead[i] = func() {
+				if done {
+					return
+				}
+
+				entries, err := os.ReadDir(dir)
+				if err != nil {
+					t.Error(err)
+
+					return
+				}
+
+				for _, e := range entries {
+					if strings.HasPrefix(e.Name(), ".durable-") {
+						done = true
+
+						do()
+
+						return
+					}
+				}
+			}
+		}
+	}
+
+	t.Run("taken while it was staged", func(t *testing.T) {
+		t.Parallel()
+
+		dir := t.TempDir()
+		path := filepath.Join(dir, claudeConfigName)
+		writeMode(t, path, `{"mine":1}`, 0o600)
+
+		f := newFakeTrustClock(t)
+		staged(t, f, dir, func() { takenFromTheTrust(t, f, dir) })
+
+		if wrote, err := trustCheckout(dir, trustedCheckout, trustOptions{clock: f.clock()}); !errors.Is(err,
+			errTrustLockLost) || wrote {
+			t.Fatalf("trustCheckout whose lock was taken while it staged = %t, %v; want errTrustLockLost", wrote, err)
+		}
+
+		if raw, err := os.ReadFile(path); err != nil || string(raw) != `{"mine":1}` {
+			t.Errorf("a trust whose lock was taken wrote %q, %v", raw, err)
+		}
+
+		if st, err := os.Stat(path + ".lock"); err != nil || !st.IsDir() {
+			t.Errorf("the lock another took was let go: %v", err)
+		}
+	})
+
+	t.Run("a staged write that took 4s", func(t *testing.T) {
+		t.Parallel()
+
+		dir := t.TempDir()
+		writeMode(t, filepath.Join(dir, claudeConfigName), `{"mine":1}`, 0o600)
+
+		f := newFakeTrustClock(t)
+		staged(t, f, dir, func() { f.at = f.at.Add(4 * time.Second) })
+
+		o := trustOptions{clock: f.clock(), beforePublish: func(int) { f.at = f.at.Add(trustLockStale / 2) }}
+
+		if wrote, err := trustCheckout(dir, trustedCheckout, o); err != nil || !wrote {
+			t.Fatalf("trustCheckout whose staged write took 4s, 5s after its take = %t, %v; want a write", wrote, err)
+		}
+	})
 }

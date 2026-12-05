@@ -105,9 +105,9 @@ var (
 	errTrustNotCheckout = errors.New("a trust is recorded only for a workspace's checkout, /work/<owner>/<repo>")
 	// errTrustUnreadable is a .claude.json billet cannot merge into without changing what it
 	// holds: not one JSON object whose projects, and whose entry for the checkout, are objects,
-	// each naming no member twice and none it could not read whole (a lone surrogate, bytes
-	// that are not UTF-8, or a U+FFFD, which is refused too since it cannot be told from them).
-	// An empty file is not one. It is never overwritten.
+	// each naming no member twice and none a rewrite would change (bytes that are not UTF-8, or
+	// a surrogate escaped alone, each of which Go reads as U+FFFD). An empty file is not one. It
+	// is never overwritten.
 	errTrustUnreadable = errors.New("the home's .claude.json is not one JSON object billet can merge into without " +
 		"changing it, so it is left as it is")
 	// errTrustLockHeld is Claude Code's lock held by another past trustLockWait: could not tell
