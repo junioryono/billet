@@ -1,6 +1,7 @@
 package config
 
 import (
+	"errors"
 	"fmt"
 	"slices"
 	"strings"
@@ -146,6 +147,42 @@ func (c *Config) validateSites() []error {
 		}
 
 		errs = append(errs, siteRefError(where, c.Tiers[i].Site, declared, len(c.Sites) > 0)...)
+	}
+
+	return append(errs, c.browserSiteErrors(declared, refused)...)
+}
+
+// browserSiteErrors checks server.browsers.sites: every entry a declared site, each once, and
+// a list that names none refused rather than read as every site or as none, since which the
+// operator meant cannot be told.
+func (c *Config) browserSiteErrors(declared, refused map[string]bool) []error {
+	if c.Server == nil || c.Server.Browsers == nil || c.Server.Browsers.Sites == nil {
+		return nil
+	}
+
+	sites := c.Server.Browsers.Sites
+	if len(sites) == 0 {
+		return []error{errors.New("server.browsers.sites names no site; leave it out for sessions on every site, " +
+			"or name the sites they run on")}
+	}
+
+	var errs []error
+
+	for i, site := range sites {
+		where := fmt.Sprintf("server.browsers.sites[%d]", i)
+
+		switch err := checkIdentityPadding(where, site); {
+		case site == "":
+			// A STRAY `-` OR AN EMPTY STRING would offer every node that names no site.
+			errs = append(errs, fmt.Errorf("%s names no site", where))
+		case err != nil:
+			errs = append(errs, err)
+		case slices.Contains(sites[:i], site):
+			errs = append(errs, fmt.Errorf("%s is %q, which the list names twice", where, site))
+		case refused[site]:
+		default:
+			errs = append(errs, siteRefError(where, site, declared, len(c.Sites) > 0)...)
+		}
 	}
 
 	return errs

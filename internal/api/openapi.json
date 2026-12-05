@@ -132,6 +132,17 @@
               }
             ],
             "description": "Quotas are what the application may hold at once, and start in a minute."
+          },
+          "webhook": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/api.ApplicationWebhookResponse"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Webhook is where the application's events' deliveries stand (#1028), shown to a key that reads its events (events:read) and absent for any other: its operator sets the webhook, and its address and secrets are never shown here."
           }
         },
         "required": [
@@ -141,6 +152,38 @@
           "name",
           "owner",
           "quotas"
+        ],
+        "type": "object"
+      },
+      "api.ApplicationWebhookResponse": {
+        "additionalProperties": false,
+        "description": "ApplicationWebhookResponse is how an application's webhook's deliveries stand.",
+        "properties": {
+          "configured": {
+            "description": "Configured says its operator set a webhook.",
+            "type": "boolean"
+          },
+          "failed": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "last_failure": {
+            "type": "string"
+          },
+          "last_failure_at": {
+            "description": "LastFailureAt and LastFailure are the most recent delivery given up on, RFC 3339, and why, in billet's own words; absent for none.",
+            "type": "string"
+          },
+          "pending": {
+            "description": "Pending is how many deliveries are still owed, and Failed how many of those kept (a week) were given up on after their tries or refused outright.",
+            "format": "int64",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "configured",
+          "failed",
+          "pending"
         ],
         "type": "object"
       },
@@ -331,7 +374,7 @@
             "type": "string"
           },
           "release_reason": {
-            "description": "ReleaseReason is why its release was asked: explicit, idle_timeout, absolute_timeout, application_removed, failed_start, operator, context_deleted (its context was deleted before its start restored it) or context_unavailable (its context's version is kept where this control plane cannot read it).",
+            "description": "ReleaseReason is why its release was asked: explicit, idle_timeout, absolute_timeout, application_removed, failed_start, operator, context_deleted (its context was deleted before its start restored it), context_unavailable (its context's version is kept where this control plane cannot read it) or site_not_offered (its start was not yet recorded when its site left server.browsers.sites).",
             "type": "string"
           },
           "restore_ms": {
@@ -536,6 +579,104 @@
         },
         "required": [
           "error"
+        ],
+        "type": "object"
+      },
+      "api.EventData": {
+        "additionalProperties": false,
+        "description": "EventData is what an event says: ids, closed words and billet's times, each absent when the event has none. Never anything a browser's page or its guest wrote.",
+        "properties": {
+          "context_id": {
+            "type": "string"
+          },
+          "external_id": {
+            "description": "ExternalID is the context's external id, the application's own.",
+            "type": "string"
+          },
+          "mode": {
+            "description": "Mode is a live view's mode, view or input.",
+            "type": "string"
+          },
+          "probed_at": {
+            "description": "ProbedAt is when a context's sign-in was probed, RFC 3339.",
+            "type": "string"
+          },
+          "release_reason": {
+            "description": "ReleaseReason is why the session's release was asked.",
+            "type": "string"
+          },
+          "session_id": {
+            "type": "string"
+          },
+          "state": {
+            "description": "State is the session's state when the event was told.",
+            "type": "string"
+          },
+          "version_id": {
+            "type": "string"
+          },
+          "view_id": {
+            "type": "string"
+          }
+        },
+        "type": "object"
+      },
+      "api.EventList": {
+        "additionalProperties": false,
+        "description": "EventList is a page of an application's events, in order.",
+        "properties": {
+          "events": {
+            "items": {
+              "$ref": "#/components/schemas/api.EventResponse"
+            },
+            "type": "array"
+          },
+          "next": {
+            "description": "Next is the after of the next page: the last event's place, or this page's after when it held none, so a reader asks again with it and misses nothing.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "events",
+          "next"
+        ],
+        "type": "object"
+      },
+      "api.EventResponse": {
+        "additionalProperties": false,
+        "description": "EventResponse is one event, as its webhook is sent it.",
+        "properties": {
+          "application_id": {
+            "type": "string"
+          },
+          "data": {
+            "$ref": "#/components/schemas/api.EventData"
+          },
+          "id": {
+            "description": "ID names the event; a receiver deduplicates a delivery made twice by it.",
+            "type": "string"
+          },
+          "seq": {
+            "description": "Seq is its place in the application's stream, from 1, in the order billet recorded them: the next page's after.",
+            "format": "int64",
+            "type": "integer"
+          },
+          "timestamp": {
+            "description": "Timestamp is when it happened, RFC 3339 on billet's clock.",
+            "type": "string"
+          },
+          "type": {
+            "description": "Type is session.started, session.ended, session.failed, session.idle_timeout, context.saved, context.save_failed, context.deleted, context.needs_sign_in, live_view.opened or webhook.test.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "application_id",
+          "data",
+          "id",
+          "seq",
+          "timestamp",
+          "type"
         ],
         "type": "object"
       },
@@ -5343,6 +5484,101 @@
           }
         ],
         "summary": "Record a request to release one of the application's browser sessions; its browser is destroyed"
+      }
+    },
+    "/api/v1/events": {
+      "get": {
+        "operationId": "listEvents",
+        "parameters": [
+          {
+            "description": "the place to read after, the last page's next; absent, the start of what is kept (a week)",
+            "in": "query",
+            "name": "after",
+            "required": false,
+            "schema": {
+              "format": "int64",
+              "type": "integer"
+            }
+          },
+          {
+            "description": "at most this many, 1 to 200; absent, 100",
+            "in": "query",
+            "name": "limit",
+            "required": false,
+            "schema": {
+              "format": "int32",
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/api.EventList"
+                }
+              }
+            },
+            "description": "The application's events after a place in its stream, in order: what its webhook is sent"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/api.ErrorResponse"
+                }
+              }
+            },
+            "description": "the request is not one this route understands"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/api.ErrorResponse"
+                }
+              }
+            },
+            "description": "the request carries no authentication the control plane accepts"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/api.ErrorResponse"
+                }
+              }
+            },
+            "description": "the request is not allowed"
+          },
+          "501": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/api.ErrorResponse"
+                }
+              }
+            },
+            "description": "this control plane does not offer what was asked"
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/api.ErrorResponse"
+                }
+              }
+            },
+            "description": "who the caller is, what they may see, or what they asked for could not be read just now"
+          }
+        },
+        "security": [
+          {
+            "applicationKey": []
+          }
+        ],
+        "summary": "The application's events after a place in its stream, in order: what its webhook is sent"
       }
     },
     "/api/v1/jobs": {

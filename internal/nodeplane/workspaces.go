@@ -267,6 +267,9 @@ func (p *Plane) WorkspaceCommand(
 	// deployment requires it (#1437): placement read the process registered then.
 	pend.needsOwnAddress = p.requireOwnAddress && nodeapi.LaunchesWorkspace(kind)
 
+	// A BROWSER SESSION'S START ONLY AT A SITE server.browsers.sites NAMES, as placement chose.
+	pend.needsBrowserSite = kind == nodeapi.CommandBrowserLaunch
+
 	// A BROWSER SESSION ONLY TO A PROCESS THAT KNOWS ONE (VersionBrowserSessions, #1022):
 	// an older one would ignore its Browser and start nothing it could answer for.
 	if kind == nodeapi.CommandBrowserLaunch {

@@ -161,10 +161,13 @@ func (a *Allocator) RequestGoldenBuild(ctx context.Context, req GoldenBuildReque
 		var provider config.ProviderKind
 
 		node, site, cost, ok, err := a.placeWorkspaceCompute(ctx, tx, req.VCPU, req.Memory,
-			func(_ nodeRow, c workspaceCaps) bool {
+			func(n nodeRow, c workspaceCaps) bool {
 				// AN APPLICATION ONLY WHERE ONE IS BUILT (#518): a host below the wire would
-				// build the image alone.
-				return c.builds && c.store != "" && c.wire >= minWire
+				// build the image alone. A BROWSER GOLDEN ONLY AT A SITE ITS SESSIONS RUN AT
+				// (server.browsers.sites): one built elsewhere is kept in a store no session there
+				// restores from.
+				return c.builds && c.store != "" && c.wire >= minWire &&
+					(req.Kind != workspace.GoldenBrowser || a.browserSiteOffered(n.site))
 			})
 		if err != nil {
 			return err
@@ -174,6 +177,10 @@ func (a *Allocator) RequestGoldenBuild(ctx context.Context, req GoldenBuildReque
 			at := ""
 			if minWire > 0 {
 				at = fmt.Sprintf(" at wire %d or newer", minWire)
+			}
+
+			if req.Kind == workspace.GoldenBrowser {
+				at += a.browserSiteWords()
 			}
 
 			return fmt.Errorf("%w for a golden build: no host that builds goldens%s has %d vCPU and %s free",

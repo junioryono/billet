@@ -72,7 +72,19 @@ type ViewStream struct {
 	Life   context.Context //nolint:containedctx // the session's running, which the view ends with
 	End    func()
 	Abort  func()
+	// Opened records the view's open, once its viewer's connection is upgraded and never
+	// before, so nothing is recorded of a view the edge refused; a view whose open could
+	// not be recorded is ended (#1028), for ErrViewEnded or ErrViewMoved as its token's
+	// end or its session's stop, and otherwise as a relay lost. Nil records nothing.
+	Opened func(context.Context) error
 }
+
+// The refusals of a view's open record: its token, its key or its application ended
+// since its admission, or its session stopped running.
+var (
+	ErrViewEnded = errors.New("edge: the live view's token or the key that minted it ended")
+	ErrViewMoved = errors.New("edge: the browser session stopped running")
+)
 
 // The live view's bounds: the views an application and the edge hold at once, the
 // engine's largest frame, a viewer's, one frame carried either way (an engine frame
@@ -328,6 +340,32 @@ func (s *Server) view(w http.ResponseWriter, r *http.Request) {
 		st.Abort()
 
 		return
+	}
+
+	// RECORDED ONLY ONCE OPEN, within the admission's bound and the grant: an open the
+	// ledger did not take is no view, and its viewer may connect again.
+	if st.Opened != nil {
+		if err := st.Opened(bound); err != nil {
+			st.Abort()
+
+			// SAID AS WHAT ENDED IT, so a viewer whose token ended does not connect again.
+			switch {
+			case s.base.Err() != nil:
+				conn.Close(websocket.CloseGoingAway, "the control plane is stopping")
+			// A SESSION SEEN STOPPED FIRST: its end takes its views' tokens with it, which
+			// the ledger then answers as ended.
+			case st.Life.Err() != nil:
+				conn.Close(websocket.CloseMoved, "the browser session stopped running")
+			case errors.Is(err, ErrViewEnded) || !g.Holds():
+				conn.Close(websocket.CloseAuthorisationEnded, "the live view's token or the key that minted it ended")
+			case errors.Is(err, ErrViewMoved):
+				conn.Close(websocket.CloseMoved, "the browser session stopped running")
+			default:
+				conn.Close(websocket.CloseRelayLost, "the live view's open could not be recorded; connect again")
+			}
+
+			return
+		}
 	}
 
 	s.relayView(r.Context(), conn, g, st, ref.Input)

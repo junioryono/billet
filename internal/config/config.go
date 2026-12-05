@@ -231,6 +231,10 @@ func ParseUnvalidated(name string, data []byte) (*Config, error) {
 	if err := dec.Decode(&c); err != nil {
 		return nil, fmt.Errorf("parse config %s: %w", name, relocatedKeyHint(err))
 	}
+
+	if err := checkBrowserSitesWritten(data); err != nil {
+		return nil, fmt.Errorf("parse config %s: %w", name, err)
+	}
 	// A second document would otherwise be silently ignored, which for a config
 	// that assigns capacity is a quiet way to run something other than intended.
 	//

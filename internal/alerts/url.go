@@ -54,6 +54,9 @@ func (u URL) MarshalJSON() ([]byte, error) {
 // LogValue is what slog asks for before falling back to reflection.
 func (u URL) LogValue() slog.Value { return slog.StringValue(u.String()) }
 
+// MarshalText renders the redaction, for encoders that prefer it to MarshalJSON.
+func (u URL) MarshalText() ([]byte, error) { return []byte(u.String()), nil }
+
 // ParseURL checks an address read from the environment or a file. A signed request
 // is not what protects it: the address is the secret, so plain http would send it
 // past everything on the way, and only a literal loopback host may have it.
