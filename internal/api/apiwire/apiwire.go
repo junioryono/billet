@@ -57,6 +57,13 @@ type WorkspaceResponse struct {
 	// to rebuild, or together they are past what a workspace receives (#1008). Empty when
 	// a set was applied or none was sent.
 	SecretsRefusal string `json:"secrets_refusal"`
+	// HomePersistRefusal says why its home persists none of the directories the
+	// deployment's homes keep (server.workspaces.homes.persist), so a tool's sign-in in it
+	// stays in it: its node, or its golden, naming the golden to rebuild, predates them
+	// (#1339). Empty is no refusal recorded: its start named them to a guest that reads
+	// them, none are kept, or its start's answer was lost and asked again. It is never
+	// evidence that each was linked, which is its guest's word, in its own log.
+	HomePersistRefusal string `json:"home_persist_refusal"`
 	// RemovalRefusal says why the last removal asked without discard was refused when it
 	// was carried out: its checkout held work that is nowhere else, or could not be read
 	// with its writes held, or it was not running (#1039). The workspace runs on. Empty

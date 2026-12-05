@@ -2219,6 +2219,16 @@ func execute(
 			if nodeapi.LaunchesWorkspace(cmd.Kind) {
 				res.Workspace = &nodeapi.WorkspaceResult{NotAttempted: true}
 			}
+		case homePersistOf(cmd.Workspace) && negotiated < nodeapi.VersionHomePersist:
+			// WHAT A HOME PERSISTS ONLY ON THE WIRE THAT CARRIES IT (#1339): a plane below it never
+			// sends a list, and could not read the answer that says its guest predates them.
+			res.Error = fmt.Sprintf("command %q carries a home's persisted directories, which need protocol %d, "+
+				"and this registration negotiated %d", cmd.Kind, nodeapi.VersionHomePersist, negotiated)
+
+			// NOTHING WAS ASKED OF THE RUNTIME, and said so, as a cephfs home's refusal says it.
+			if nodeapi.LaunchesWorkspace(cmd.Kind) {
+				res.Workspace = &nodeapi.WorkspaceResult{NotAttempted: true}
+			}
 		case (cmd.Kind == nodeapi.CommandWorkspaceClone || cmd.Workspace.Clone != nil) &&
 			negotiated < nodeapi.VersionWorkspaceClone:
 			// A CLONE, AND WHAT BECAME OF ONE, ONLY ON THE WIRE THAT CARRIES THEM (#1150): a
@@ -2309,6 +2319,12 @@ func execute(
 			// it was told.
 			if out.Workspace != nil && negotiated < nodeapi.VersionGoldenComponents {
 				out.Workspace.GoldenComponents = nil
+			}
+
+			// A HOME THAT PERSISTS NOTHING, ONLY ON THE WIRE THAT CARRIES IT (#1339): a plane below
+			// it would refuse the whole answer, and sent no list to persist.
+			if out.Workspace != nil && negotiated < nodeapi.VersionHomePersist {
+				out.Workspace.HomePersistUnsupported = false
 			}
 
 			return out
@@ -2640,6 +2656,17 @@ func reportMemory(ctx context.Context, c memoryReporter, log *slog.Logger, opts 
 
 // cephHomeOf reports whether cmd delivers a cephfs home or names one with its key: what
 // only a plane at VersionPlaneHomes sends.
+// homePersistOf reports whether cmd carries a home naming persisted directories (#1339).
+func homePersistOf(cmd *nodeapi.WorkspaceCommand) bool {
+	for _, d := range cmd.Deliveries {
+		if d.Kind == nodeapi.DeliveryHome && d.Home != nil && len(d.Home.Persist) > 0 {
+			return true
+		}
+	}
+
+	return false
+}
+
 func cephHomeOf(cmd *nodeapi.WorkspaceCommand) bool {
 	if cmd.Home != nil && cmd.Home.Ceph != nil {
 		return true

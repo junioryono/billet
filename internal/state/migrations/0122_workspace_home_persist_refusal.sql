@@ -1,0 +1,23 @@
+-- migration 122: workspace_home_persist_refusal
+--
+-- WHY A WORKSPACE'S HOME PERSISTS NONE OF ITS DIRECTORIES (#1339). A deployment's
+-- server.workspaces.homes.persist names directories under the workspace account's ~, each
+-- kept in its owner's credential home and linked from ~ by the guest's start, so a tool's
+-- sign-in reaches every workspace of the owner. A start sent to a node below the wire
+-- that carries the list, or one whose guest's golden predates the links, runs all the
+-- same with every such directory on its own disk; home_persist_refusal says why, so the
+-- owner and an operator can see it rather than sign in again and guess.
+--
+-- It holds a closed reason code (workspace.HomePersistRefusal: node_predates,
+-- golden_predates) and NEVER A PATH OR WHAT IS IN ONE. Empty is no refusal recorded: the
+-- start named them to a guest that reads them, none are configured, none was started yet,
+-- a start's answer was lost and it was asked again (which records nothing it cannot
+-- prove), or a row from before this migration; never evidence that each was linked, which
+-- is the guest's word. It is written only when it changes, and moves no epoch.
+--
+-- Everything between the markers below is PUBLISHED BYTES; the prose is not.
+-- Reformat one tab and every ledger that applied this migration refuses to open.
+
+-- +billet:statement
+ALTER TABLE workspaces ADD COLUMN home_persist_refusal TEXT NOT NULL DEFAULT ''
+-- +billet:end

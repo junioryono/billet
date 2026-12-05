@@ -1,0 +1,10 @@
+{
+  "deployment": "SnapshotEvidence.deployment",
+  "builder": "SnapshotEvidence.builder",
+  "scope": "SnapshotEvidence.scope",
+  "disk": "SnapshotEvidence.disk",
+  "fingerprint": "SnapshotEvidence.fingerprint",
+  "record": "SnapshotEvidence.record",
+  "state": "SnapshotEvidence.state",
+  "memory": "SnapshotEvidence.memory"
+}
