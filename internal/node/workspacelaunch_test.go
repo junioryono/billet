@@ -1114,15 +1114,15 @@ func TestAFirstResumeSaysWhatBecameOfItsTokenAndSet(t *testing.T) {
 	}
 }
 
-// learningHost is a launchingHost on a node that learns its own address; held says it has
+// learningHost is a launchingHost on a node that learns its own address; learned says it has
 // learned one.
 type learningHost struct {
 	*launchingHost
 
-	held bool
+	learned bool
 }
 
-func (h learningHost) OwnAddress() (bool, bool) { return true, h.held }
+func (h learningHost) OwnAddress() (bool, bool) { return true, h.learned }
 
 // A NODE STILL LEARNING ITS OWN ADDRESS STARTS NO WORKSPACE, AND SAYS IT WAS NOT ATTEMPTED (#1511):
 // its egress would refuse it, and an answer of nothing started alone would end the workspace's
@@ -1130,21 +1130,21 @@ func (h learningHost) OwnAddress() (bool, bool) { return true, h.held }
 func TestANodeStillLearningItsOwnAddressAttemptsNoWorkspace(t *testing.T) {
 	t.Parallel()
 
-	for _, held := range []bool{false, true} {
+	for _, learned := range []bool{false, true} {
 		host := &launchingHost{fakeProvider: &fakeProvider{kind: config.ProviderFirecracker,
 			live: map[string]*provider.Instance{}}}
 		a, node := newAllocatorWithHost(t)
-		r := New(workspaceLedger{Allocator: a}, node, &fakeJIT{setID: 7}, learningHost{host, held}, nil)
+		r := New(workspaceLedger{Allocator: a}, node, &fakeJIT{setID: 7}, learningHost{host, learned}, nil)
 
 		res := r.WorkspaceCommand(t.Context(), nodeapi.CommandWorkspaceLaunch, aLaunch(), false)
 
 		switch {
-		case !held && (res.OK || res.Workspace == nil || !res.Workspace.NotAttempted ||
+		case !learned && (res.OK || res.Workspace == nil || !res.Workspace.NotAttempted ||
 			!res.Workspace.NothingStarted || !strings.Contains(res.Error, "has learned none yet") ||
 			len(host.specs()) != 0):
 			t.Errorf("a node still learning its address answered %+v (%s) after %d launches", res.Workspace,
 				res.Error, len(host.specs()))
-		case held && len(host.specs()) != 1:
+		case learned && len(host.specs()) != 1:
 			t.Errorf("a node that has learned its address launched %d VMMs (%s), want one", len(host.specs()),
 				res.Error)
 		}

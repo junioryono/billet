@@ -9,6 +9,8 @@ import (
 	"io"
 	"log/slog"
 	"net"
+	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
@@ -884,4 +886,60 @@ func (h endingBrowsingHost) LaunchBrowser(ctx context.Context, spec provider.Spe
 	}
 
 	return h.browsingHost.LaunchBrowser(ctx, spec, snapshot, golden)
+}
+
+// flippingBrowsingHost is a browsingHost on a node that learns its own address between its first
+// read and every later one.
+type flippingBrowsingHost struct {
+	*browsingHost
+
+	reads *atomic.Int32
+}
+
+func (h flippingBrowsingHost) OwnAddress() (bool, bool) { return true, h.reads.Add(1) > 1 }
+
+// A STOPPED SESSION FORK ON A NODE THAT LEARNS ITS ADDRESS WHILE ITS START IS JUDGED IS NEVER
+// ANSWERED DONE (#1511): the start is could-not-tell by the read already made, the backend asked
+// nothing, and the profile pushed for it is kept for the start asked again.
+func TestAStoppedSessionForkIsAnsweredByTheReadAlreadyMade(t *testing.T) {
+	t.Parallel()
+
+	pack := []byte("a signed-in profile")
+	host := newBrowsingHost(t, &fakeEngine{})
+	launch := aBrowserLaunch(t)
+	launch.Browser.Profile = &nodeapi.BrowserProfile{}
+	*launch.Browser.Profile = profileOfBytes(pack)
+
+	instance := provider.InstanceName(launch.Compute)
+	host.live[instance] = &provider.Instance{ID: instance, Name: instance}
+
+	a, node := newAllocatorWithHost(t)
+	r := New(workspaceLedger{Allocator: a, open: map[string]workspace.Kind{launch.Compute: workspace.KindBrowserSession}},
+		node, &fakeJIT{setID: 7}, flippingBrowsingHost{browsingHost: host, reads: &atomic.Int32{}}, nil,
+		WithBrowserProfiles(filepath.Join(t.TempDir(), "browser-profiles")))
+
+	load, err := openProfile(t, r, launch, nodeapi.ProfileLoad, profileOfBytes(pack))
+	if err != nil {
+		t.Fatalf("open a load: %v", err)
+	}
+
+	if verdict := loadOver(t, load, pack); verdict != nodeapi.ProfileLoaded {
+		t.Fatalf("the pack was answered %q", verdict)
+	}
+
+	path, err := r.profilePath(launch.Compute, launch.Browser.Session, profileLoaded)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	res := r.WorkspaceCommand(t.Context(), nodeapi.CommandBrowserLaunch, launch, false)
+	if res.OK || res.Workspace == nil || res.Workspace.NothingStarted || res.Workspace.NotAttempted ||
+		len(host.launched) != 0 || !strings.Contains(res.Error, "has learned none yet") {
+		t.Errorf("a stopped fork on a node that learned meanwhile answered OK %v, %+v (%s) after %d launches", res.OK,
+			res.Workspace, res.Error, len(host.launched))
+	}
+
+	if _, err := os.Stat(path); err != nil {
+		t.Errorf("the profile pushed for a start asked again is gone: %v", err)
+	}
 }
