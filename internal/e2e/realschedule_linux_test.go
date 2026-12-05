@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -376,6 +377,76 @@ func capturePane(t *testing.T, sh *homeShell, label, nonce string) bool {
 	return bypass
 }
 
+// transcriptSummary is run as root in a guest: for each of the agent's newest conversations in
+// the home, every tool call (its name and its command or path, cut short) and every tool
+// result that is an error or says it was denied or blocked (cut short), anything shaped like a
+// GitHub token replaced; then one line counting them.
+const transcriptSummary = `import glob, json, os, re
+red = re.compile(r"(gh[pousr]_[A-Za-z0-9_]{20,}|github_pat_[A-Za-z0-9_]{20,}|x-access-token:[^@\s]+|sk-ant-[A-Za-z0-9_-]{10,})")
+paths = sorted(glob.glob("/var/lib/billet/home/claude/projects/*/*.jsonl"), key=os.path.getmtime)[-3:]
+calls = errors = denied = 0
+for p in paths:
+    print("== conversation", os.path.basename(p))
+    for line in open(p, errors="replace"):
+        try:
+            o = json.loads(line)
+        except ValueError:
+            continue
+        content = (o.get("message") or {}).get("content")
+        if not isinstance(content, list):
+            continue
+        for c in content:
+            if not isinstance(c, dict):
+                continue
+            if c.get("type") == "tool_use":
+                calls += 1
+                i = c.get("input") or {}
+                what = i.get("command") or i.get("file_path") or i.get("url") or ""
+                print("CALL", c.get("name"), red.sub("[token]", str(what))[:400].replace("\n", " "))
+            elif c.get("type") == "tool_result":
+                text = c.get("content")
+                if isinstance(text, list):
+                    text = " ".join(x.get("text", "") for x in text if isinstance(x, dict))
+                text = str(text or "")
+                bad = re.search(r"(?i)denied|blocked|not allowed|permission", text)
+                if c.get("is_error") or bad:
+                    errors += 1 if c.get("is_error") else 0
+                    denied += 1 if bad else 0
+                    print("RESULT", "error" if c.get("is_error") else "", red.sub("[token]", text)[:600].replace("\n", " "))
+print("== summary conversations=%d calls=%d errors=%d denied_or_blocked=%d" % (len(paths), calls, errors, denied))
+`
+
+// keepTranscripts keeps transcriptSummary of instance's home in BILLET_TEST_PANE_DIR, root's
+// alone on the host and never in the log, and logs its summary line alone.
+func keepTranscripts(t *testing.T, sh *homeShell, instance string) {
+	t.Helper()
+
+	script := base64.StdEncoding.EncodeToString([]byte(transcriptSummary))
+
+	out, status, err := sh.runErr("echo " + script + " | base64 -d | sudo timeout 60 python3 -")
+	if err != nil {
+		t.Logf("MEASURED: the agent's conversations in %s were not read", instance)
+
+		return
+	}
+
+	if dir := os.Getenv("BILLET_TEST_PANE_DIR"); dir != "" {
+		if err := os.WriteFile(filepath.Join(dir, "transcript-"+instance+".txt"), []byte(out), 0o600); err != nil {
+			t.Logf("the agent's conversations in %s were not kept: %v", instance, err)
+		}
+	}
+
+	summary := "none"
+
+	for line := range strings.SplitSeq(out, "\n") {
+		if strings.HasPrefix(line, "== summary ") {
+			summary = strings.TrimPrefix(line, "== summary ")
+		}
+	}
+
+	t.Logf("MEASURED: the agent's conversations in %s (status %s): %s", instance, status, summary)
+}
+
 // A SCHEDULED RUN OPENS A PULL REQUEST, ON A REAL FIRECRACKER HOST, A REAL CEPHFS HOME AND A
 // REAL REPOSITORY (#1321's done-when): the owner signs their home into claude.ai once, in a
 // workspace of their own, through BILLET_TEST_LOGIN_HOLD; a schedule of theirs is fired; the
@@ -557,15 +628,17 @@ func TestRealFirecrackerAScheduledRunOpensAPullRequest(t *testing.T) {
 			}
 
 			out, status, err := sh.runErr(guestDiagnosis)
-			closeShell()
-
 			if err != nil {
+				closeShell()
 				t.Logf("diagnosis of %s: its terminal's answer did not end (status %q)", instance, status)
 
 				continue
 			}
 
 			t.Logf("diagnosis of %s, kept before its teardown:\n%s", instance, diagnosisLines(out))
+
+			keepTranscripts(t, sh, instance)
+			closeShell()
 		}
 	})
 
@@ -726,8 +799,9 @@ func TestRealFirecrackerAScheduledRunOpensAPullRequest(t *testing.T) {
 
 	var ended schedule.Run
 
-	// ITS PANE KEPT EVERY TWO MINUTES WHILE IT RUNS, so a stuck agent always says why.
-	captured := time.Now()
+	// ITS PANE KEPT EVERY HALF MINUTE WHILE IT RUNS, AND ONCE AS IT ENDS, so a stuck agent, or
+	// one that finished without doing what it was asked, always says why.
+	captured, last := time.Now(), false
 
 	waitUntilWithin(t, 25*time.Minute, "the scheduled run to end", func() bool {
 		got, err := s.alloc.ScheduleRun(t.Context(), run.ID)
@@ -737,10 +811,15 @@ func TestRealFirecrackerAScheduledRunOpensAPullRequest(t *testing.T) {
 
 		ended = got
 
-		if got.State == schedule.RunRunning && time.Since(captured) >= 2*time.Minute {
+		if got.State != schedule.RunRunning && !got.StartedAt.IsZero() && !last {
+			last = true
+			capturePane(t, shRun, "end", nonce)
+		}
+
+		if got.State == schedule.RunRunning && time.Since(captured) >= 30*time.Second {
 			captured = time.Now()
 
-			if capturePane(t, shRun, "t"+strconv.Itoa(int(time.Since(enteredAt).Minutes()))+"m", nonce) {
+			if capturePane(t, shRun, "t"+strconv.Itoa(int(time.Since(enteredAt).Seconds()))+"s", nonce) {
 				t.Fatal("the scheduled agent stopped at Claude Code's bypassPermissions dialog")
 			}
 		}
