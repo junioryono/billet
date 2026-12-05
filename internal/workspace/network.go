@@ -142,7 +142,12 @@ func BuildWithin(egress []string, registries []config.Registry, ceiling Network,
 	}
 
 	for _, r := range registries {
-		hosts, _ := config.RegistryHosts(r)
+		// A REGISTRY NAMED AND WITHOUT HOSTS IS REFUSED, never one passing every list by
+		// reaching nothing it could hold.
+		hosts, ok := config.RegistryHosts(r)
+		if !ok || len(hosts) == 0 {
+			return fmt.Errorf("build.registries names %q, which billet holds no hosts of", r)
+		}
 
 		if packages && config.RegistryCoveredByPackageHosts(r) {
 			continue

@@ -1162,7 +1162,8 @@ const (
 	//
 	// REFUSED, A DECLARATION NAMING REGISTRIES: an older node's strict decoder refuses the
 	// declaration's new field unread, so the plane fails such a build in words rather than
-	// launch it there. REPORTED, THE REFUSED NAMES: a node stops sending them to an older
+	// launch it there; and a node at it refuses an application naming registries on a
+	// registration that negotiated below it, answering a golden_build not attempted. REPORTED, THE REFUSED NAMES: a node stops sending them to an older
 	// plane, whose strict decoder would refuse the whole answer, and its golden fails without
 	// them. MinVersion does not move.
 	//

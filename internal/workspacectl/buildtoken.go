@@ -316,9 +316,10 @@ const maxGoldenDetail = 512
 // A NAME HOLDING A TOKEN'S BYTES AS THEY STAND IS NOT QUOTED, only counted: one holding
 // bearerRun bytes running of a bearer's body, in any case and across its labels (its resolver
 // lower-cased what its guest asked, and a label ends at a dot), whatever order its names come
-// in, or shaped as GitHub's tokens are. And when the names together hold eight such bytes, or
-// the build was handed a token none of bearers is (unaccounted: one this process did not mint,
-// before its restart or another controller's), every name but a registry's host is counted.
+// in, or shaped as GitHub's tokens are. And when the guest's names together (every one but a
+// registry's host) hold eight such bytes, or the build was handed a token none of bearers is
+// (unaccounted: one this process did not mint, before its restart or another controller's),
+// every name but a registry's host is counted.
 // A registry's host, billet's own name, is always quoted. A guest that encoded a token on
 // purpose would pass this; what keeps a token from a build's guest is its removal before
 // anything of the repository runs, and its revocation, never this.
