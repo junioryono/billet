@@ -58,9 +58,123 @@ type agentLineage struct {
 	Owner   bool   `json:"owner"`
 	Request string `json:"request"`
 	Prompt  bool   `json:"prompt"`
+	// Replaced is an attempt that replaced an earlier one of its start, which ended as it began
+	// (#1464).
+	Replaced bool `json:"replaced"`
+	// PromptAsked is a scheduled run whose prompt an agent before this attempt was asked, or may
+	// have been (#1464): a hook of the agent it replaced recorded, or that agent's record or
+	// lineage could not be read, or its lineage said so. Kept from attempt to attempt, so no later
+	// begin asks it again.
+	PromptAsked bool `json:"prompt_asked"`
 }
 
-var lineageMembers = map[string]bool{"attempt": true, "owner": true, "request": true, "prompt": true}
+var lineageMembers = map[string]bool{"attempt": true, "owner": true, "request": true, "prompt": true,
+	"replaced": true, "prompt_asked": true}
+
+// promptAskedBefore says the lineage at path holds that a scheduled run's prompt was asked of an
+// agent before attempt, or may: a lineage whose write failed is not there or names another
+// attempt, so one that is not there, cannot be read or names another attempt may say so. None
+// where no attempt is recorded before (a first begin), or no lineage is kept.
+func promptAskedBefore(path, attempt string, roots func(iofs.FileInfo) bool) bool {
+	if path == "" || attempt == "" {
+		return false
+	}
+
+	var l agentLineage
+	if err := readRootRecord(path, roots, lineageMembers, &l); err != nil || l.Attempt != attempt {
+		return true
+	}
+
+	return l.PromptAsked
+}
+
+// defaultAgentFinished is where a scheduled run's finish is latched before its agent is started
+// again (#1464), root's.
+const defaultAgentFinished = "/run/billet/agent-finished"
+
+// agentFinish is a scheduled run's attempt whose agent recorded it finished before another
+// attempt replaced it, and when the supervisor or that attempt's begin latched it.
+type agentFinish struct {
+	Attempt string    `json:"attempt"`
+	At      time.Time `json:"at"`
+}
+
+var finishMembers = map[string]bool{"attempt": true, "at": true}
+
+// latchedFinish is the attempt whose finish is latched at path: "" where none is, and an error
+// where one may be and cannot be read.
+func latchedFinish(path string, roots func(iofs.FileInfo) bool) (string, error) {
+	attempt, _, err := latchedFinishAt(path, roots)
+
+	return attempt, err
+}
+
+// latchedFinishAt is latchedFinish and when it was latched, RFC 3339 in UTC to the second.
+func latchedFinishAt(path string, roots func(iofs.FileInfo) bool) (string, string, error) {
+	var f agentFinish
+
+	switch err := readRootRecord(path, roots, finishMembers, &f); {
+	case errors.Is(err, os.ErrNotExist):
+		return "", "", nil
+	case err != nil:
+		return "", "", err
+	case !attemptRe.MatchString(f.Attempt) || f.At.IsZero():
+		return "", "", errors.New("the scheduled run's latched finish is not one")
+	}
+
+	return f.Attempt, f.At.UTC().Truncate(time.Second).Format(time.RFC3339), nil
+}
+
+// runFinished says a scheduled run's finish is latched at path, or may be: one that cannot be read
+// may say so, and no run is told to go on over it.
+func runFinished(path string, roots func(iofs.FileInfo) bool) bool {
+	if path == "" {
+		return false
+	}
+
+	attempt, err := latchedFinish(path, roots)
+
+	return err != nil || attempt != ""
+}
+
+// mayHaveFinished says the agent of attempt recorded it finished, or its hooks' record cannot be
+// read and may say so: the continuation is never sent on could-not-tell.
+func mayHaveFinished(state, attempt string) bool {
+	if attempt == "" {
+		return false
+	}
+
+	rec := guestagentstate.ReadRecord(filepath.Join(state, recordName(attempt)))
+
+	return rec.State == guestagentstate.StateUnknown ||
+		rec.State == guestagentstate.StateFinished && rec.Attempt == attempt
+}
+
+// finishedBefore says the agent of attempt recorded it finished, as its hooks' record in state
+// says: a record that cannot be read, or of another attempt, is no finish.
+func finishedBefore(state, attempt string) bool {
+	if attempt == "" {
+		return false
+	}
+
+	rec := guestagentstate.ReadRecord(filepath.Join(state, recordName(attempt)))
+
+	return rec.State == guestagentstate.StateFinished && rec.Attempt == attempt
+}
+
+// latchFinish latches attempt's finish at path, root's, at now, where no finish is latched already;
+// a latch there that cannot be read may be one, and is never written over.
+func latchFinish(path, attempt string, roots func(iofs.FileInfo) bool, now time.Time) error {
+	// THE FIRST FINISH STANDS: the run finished then, whatever finished after.
+	switch a, err := latchedFinish(path, roots); {
+	case err != nil:
+		return fmt.Errorf("a finish latched before cannot be read: %w", err)
+	case a != "":
+		return nil
+	}
+
+	return writeRootRecord(path, agentFinish{Attempt: attempt, At: now.UTC().Truncate(time.Second)})
+}
 
 // lineageOf is attempt's lineage at path, and false where it names another attempt or cannot be
 // read: what it says of no other attempt is nothing.

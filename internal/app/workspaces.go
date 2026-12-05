@@ -178,8 +178,10 @@ func NodeWorkspaceCapability(ctx context.Context, p provider.Provider, log *slog
 	}
 
 	// WHETHER IT REFUSES ITS OWN PUBLIC ADDRESS (#1437), said only by a node that learns one:
-	// one that learns none omits it, so its registration reaches an older plane as before.
-	if refuser, ok := p.(provider.OwnAddressRefuser); ok && c.Runs {
+	// one that learns none omits it, so its registration reaches an older plane as before. SAID
+	// WHATEVER OF THE THREE IT DOES (#1511): a host that runs sessions or builds goldens, and no
+	// workspace yet, is placed them only on its yes where that is required.
+	if refuser, ok := p.(provider.OwnAddressRefuser); ok {
 		switch learns, refuses := refuser.OwnAddress(); {
 		case refuses:
 			c.OwnAddress = nodeapi.OwnAddressRefused

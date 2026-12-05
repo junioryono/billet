@@ -53,8 +53,19 @@ func (s scheduleAgents) AgentState(ctx context.Context, ws workspace.Workspace) 
 		return schedulectl.Agent{}
 	}
 
+	// A FINISH LATCHED BEFORE A RESTART (#1464) IS ITS GUEST'S WORD, AS THE REST IS: one whose time
+	// is not one is no read at all.
+	var finishedAt time.Time
+
+	if got.FinishedAttempt != "" {
+		if finishedAt, err = time.Parse(time.RFC3339, got.FinishedAt); err != nil {
+			return schedulectl.Agent{}
+		}
+	}
+
 	return schedulectl.Agent{Read: true, Session: got.Session, State: got.State, Event: got.Event, At: at,
-		Restarts: got.Restarts}
+		Restarts: got.Restarts, Replaced: got.Replaced, FinishedAttempt: got.FinishedAttempt,
+		FinishedAt: finishedAt, StartRequest: got.StartRequest, StartOutcome: got.StartOutcome}
 }
 
 // scheduleBranches is the edge's read of a workspace's checkout, its branch alone: the

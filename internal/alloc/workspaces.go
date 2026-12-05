@@ -309,7 +309,7 @@ func (a *Allocator) createWorkspaceTx(ctx context.Context, tx *sql.Tx, req Creat
 				return c.runs && n.wire >= max(WorkspaceWireVersion, req.MinWire) &&
 					n.provider == golden.Provider &&
 					c.store == golden.StoreID && matching[n.name] && (golden.Shared || present[n.name]) &&
-					(req.ForkedFrom == "" || c.forks) && a.ownAddressAdmits(c)
+					(req.ForkedFrom == "" || c.forks) && a.guestAdmits(c)
 			})
 		if err != nil {
 			return err
@@ -318,7 +318,7 @@ func (a *Allocator) createWorkspaceTx(ctx context.Context, tx *sql.Tx, req Creat
 		if !ok {
 			return fmt.Errorf("%w for a workspace of golden %s: no host that runs workspaces on its "+
 				"store, with its fingerprint%s, has %d vCPU and %s free", ErrNoCapacity, golden.ID,
-				a.ownAddressWords(), golden.VCPU, golden.Memory)
+				a.guestWords(), golden.VCPU, golden.Memory)
 		}
 
 		wsID, err := newLeaseID()
@@ -1396,7 +1396,7 @@ func (a *Allocator) BeginResume(ctx context.Context, id string, epoch int64) (wo
 		node, site, cost, ok, err := a.placeWorkspaceCompute(ctx, tx, golden.VCPU, golden.Memory,
 			func(n nodeRow, c workspaceCaps) bool {
 				return matches && c.runs && c.suspends && n.wire >= max(SuspendsWireVersion, WorkspaceWireVersion) &&
-					n.name == gen.Node && a.ownAddressAdmits(c) &&
+					n.name == gen.Node && a.guestAdmits(c) &&
 					n.provider == golden.Provider && c.store == gen.StoreID
 			})
 		if err != nil {
@@ -1404,7 +1404,7 @@ func (a *Allocator) BeginResume(ctx context.Context, id string, epoch int64) (wo
 		}
 
 		if !ok {
-			unsaid := ""
+			unsaid := ", is still learning its own public address (node.egress.own_address)"
 			if a.requireOwnAddress {
 				unsaid = ", has not said it refuses its own public address " +
 					"(server.workspaces.network.egress.require_own_address)"
@@ -2029,6 +2029,27 @@ func (a *Allocator) SetWorkspaceSecretsRefusal(ctx context.Context, id string, w
 	})
 }
 
+// SetWorkspaceHomePersistRefusal records why a workspace's home persists none of its
+// directories (#1339), or clears it with the zero refusal, which records no refusal and
+// never a link: an observation, as the secrets' refusal is, which moves no epoch and writes
+// nothing the ledger already holds. A reason outside the closed set is refused.
+func (a *Allocator) SetWorkspaceHomePersistRefusal(ctx context.Context, id string,
+	why workspace.HomePersistRefusal,
+) error {
+	if why != "" && !why.Valid() {
+		return errors.New("alloc: a workspace's home persist refusal is one of its closed reasons, and this is none")
+	}
+
+	return a.db.Tx(ctx, func(tx *sql.Tx) error {
+		if _, err := state.WriteQueries(tx).SetWorkspaceHomePersistRefusal(ctx,
+			ledgerdb.SetWorkspaceHomePersistRefusalParams{ID: id, HomePersistRefusal: string(why)}); err != nil {
+			return fmt.Errorf("alloc: record why workspace %s's home persists none of its directories: %w", id, err)
+		}
+
+		return nil
+	})
+}
+
 // SetWorkspaceClone records what became of a workspace's clone (#1150), over a clone
 // still pending and only when it changes: an observation, as a refusal is, which moves no
 // epoch. A state that is not an outcome, or a refusal whose reason is outside the closed
@@ -2494,7 +2515,8 @@ func workspaceFrom(r ledgerdb.Workspace) workspace.Workspace {
 		CloneRefusal: workspace.CloneRefusal(r.CloneRefusal),
 		Conversation: r.Conversation, ConversationResumed: r.ConversationResumed == 1,
 		CheckoutBranch: r.CheckoutBranch, ConversationHome: r.ConversationHome, ResumeHome: r.ResumeHome,
-		HomeUnsettled: r.HomeUnsettled,
+		HomeUnsettled:      r.HomeUnsettled,
+		HomePersistRefusal: workspace.HomePersistRefusal(r.HomePersistRefusal),
 	}
 }
 

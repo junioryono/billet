@@ -226,6 +226,14 @@ func (p *Plane) WorkspaceCommand(
 			if d.Home.Backend == config.HomesCephFS {
 				pend.minWire = max(pend.minWire, nodeapi.VersionPlaneHomes)
 			}
+
+			// THE DIRECTORIES IT PERSISTS ONLY TO A PROCESS THAT NAMES THEM TO ITS GUEST
+			// (VersionHomePersist, #1339): an older one decodes the command leniently and
+			// would drop them, starting a guest whose sign-ins stay on its own disk with
+			// nothing said.
+			if len(d.Home.Persist) > 0 {
+				pend.minWire = max(pend.minWire, nodeapi.VersionHomePersist)
+			}
 		}
 	}
 
@@ -269,9 +277,10 @@ func (p *Plane) WorkspaceCommand(
 		pend.needsForks = true
 	}
 
-	// A WORKSPACE'S START ONLY TO A PROCESS THAT SAID IT REFUSES ITS OWN ADDRESS, where the
-	// deployment requires it (#1437): placement read the process registered then.
-	pend.needsOwnAddress = p.requireOwnAddress && nodeapi.LaunchesWorkspace(kind)
+	// A WORKSPACE'S START, A BROWSER SESSION'S AND A GOLDEN BUILD'S ONLY TO A PROCESS THAT SAID
+	// IT REFUSES ITS OWN ADDRESS, where the deployment requires it (#1437, #1511): placement
+	// read the process registered then.
+	pend.needsOwnAddress = p.requireOwnAddress && startsDrivenGuest(kind)
 
 	// A BROWSER SESSION'S START ONLY AT A SITE server.browsers.sites NAMES, as placement chose.
 	pend.needsBrowserSite = kind == nodeapi.CommandBrowserLaunch
@@ -565,6 +574,13 @@ func refusedDeliveries(kind nodeapi.CommandKind, body nodeapi.WorkspaceCommand) 
 			return fmt.Sprintf("carries a token for %s to a workspace of %s", d.Repository, body.Repository)
 		}
 
+		// WHAT A HOME PERSISTS ON A LAUNCH OR A FORK ALONE (#1339), as the node holds it: a resume
+		// restores its own suspension, and a renewal hands a running guest a credential alone.
+		if d.Home != nil && len(d.Home.Persist) > 0 && kind != nodeapi.CommandWorkspaceLaunch &&
+			kind != nodeapi.CommandWorkspaceFork {
+			return "names a home's persisted directories, and only a launch or a fork does"
+		}
+
 		// A BUILD'S TOKEN ON A BUILD'S POLL ALONE, and a poll carries nothing else: a workspace's
 		// guest is never handed a build's token, nor a build's guest a workspace's delivery.
 		switch {
@@ -626,9 +642,14 @@ func (h *handler) openWorkspaceComputes(w http.ResponseWriter, r *http.Request) 
 	writeJSON(w, http.StatusOK, out)
 }
 
-// negotiatedWorkspaces is the workspace capability a registration may carry at the
-// version it negotiated: none below VersionWorkspaces, so a pairing that negotiated
-// lower is placed no workspace, whatever it sent.
+// startsDrivenGuest says whether kind starts a guest a person or a repository drives: a
+// workspace's VMM, a browser session's or a golden build's, which require_own_address holds
+// to a host that refuses its own address (#1511).
+func startsDrivenGuest(kind nodeapi.CommandKind) bool {
+	return nodeapi.LaunchesWorkspace(kind) || kind == nodeapi.CommandBrowserLaunch ||
+		kind == nodeapi.CommandGoldenBuild
+}
+
 // ownAddressSaid is what req says of its node's own address, as negotiated: A REGISTRATION NAMING
 // NO PROCESS NEVER SAYS YES (#1437). It keeps the name's process, and can vouch for nothing that
 // process enforces, so its yes is recorded as could-not-tell, for placement and delivery alike.
@@ -640,6 +661,9 @@ func ownAddressSaid(req nodeapi.RegisterRequest, negotiated nodeapi.WorkspaceCap
 	return negotiated.OwnAddress
 }
 
+// negotiatedWorkspaces is the workspace capability a registration may carry at the
+// version it negotiated: none below VersionWorkspaces, so a pairing that negotiated
+// lower is placed no workspace, whatever it sent.
 func negotiatedWorkspaces(capability *nodeapi.WorkspaceCapability, negotiated int) nodeapi.WorkspaceCapability {
 	if capability == nil || negotiated < nodeapi.VersionWorkspaces {
 		return nodeapi.WorkspaceCapability{}

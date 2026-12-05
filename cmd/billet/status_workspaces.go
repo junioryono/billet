@@ -112,9 +112,11 @@ func workspaceStatusLines(open []workspace.Workspace, computes []workspace.Compu
 	return lines
 }
 
-// printOwnAddresses says whether each host that runs workspaces refuses its own public address
-// to every one (#1437), as its newest registration said: never the address, which no node
-// sends. Under require_own_address it names every host that is placed no workspace, and why.
+// printOwnAddresses says whether each host that runs workspaces or browser sessions or builds
+// goldens refuses its own public address (#1437, #1511), as its newest registration said: never
+// the address, which no node sends. Under require_own_address it names every host that is placed
+// none of them, and why; with nothing required it names each host still learning one, which is
+// placed no workspace and no session.
 //
 // IT NEVER FAILS THE COMMAND, for the reason printController does not.
 func printOwnAddresses(ctx context.Context, env cli.Env, a *alloc.Allocator, cfg *config.Config) {
@@ -133,30 +135,37 @@ func printOwnAddresses(ctx context.Context, env cli.Env, a *alloc.Allocator, cfg
 	}
 }
 
-// ownAddressLines renders what each workspace host said of its own address: nothing when no
-// host refuses one and none is required.
+// ownAddressLines renders what each host of workspaces, browser sessions or golden builds said
+// of its own address: nothing when no host refuses one, none is required and none is still
+// learning one; and with nothing required, of the hosts that do not refuse it, only those still
+// learning, which alone are placed less for it.
 func ownAddressLines(hosts map[string]string, required bool) []string {
-	refusing := 0
+	refusing, learning := 0, false
 
 	names := make([]string, 0, len(hosts))
 	for n, said := range hosts {
 		names = append(names, n)
 
-		if said == alloc.OwnAddressYes {
+		switch said {
+		case alloc.OwnAddressYes:
 			refusing++
+		case alloc.OwnAddressCouldNotTell:
+			learning = true
 		}
 	}
 
-	if refusing == 0 && !required {
+	// A HOST STILL LEARNING ONE IS ALWAYS NAMED: it is placed no workspace and no session, whatever
+	// is required (#1511).
+	if refusing == 0 && !required && !learning {
 		return nil
 	}
 
 	sort.Strings(names)
 
-	head := fmt.Sprintf("own addr  %d of %d workspace host(s) refuse their own public address to every workspace",
-		refusing, len(hosts))
+	head := fmt.Sprintf("own addr  %d of %d host(s) of workspaces, browser sessions or golden builds refuse their "+
+		"own public address", refusing, len(hosts))
 	if required {
-		head += "; require_own_address places a workspace on no other"
+		head += "; require_own_address places none of them on any other"
 	}
 
 	lines := []string{head}
@@ -167,10 +176,18 @@ func ownAddressLines(hosts map[string]string, required bool) []string {
 		switch hosts[n] {
 		case alloc.OwnAddressYes:
 			continue
+		case alloc.OwnAddressCouldNotTell:
+		default:
+			if !required {
+				continue
+			}
+		}
+
+		switch hosts[n] {
 		case alloc.OwnAddressNo:
 			why = "learns none (no node.egress.own_address)"
 		case alloc.OwnAddressCouldNotTell:
-			why = "learns one and has learned none yet"
+			why = "learns one and has learned none yet; placed no workspace or browser session until it does"
 		default:
 			why = "too old to say"
 		}

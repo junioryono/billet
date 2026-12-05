@@ -320,14 +320,20 @@ func serveReleased(ctx context.Context, env cli.Env, fd int, linger time.Duratio
 		slog.New(slog.NewTextHandler(env.Stderr, nil)))
 }
 
-// home is `billet guest home unmount`. A home is mounted by the secrets' receiver,
+// home is `billet guest home unmount|persist`. A home is mounted by the secrets' receiver,
 // which is handed it (mountHome), never by a command that reads it from anywhere.
 func home(env cli.Env, args []string) error {
-	if len(args) > 0 && args[0] == "unmount" {
-		return homeUnmount(env, args[1:])
+	if len(args) > 0 {
+		switch args[0] {
+		case "unmount":
+			return homeUnmount(env, args[1:])
+		case "persist":
+			return homePersist(env, args[1:])
+		}
 	}
 
-	return errors.New("usage: billet guest home unmount [--target DIR]")
+	return errors.New("usage: billet guest home unmount [--target DIR] | persist --entries JSON [--home DIR] " +
+		"[--account-home DIR]")
 }
 
 // homeUnmount is `billet guest home unmount`, the step a suspension's barrier takes.

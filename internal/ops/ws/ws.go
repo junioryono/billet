@@ -505,6 +505,9 @@ func printWorkspace(out io.Writer, ws apiwire.WorkspaceResponse, asJSON bool) er
 	if ws.SecretsRefusal != "" {
 		fmt.Fprintf(out, "  secrets:     %s\n", ws.SecretsRefusal)
 	}
+	if ws.HomePersistRefusal != "" {
+		fmt.Fprintf(out, "  persisted:   %s\n", ws.HomePersistRefusal)
+	}
 	if line := workspace.DescribeClone(ws.Repository, ws.Ref, workspace.CloneState(ws.Clone),
 		ws.CloneRefusal); line != "" {
 		fmt.Fprintf(out, "  checkout:    %s\n", line)

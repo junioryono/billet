@@ -268,7 +268,10 @@
             "path": "Command.workspace.deliveries[0].home.ceph.path",
             "entity": "Command.workspace.deliveries[0].home.ceph.entity",
             "key": "Command.workspace.deliveries[0].home.ceph.key"
-          }
+          },
+          "persist": [
+            "Command.workspace.deliveries[0].home.persist[0]"
+          ]
         }
       }
     ],
@@ -306,7 +309,10 @@
         "path": "Command.workspace.home.ceph.path",
         "entity": "Command.workspace.home.ceph.entity",
         "key": "Command.workspace.home.ceph.key"
-      }
+      },
+      "persist": [
+        "Command.workspace.home.persist[0]"
+      ]
     },
     "application": {
       "declaration": "Command.workspace.application.declaration",
@@ -337,13 +343,7 @@
         "digest": "Command.workspace.browser.profile.digest"
       },
       "launch": "Command.workspace.browser.launch",
-      "save_within_ms": 1406290299,
-      "probe": {
-        "url": "Command.workspace.browser.probe.url",
-        "signed_in": "Command.workspace.browser.probe.signed_in",
-        "signed_out": "Command.workspace.browser.probe.signed_out",
-        "within_ms": 723666211
-      }
+      "save_within_ms": 1406290299
     },
     "home_probe": {
       "efs": {

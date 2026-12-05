@@ -188,7 +188,7 @@ const (
 	MinVersion = 12
 
 	// Version is the newest wire this build speaks, and the one it prefers.
-	Version = 89
+	Version = 90
 
 	// VersionNodeRelease is the version from which a registration names the
 	// node's release.
@@ -1185,6 +1185,18 @@ const (
 	// it, as this one did, and Wire answers it for a declaration naming it.
 	VersionBuildRegistries = 88
 
+	// VersionHomePersist is the version from which a workspace's start carries the
+	// directories its owner's home persists (HomeDelivery.Persist, #1339), which the node
+	// names to its guest beside the home's kind, and from which a node answers a start
+	// whose guest's golden predates their links (WorkspaceResult.HomePersistUnsupported).
+	//
+	// REPORTED, NEVER REFUSED: the plane sends the list only to a node at it, and records a
+	// workspace started below it, or answered so, as one whose home persists nothing, which
+	// starts all the same; an older node would drop the list it decodes leniently. A node
+	// zeroes the answer below it, which an older plane's strict decoder would refuse.
+	// MinVersion does not move.
+	VersionHomePersist = 89
+
 	// VersionBrowserProbe is the version from which a node runs a browser session's
 	// signed-in probe (#1032): CommandBrowserProbe asks the session's engine to open an
 	// application's URL in a page of its own and read which of its two selectors matches,
@@ -1193,7 +1205,7 @@ const (
 	// REFUSED: the plane places a context's keep-alive session only on a node at it
 	// (alloc.KeepAliveWireVersion), and sends a probe to no node below it, so no older node
 	// is asked what it cannot answer. MinVersion does not move.
-	VersionBrowserProbe = 89
+	VersionBrowserProbe = 90
 )
 
 // UpgradeClaimEvery is how often a node reports its host's upgrade claim: often

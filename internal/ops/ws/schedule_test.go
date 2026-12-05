@@ -112,3 +112,35 @@ func TestAScheduleIsShownAsTheEditorReadsIt(t *testing.T) {
 		t.Errorf("a workspace its run did not suspend is listed as suspended:\n%s", out.String())
 	}
 }
+
+// A RUN WHOSE AGENT WAS STARTED AGAIN SAYS SO IN ITS ROW (#1464, #1462): its supervisor's restarts
+// and its owner's starts, each counted, and nothing for a run whose agent ran straight through.
+func TestARunsRowSaysItsAgentWasStartedAgain(t *testing.T) {
+	t.Parallel()
+
+	for _, c := range []struct {
+		restarts, ownerStarts int
+		says                  string
+	}{
+		{says: "finished\t"},
+		{restarts: 1, says: "finished [its agent restarted once after a crash]"},
+		{restarts: 3, ownerStarts: 1,
+			says: "finished [its agent restarted 3 times after crashes; started again once by its owner]"},
+		{ownerStarts: 2, says: "finished [started again 2 times by its owner]"},
+	} {
+		var out strings.Builder
+
+		if err := printRuns(&out, []apiwire.RunResponse{{Slot: "2026-12-03T09:00:00Z", State: "ended",
+			Outcome: "finished", AgentRestarts: c.restarts, AgentOwnerStarts: c.ownerStarts}}); err != nil {
+			t.Fatal(err)
+		}
+
+		row := strings.Join(strings.Fields(strings.SplitN(out.String(), "\n", 3)[1]), " ")
+		want := strings.Join(strings.Fields(strings.ReplaceAll(c.says, "\t", " ")), " ")
+
+		if !strings.Contains(row, want) || c.restarts == 0 && c.ownerStarts == 0 && strings.Contains(row, "[") {
+			t.Errorf("%d restarts and %d owner's starts print %q, want it to say %q", c.restarts, c.ownerStarts,
+				row, want)
+		}
+	}
+}

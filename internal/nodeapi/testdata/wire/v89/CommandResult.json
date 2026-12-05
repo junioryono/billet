@@ -97,10 +97,6 @@
       },
       "nothing_kept": true
     },
-    "probed": {
-      "answer": "CommandResult.workspace.probed.answer",
-      "reason": "CommandResult.workspace.probed.reason"
-    },
     "profile_absent": true,
     "secrets_not_received": true,
     "secrets_held": {
@@ -108,6 +104,7 @@
       "sequence": 1934863907
     },
     "token_unsupported": true,
+    "home_persist_unsupported": true,
     "checkout_unsaved": true,
     "checkout_unread": true,
     "clone": {

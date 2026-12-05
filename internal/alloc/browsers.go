@@ -187,7 +187,7 @@ func (a *Allocator) createSessionTx(ctx context.Context, tx *sql.Tx, req Browser
 
 		node, site, cost, ok, err := a.placeWorkspaceCompute(ctx, tx, golden.VCPU, golden.Memory,
 			func(n nodeRow, c workspaceCaps) bool {
-				return c.browsers && n.wire >= minWire && a.browserSiteOffered(n.site) &&
+				return c.browsers && n.wire >= minWire && a.browserSiteOffered(n.site) && a.guestAdmits(c) &&
 					n.provider == golden.Provider && c.store == golden.StoreID && matching[n.name] &&
 					(golden.Shared || present[n.name])
 			})
@@ -197,8 +197,8 @@ func (a *Allocator) createSessionTx(ctx context.Context, tx *sql.Tx, req Browser
 
 		if !ok {
 			return fmt.Errorf("%w for a browser session of golden %s: no host that runs browser sessions on its "+
-				"store%s, with its fingerprint, has %d vCPU and %s free", ErrNoCapacity, golden.ID,
-				a.browserSiteWords(), golden.VCPU, golden.Memory)
+				"store%s%s, with its fingerprint, has %d vCPU and %s free", ErrNoCapacity, golden.ID,
+				a.browserSiteWords(), a.guestWords(), golden.VCPU, golden.Memory)
 		}
 
 		sessionID, err := newLeaseID()

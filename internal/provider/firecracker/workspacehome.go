@@ -26,6 +26,11 @@ var _ provider.WorkspaceHomeServer = (*Provider)(nil)
 // home's mount before it starts the agent, and to start none without it.
 const homeMetadataKey = "home"
 
+// homePersistMetadataKey is the guest's metadata key naming the directories its home
+// persists (#1339), a JSON array of paths under the workspace account's ~, written beside
+// homeMetadataKey and only with it.
+const homePersistMetadataKey = "home-persist"
+
 // errHomeUnanswered is a push whose receiver did not answer, or did not mount the home:
 // whether the guest has it cannot be told, so a launch leaves its fork running, unmarked
 // and held at its checkout, and is asked again, as errSecretsUnanswered does.

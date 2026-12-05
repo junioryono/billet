@@ -45,9 +45,31 @@ type Agent struct {
 	Read                  bool
 	Session, State, Event string
 	At                    time.Time
-	// Restarts is how many times in a row its guest's supervisor has started it again (#1391).
+	// Restarts is how many times its guest's supervisor has started it again (#1391), over the
+	// whole run for a scheduled run's agent (#1464); Replaced says the attempt that runs replaced an
+	// earlier one of its start, which ended as it began.
 	Restarts int
+	Replaced bool
+	// FinishedAttempt is an attempt whose agent recorded the run finished before another attempt
+	// replaced it, latched by its guest, and FinishedAt when (#1464).
+	FinishedAttempt string
+	FinishedAt      time.Time
+	// StartRequest is the last start of the agent its owner asked (#1462), by its identity, and
+	// StartOutcome what became of it.
+	StartRequest, StartOutcome string
 }
+
+// ownerStarted says an owner's start of the agent started it, or it ended as it started (#1462):
+// one refused, abandoned, still under way or untold is no start of it.
+func ownerStarted(a Agent) bool {
+	return a.StartRequest != "" && (a.StartOutcome == agentStartStarted || a.StartOutcome == agentStartEnded)
+}
+
+// What became of an owner's start, as its guest reports it (#1462).
+const (
+	agentStartStarted = "started"
+	agentStartEnded   = "ended"
+)
 
 // AgentStates read a running workspace's agent, bounded, never an error.
 type AgentStates interface {
@@ -558,15 +580,58 @@ func (c *Controller) running(ctx context.Context, run schedule.Run) error {
 	c.reads[run.ID] = now
 	agent := c.agents.AgentState(ctx, ws)
 
+	// WHAT ITS RECORD SAYS OF ITS AGENT STARTED AGAIN (#1464), kept before anything is judged: the
+	// most restarts its guest's supervisor was seen to count, and each start its owner asked, counted
+	// once by its identity, so a controller that takes over never counts one twice.
+	if agent.Read && (agent.Restarts > run.AgentRestarts ||
+		ownerStarted(agent) && agent.StartRequest != run.AgentOwnerStartRequest) {
+		moved, err := c.alloc.MoveRun(ctx, run.ID, run.Epoch, func(r *schedule.Run) error {
+			r.AgentRestarts = max(r.AgentRestarts, agent.Restarts)
+
+			if ownerStarted(agent) && agent.StartRequest != r.AgentOwnerStartRequest {
+				r.AgentOwnerStarts++
+				r.AgentOwnerStartRequest = agent.StartRequest
+			}
+
+			return nil
+		})
+		if err != nil {
+			delete(c.reads, run.ID)
+
+			return err
+		}
+
+		run = moved
+	}
+
 	// AN AGENT THAT EXITED FOR GOOD (#1391), as its guest's supervisor says: by its own
 	// choice, its stop, or a crash past its restarts. Nothing will finish this run, which ends
 	// failed unless its agent recorded it finished; a deliberate exit too, since the guest's
 	// word buys no kinder outcome than a run that did not finish.
 	exited := agent.Read && agent.Session == agentSessionExited
 
-	// AN AGENT STARTED AGAIN, as its guest says whenever it is asked, never only while it waits.
-	if agent.Read && (agent.Session == agentSessionRestarting || agent.Restarts > 0) {
+	// AN AGENT STARTED AGAIN, as its guest says whenever it is asked, never only while it waits: by its
+	// supervisor, or by its start's own fallback, whose attempt replaced the one that began (#1464).
+	if agent.Read && (agent.Session == agentSessionRestarting || agent.Restarts > 0 || agent.Replaced) {
 		c.restarted[run.ID] = true
+	}
+
+	// A FINISH ITS GUEST LATCHED BEFORE ITS AGENT WAS STARTED AGAIN (#1464) ends the run as any
+	// finished does, once, whatever the attempt that runs now has recorded: a finish, a crash and a
+	// restart between two reads is never lost.
+	// THE ATTEMPT'S OWN FINISHED IS RECORDED AS ITS HOOKS RECORDED IT, below, its event and time kept.
+	if agent.Read && agent.FinishedAttempt != "" && agent.State != agentFinished {
+		_, err := c.alloc.MoveRun(ctx, run.ID, run.Epoch, func(r *schedule.Run) error {
+			r.AgentState, r.AgentEvent, r.AgentAt, r.AgentSeenAt = agentFinished, "", agent.FinishedAt, now
+			r.State, r.Outcome = schedule.RunEnding, schedule.OutcomeFinished
+
+			return nil
+		})
+		if err != nil {
+			delete(c.reads, run.ID)
+		}
+
+		return err
 	}
 
 	// AN AGENT ITS SUPERVISOR IS STARTING AGAIN holds the run, unless the agent that ended had

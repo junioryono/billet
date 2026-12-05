@@ -392,7 +392,7 @@ type UpsertBrowserKeepAliveParams struct {
 }
 
 // Browser context keep-alive: a context's schedule, its runs, and what its signed-in probe
-// answered (migration 122, #1032).
+// answered (migration 124, #1032).
 // Set a context's keep-alive: its interval, its probe, its next slot and the id of these
 // settings, clearing a pause and the count of unknowns. The same interval and probe set
 // again keep their slot, and the same probe its settings' id (an interval says nothing of

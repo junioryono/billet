@@ -238,3 +238,51 @@ func TestACapabilityServesTheHomesItLists(t *testing.T) {
 		t.Error("a capability listing nothing serves a home")
 	}
 }
+
+// A START'S PERSISTED DIRECTORIES (#1339) are held to config's one rule wherever a home is
+// checked, and carried by the wire as written.
+func TestAHomesPersistedDirectoriesAreHeldToTheOneRule(t *testing.T) {
+	t.Parallel()
+
+	for _, d := range []WorkspaceDelivery{anEFSHome(), aCephHome()} {
+		d.Home.Persist = []string{".aws/sso", ".config/gcloud"}
+		if err := d.Check(); err != nil {
+			t.Fatalf("a %s home persisting two directories was refused: %v", d.Home.Backend, err)
+		}
+
+		raw, err := json.Marshal(d)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		var back WorkspaceDelivery
+		if err := json.Unmarshal(raw, &back); err != nil || back.Home == nil ||
+			strings.Join(back.Home.Persist, ",") != ".aws/sso,.config/gcloud" {
+			t.Fatalf("the wire did not carry the persisted directories: %v, %s", err, raw)
+		}
+
+		for _, bad := range [][]string{{"/etc"}, {".ssh"}, {".aws", ".aws/sso"}, {"a/../b"}} {
+			d.Home.Persist = bad
+			if err := d.Check(); err == nil || !strings.Contains(err.Error(), "a home's persisted directories") {
+				t.Errorf("a %s home persisting %q was not refused by the rule: %v", d.Home.Backend, bad, err)
+			}
+		}
+	}
+}
+
+// A DESTROY LINKS NOTHING: a home it names carrying persisted directories is refused.
+func TestADestroyNamesNoPersistedDirectories(t *testing.T) {
+	t.Parallel()
+
+	for _, backend := range []string{config.HomesCephFS, config.HomesEFS} {
+		named := HomeDelivery{Backend: backend, Owner: HomeOwner{Org: 42, User: 7}}
+		if err := named.CheckNamed(); err != nil {
+			t.Fatalf("a %s home named by its owner alone was refused: %v", backend, err)
+		}
+
+		named.Persist = []string{".aws/sso"}
+		if err := named.CheckNamed(); err == nil || !strings.Contains(err.Error(), "persisted directories") {
+			t.Errorf("a destroy naming a %s home with persisted directories was not refused: %v", backend, err)
+		}
+	}
+}

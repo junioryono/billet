@@ -57,6 +57,13 @@ type WorkspaceResponse struct {
 	// to rebuild, or together they are past what a workspace receives (#1008). Empty when
 	// a set was applied or none was sent.
 	SecretsRefusal string `json:"secrets_refusal"`
+	// HomePersistRefusal says why its home persists none of the directories the
+	// deployment's homes keep (server.workspaces.homes.persist), so a tool's sign-in in it
+	// stays in it: its node, or its golden, naming the golden to rebuild, predates them
+	// (#1339). Empty is no refusal recorded: its start named them to a guest that reads
+	// them, none are kept, or its start's answer was lost and asked again. It is never
+	// evidence that each was linked, which is its guest's word, in its own log.
+	HomePersistRefusal string `json:"home_persist_refusal"`
 	// RemovalRefusal says why the last removal asked without discard was refused when it
 	// was carried out: its checkout held work that is nowhere else, or could not be read
 	// with its writes held, or it was not running (#1039). The workspace runs on. Empty
@@ -139,12 +146,15 @@ const (
 // Notification, Stop, other) and when, by the guest's clock. Beside restarting and exited
 // alone, Exit says how the agent ended (deliberate: it exited by its own choice, its owner's
 // /exit among them; stopped: it was told to stop; crashed; unknown); Restarts is how many
-// times in a row its supervisor has started it again, at most 5, after which it is left
-// exited, beside any session once it is one or more. Beside restarting, the state is none, or
+// times in a row its supervisor has started it again (over the whole run, for a scheduled run's
+// agent, #1464), at most 5, after which it is left exited, beside any session once it is one or more. Beside restarting, the state is none, or
 // the finished of the agent that ended, never of the one started again. StartRequest is the
 // last start of the agent its owner asked (#1462), by the identity its start's answer named,
 // and StartOutcome what became of it: starting, started, ended (it ended as it started),
-// not_started or unknown. Only a read the guest answered says any of them.
+// not_started or unknown. Replaced says the attempt that runs replaced an earlier one of the
+// same start, which ended as it began, and FinishedAttempt and FinishedAt a scheduled run's
+// attempt whose agent recorded it finished before it ended and was started again, and when
+// (#1464). Only a read the guest answered says any of them.
 type AgentState struct {
 	Read         string `json:"read"`
 	Why          string `json:"why,omitempty"`
@@ -157,6 +167,10 @@ type AgentState struct {
 	Restarts     int    `json:"restarts,omitempty"`
 	StartRequest string `json:"start_request,omitempty"`
 	StartOutcome string `json:"start_outcome,omitempty"`
+
+	Replaced        bool   `json:"replaced,omitempty"`
+	FinishedAttempt string `json:"finished_attempt,omitempty"`
+	FinishedAt      string `json:"finished_at,omitempty"`
 }
 
 // What became of an owner's start of a workspace's agent, as its guest reports it (#1462).

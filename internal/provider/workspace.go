@@ -53,6 +53,10 @@ type WorkspaceSpec struct {
 	// Deliveries are what the guest's delivery stage receives (#976): handed to it only
 	// once its fork is proved unique and released, never in what a restore installs.
 	Deliveries WorkspaceDeliveries
+	// HomePersist are the directories under the workspace account's ~ its owner's home
+	// keeps (#1339), which a backend names to its guest beside the home's kind; empty, or
+	// without a home, names none. No credential: the list is the operator's configuration.
+	HomePersist []string
 	// Name is the workspace's name, which its agent's Remote Control session is titled
 	// (#1151); empty names none, and the guest starts no agent.
 	Name string

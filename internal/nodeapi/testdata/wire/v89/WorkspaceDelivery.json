@@ -45,6 +45,9 @@
       "path": "WorkspaceDelivery.home.ceph.path",
       "entity": "WorkspaceDelivery.home.ceph.entity",
       "key": "WorkspaceDelivery.home.ceph.key"
-    }
+    },
+    "persist": [
+      "WorkspaceDelivery.home.persist[0]"
+    ]
   }
 }

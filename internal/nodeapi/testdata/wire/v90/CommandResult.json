@@ -1,0 +1,133 @@
+{
+  "id": "CommandResult.id",
+  "ok": true,
+  "error": "CommandResult.error",
+  "custody": true,
+  "draining": true,
+  "barrier_id": "CommandResult.barrier_id",
+  "instances": [
+    "CommandResult.instances[0]"
+  ],
+  "log": {
+    "held": true,
+    "cut": true,
+    "unreadable": 1997236290,
+    "lines": [
+      {
+        "line": 1407528106,
+        "at_ms": 999473901,
+        "text": "CommandResult.log.lines[0].text"
+      }
+    ]
+  },
+  "workspace": {
+    "hold": {
+      "state": "CommandResult.workspace.hold.state",
+      "reason": "CommandResult.workspace.hold.reason",
+      "commit": "CommandResult.workspace.hold.commit",
+      "digest": "CommandResult.workspace.hold.digest",
+      "token_held": true,
+      "tokens": [
+        {
+          "fingerprint": "CommandResult.workspace.hold.tokens[0].fingerprint",
+          "expires_at": "2059-07-17T20:08:05Z"
+        }
+      ],
+      "refused": [
+        "CommandResult.workspace.hold.refused[0]"
+      ],
+      "refused_incomplete": true
+    },
+    "stopped": true,
+    "nothing_started": true,
+    "not_attempted": true,
+    "aborted": true,
+    "absent": true,
+    "found": true,
+    "running": true,
+    "evidence": {
+      "deployment": "CommandResult.workspace.evidence.deployment",
+      "builder": "CommandResult.workspace.evidence.builder",
+      "scope": "CommandResult.workspace.evidence.scope",
+      "disk": "CommandResult.workspace.evidence.disk",
+      "fingerprint": "CommandResult.workspace.evidence.fingerprint",
+      "record": "CommandResult.workspace.evidence.record",
+      "state": "CommandResult.workspace.evidence.state",
+      "memory": "CommandResult.workspace.evidence.memory"
+    },
+    "golden_components": [
+      "CommandResult.workspace.golden_components[0]"
+    ],
+    "generation": {
+      "workspace": "CommandResult.workspace.generation.workspace",
+      "generation": "CommandResult.workspace.generation.generation",
+      "source": "CommandResult.workspace.generation.source",
+      "fingerprint": "CommandResult.workspace.generation.fingerprint",
+      "record": "CommandResult.workspace.generation.record",
+      "state": "CommandResult.workspace.generation.state",
+      "memory": "CommandResult.workspace.generation.memory",
+      "system_snap": "CommandResult.workspace.generation.system_snap",
+      "volume_snap": "CommandResult.workspace.generation.volume_snap"
+    },
+    "view_snap": "CommandResult.workspace.view_snap",
+    "fingerprint": "CommandResult.workspace.fingerprint",
+    "disks": [
+      {
+        "builder": "CommandResult.workspace.disks[0].builder",
+        "deployment": "CommandResult.workspace.disks[0].deployment",
+        "snapshot": "CommandResult.workspace.disks[0].snapshot",
+        "scope": "CommandResult.workspace.disks[0].scope",
+        "shared": true
+      }
+    ],
+    "reclaimed": [
+      "CommandResult.workspace.reclaimed[0]"
+    ],
+    "browser": {
+      "launch": "CommandResult.workspace.browser.launch",
+      "product": "CommandResult.workspace.browser.product",
+      "identity": "CommandResult.workspace.browser.identity",
+      "restore_ms": 1763809836,
+      "start_ms": 1652642483
+    },
+    "saved": {
+      "profile": {
+        "size": 555827399,
+        "digest": "CommandResult.workspace.saved.profile.digest"
+      },
+      "nothing_kept": true
+    },
+    "probed": {
+      "answer": "CommandResult.workspace.probed.answer",
+      "reason": "CommandResult.workspace.probed.reason"
+    },
+    "profile_absent": true,
+    "secrets_not_received": true,
+    "secrets_held": {
+      "epoch": 2134452322,
+      "sequence": 1934863907
+    },
+    "token_unsupported": true,
+    "home_persist_unsupported": true,
+    "checkout_unsaved": true,
+    "checkout_unread": true,
+    "clone": {
+      "state": "CommandResult.workspace.clone.state",
+      "reason": "CommandResult.workspace.clone.reason",
+      "commit": "CommandResult.workspace.clone.commit",
+      "golden_predates": true,
+      "not_asked": true
+    },
+    "probes": [
+      {
+        "target": "CommandResult.workspace.probes[0].target",
+        "outcome": "CommandResult.workspace.probes[0].outcome"
+      }
+    ],
+    "fork_refused": "CommandResult.workspace.fork_refused",
+    "home_unsettled": "CommandResult.workspace.home_unsettled",
+    "home_settled": true,
+    "agent_restarted": true,
+    "agent_not_restarted": true
+  }
+}
