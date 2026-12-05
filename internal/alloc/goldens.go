@@ -115,8 +115,20 @@ func (a *Allocator) RequestGoldenBuild(ctx context.Context, req GoldenBuildReque
 			ErrWorkspaceRefused)
 	}
 
-	if err := checkApplication(req); err != nil {
+	application, err := checkApplication(req)
+	if err != nil {
 		return workspace.Golden{}, workspace.Compute{}, err
+	}
+
+	// THE OLDEST WIRE ITS BUILD IS PLACED AT: an application's, and one naming registries a host
+	// that reaches them (#1513), which an older one would refuse unread.
+	var minWire int64
+
+	switch {
+	case application != nil && len(application.Build.Registries) > 0:
+		minWire = RegistriesGoldenWireVersion
+	case application != nil:
+		minWire = ApplicationGoldenWireVersion
 	}
 
 	var network string
@@ -137,7 +149,7 @@ func (a *Allocator) RequestGoldenBuild(ctx context.Context, req GoldenBuildReque
 
 	var compute workspace.Compute
 
-	err := a.db.Tx(ctx, func(tx *sql.Tx) error {
+	err = a.db.Tx(ctx, func(tx *sql.Tx) error {
 		if err := refuseIfSealed(ctx, tx); err != nil {
 			return err
 		}
@@ -149,19 +161,33 @@ func (a *Allocator) RequestGoldenBuild(ctx context.Context, req GoldenBuildReque
 		var provider config.ProviderKind
 
 		node, site, cost, ok, err := a.placeWorkspaceCompute(ctx, tx, req.VCPU, req.Memory,
-			func(_ nodeRow, c workspaceCaps) bool {
+			func(n nodeRow, c workspaceCaps) bool {
 				// AN APPLICATION ONLY WHERE ONE IS BUILT (#518): a host below the wire would
-				// build the image alone.
-				return c.builds && c.store != "" &&
-					(req.Application == "" || c.wire >= ApplicationGoldenWireVersion)
+				// build the image alone. A BROWSER GOLDEN ONLY AT A SITE ITS SESSIONS RUN AT
+				// (server.browsers.sites): one built elsewhere is kept in a store no session there
+				// restores from. ONLY ON A HOST THAT REFUSES ITS OWN ADDRESS where that is required
+				// (#1511), as everything a person or a repository drives there is.
+				return c.builds && c.store != "" && c.wire >= minWire && a.ownAddressAdmits(c) &&
+					(req.Kind != workspace.GoldenBrowser || a.browserSiteOffered(n.site))
 			})
 		if err != nil {
 			return err
 		}
 
 		if !ok {
-			return fmt.Errorf("%w for a golden build: no host that builds goldens has %d vCPU and %s free",
-				ErrNoCapacity, req.VCPU, req.Memory)
+			at := ""
+			if minWire > 0 {
+				at = fmt.Sprintf(" at wire %d or newer", minWire)
+			}
+
+			if req.Kind == workspace.GoldenBrowser {
+				at += a.browserSiteWords()
+			}
+
+			at += a.ownAddressWords()
+
+			return fmt.Errorf("%w for a golden build: no host that builds goldens%s has %d vCPU and %s free",
+				ErrNoCapacity, at, req.VCPU, req.Memory)
 		}
 
 		caps, err := readWorkspaceCaps(ctx, tx)
@@ -232,29 +258,30 @@ var commitRule = regexp.MustCompile(`^[0-9a-f]{40}$`)
 // digestRule is a file's digest as goldenspec.FileDigest writes it.
 var digestRule = regexp.MustCompile(`^sha256:[0-9a-f]{64}$`)
 
-// checkApplication refuses an application a golden could not be built from: one the rules
-// refuse, or one without the whole commit and the file's digest it was read with; none at
-// all is a golden of its image alone.
-func checkApplication(req GoldenBuildRequest) error {
+// checkApplication is the application a golden is built from, refused when a golden could
+// not be built from it: one the rules refuse, or one without the whole commit and the file's
+// digest it was read with; nil, none at all, is a golden of its image alone.
+func checkApplication(req GoldenBuildRequest) (*goldenspec.Spec, error) {
 	if req.Application == "" && req.ApplicationCommit == "" && req.ApplicationDigest == "" {
-		return nil
+		return nil, nil //nolint:nilnil // no application is a state, not an error
 	}
 
-	if _, err := goldenspec.Decode([]byte(req.Application)); err != nil {
-		return fmt.Errorf("%w: the golden's application: %w", ErrWorkspaceRefused, err)
+	spec, err := goldenspec.Decode([]byte(req.Application))
+	if err != nil {
+		return nil, fmt.Errorf("%w: the golden's application: %w", ErrWorkspaceRefused, err)
 	}
 
 	if !commitRule.MatchString(req.ApplicationCommit) {
-		return fmt.Errorf("%w: a golden's application is read at a whole commit, 40 lower-case hexadecimal "+
+		return nil, fmt.Errorf("%w: a golden's application is read at a whole commit, 40 lower-case hexadecimal "+
 			"digits", ErrWorkspaceRefused)
 	}
 
 	if !digestRule.MatchString(req.ApplicationDigest) {
-		return fmt.Errorf("%w: a golden's application names its file's digest, sha256:<64 hexadecimal digits>",
+		return nil, fmt.Errorf("%w: a golden's application names its file's digest, sha256:<64 hexadecimal digits>",
 			ErrWorkspaceRefused)
 	}
 
-	return nil
+	return &spec, nil
 }
 
 // RecordGoldenEvidence records what a golden build's capture published, from the

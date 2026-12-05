@@ -60,7 +60,9 @@ func (f *fakeApplications) Application(_ context.Context, id, keyID string) (api
 	return api.ApplicationView{ID: id, Name: "backend", OwnerLogin: "acme", OwnerID: 4242,
 		OwnerType: "Organization", Quotas: application.Quotas{Contexts: 1000, ConcurrentSessions: 5,
 			SessionsPerMinute: 30}, KeyID: keyID, KeyPrefix: "bak_abcdefgh", KeyLabel: "production",
-		KeyScopes: []string{webauth.ScopeBrowserSessions}, KeyCreated: now, EmbedOrigins: f.origins}, nil
+		KeyScopes: []string{webauth.ScopeBrowserSessions}, KeyCreated: now, EmbedOrigins: f.origins,
+		Webhook: api.WebhookView{Configured: true, Pending: 2, Failed: 1, LastFailureAt: now,
+			LastFailure: "alerts: the destination answered 500"}}, nil
 }
 
 // keyGrant is an application's key's grant, carrying scopes.
@@ -307,5 +309,35 @@ func TestTheApplicationsRouteOffersOnlyAnApplicationsKey(t *testing.T) {
 	if got, err := json.Marshal(doc.Security); err != nil || string(got) != `[{"session":[]},{"bearer":[]}]` {
 		t.Errorf("the document offers %s, %v; want the session, then the person's bearer, and nothing anonymous",
 			got, err)
+	}
+}
+
+// WHERE AN APPLICATION'S DELIVERIES STAND IS SHOWN TO A KEY THAT READS ITS EVENTS, and to
+// no other: the counts and the last failure's words, never its address.
+func TestAnApplicationsWebhookIsShownToAKeyThatReadsItsEvents(t *testing.T) {
+	t.Parallel()
+
+	a := applicationsAPI(t, &fakeApplications{})
+
+	code, body := get(t, a, keyGrant(t, wsID(7), wsID(8), webauth.ScopeEventsRead), "/api/v1/application",
+		"/api/v1/application")
+	if code != http.StatusOK {
+		t.Fatalf("%d %s", code, body)
+	}
+
+	var got api.ApplicationResponse
+	if err := json.Unmarshal(body, &got); err != nil {
+		t.Fatal(err)
+	}
+
+	if w := got.Webhook; w == nil || !w.Configured || w.Pending != 2 || w.Failed != 1 ||
+		w.LastFailure != "alerts: the destination answered 500" || w.LastFailureAt != now.UTC().Format(time.RFC3339) {
+		t.Fatalf("a key reading events was shown %+v", got.Webhook)
+	}
+
+	code, body = get(t, a, keyGrant(t, wsID(7), wsID(8), webauth.ScopeBrowserSessions), "/api/v1/application",
+		"/api/v1/application")
+	if code != http.StatusOK || strings.Contains(string(body), `"webhook"`) {
+		t.Fatalf("a key that does not read events was shown %d %s", code, body)
 	}
 }

@@ -421,3 +421,115 @@ func TestAHomeWithoutItsStorageNetworkIsRefused(t *testing.T) {
 		t.Errorf("a home with no storage egress: %v", err)
 	}
 }
+
+// A HOME'S PERSISTED DIRECTORIES ARE NAMED TO ITS GUEST BESIDE ITS KIND, AND A GUEST OLDER
+// THAN THEIR LINKS IS STARTED ALL THE SAME AND SAID (#1339): the restore's metadata carries
+// the list as one JSON string only with a home, and a fork whose proof is below
+// PersistRevision answers HomePersistUnsupported, its home pushed all the same.
+func TestAHomesPersistedDirectoriesAreNamedAndAnOlderGuestIsSaid(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		name        string
+		revision    int
+		persist     []string
+		unsupported bool
+	}{
+		{"this billet's guest", guesthold.PersistRevision, []string{".aws/sso", ".config/gcloud"}, false},
+		{"an older guest", guesthold.PersistRevision - 1, []string{".aws/sso"}, true},
+		{"an older guest asked nothing", guesthold.PersistRevision - 1, nil, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			h, r, launch := homeHarness(t)
+
+			h.hold.mu.Lock()
+			h.hold.revision = tc.revision
+			h.hold.mu.Unlock()
+
+			spec := aHomeSpec(t)
+			spec.Workspace.HomePersist = tc.persist
+
+			inst, err := launch(spec)
+			if err != nil || inst == nil {
+				t.Fatalf("LaunchWorkspace: %v", err)
+			}
+
+			if inst.HomePersistUnsupported != tc.unsupported {
+				t.Errorf("the launch answered home-persist-unsupported %t, want %t", inst.HomePersistUnsupported,
+					tc.unsupported)
+			}
+
+			r.mu.Lock()
+			homes := len(r.homes)
+			r.mu.Unlock()
+
+			if homes != 1 {
+				t.Errorf("the receiver was handed %d homes, want one whatever the guest persists", homes)
+			}
+
+			body, ok := r.vmm().bodyPut("/mmds")
+			if !ok {
+				t.Fatal("the restore placed no metadata")
+			}
+
+			if len(tc.persist) == 0 {
+				if namesMetadataKey(body, homePersistMetadataKey) {
+					t.Errorf("a home persisting nothing named %q to its guest",
+						metadataValue(body, homePersistMetadataKey))
+				}
+
+				return
+			}
+
+			var named []string
+			if err := json.Unmarshal([]byte(metadataValue(body, homePersistMetadataKey)), &named); err != nil ||
+				strings.Join(named, ",") != strings.Join(tc.persist, ",") {
+				t.Errorf("the restore's metadata names persisted directories %q (%v), want %q",
+					metadataValue(body, homePersistMetadataKey), err, tc.persist)
+			}
+		})
+	}
+}
+
+// A WORKSPACE WITH NO HOME NAMES NO PERSISTED DIRECTORIES, whatever its spec carries: they
+// are kept only in a home, and its launch says nothing of them.
+func TestNoHomeNamesNoPersistedDirectories(t *testing.T) {
+	t.Parallel()
+
+	h, _ := checkoutHarness(t)
+	want := publishWorkspaceGolden(t, h)
+
+	h.hold.mu.Lock()
+	h.hold.revision = guesthold.PersistRevision - 1
+	h.hold.mu.Unlock()
+
+	spec := aCheckoutSpec(t)
+	spec.Workspace.HomePersist = []string{".aws/sso"}
+
+	var vmm *fakeVMM
+
+	h.mu.Lock()
+	h.onJailer = func(id string) { vmm = h.serveVMM(t, id) }
+	h.mu.Unlock()
+
+	inst, err := h.p.LaunchWorkspace(t.Context(), spec, "gold-1", want)
+	if err != nil || inst == nil || vmm == nil {
+		t.Fatalf("LaunchWorkspace: %v", err)
+	}
+
+	// NOTHING TO PERSIST WITHOUT A HOME, so nothing a golden older than the links fails to do.
+	if inst.HomePersistUnsupported {
+		t.Error("a workspace with no home answered that its golden predates the persisted directories' links")
+	}
+
+	body, ok := vmm.bodyPut("/mmds")
+	if !ok {
+		t.Fatal("the restore placed no metadata")
+	}
+
+	if namesMetadataKey(body, homePersistMetadataKey) {
+		t.Errorf("a workspace with no home named %q to its guest", metadataValue(body, homePersistMetadataKey))
+	}
+}

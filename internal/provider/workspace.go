@@ -53,6 +53,10 @@ type WorkspaceSpec struct {
 	// Deliveries are what the guest's delivery stage receives (#976): handed to it only
 	// once its fork is proved unique and released, never in what a restore installs.
 	Deliveries WorkspaceDeliveries
+	// HomePersist are the directories under the workspace account's ~ its owner's home
+	// keeps (#1339), which a backend names to its guest beside the home's kind; empty, or
+	// without a home, names none. No credential: the list is the operator's configuration.
+	HomePersist []string
 	// Name is the workspace's name, which its agent's Remote Control session is titled
 	// (#1151); empty names none, and the guest starts no agent.
 	Name string
@@ -633,6 +637,19 @@ type CheckoutKeeper interface {
 	// on a saved checkout, whatever of it is left: nil once nothing of it remains. A VMM
 	// it finds executing is never stopped, and is an error.
 	FinishSaved(ctx context.Context, instance string) error
+}
+
+// AgentStarter is a backend that asks a running workspace's guest for its owner's start of its
+// coding agent (#1462, internal/guestcheckout's RequestStartAgent and RequestRestartAgent).
+//
+// AN OPTIONAL CAPABILITY WHOSE ABSENCE REFUSES: a backend without it starts no agent, and the
+// owner is told so.
+type AgentStarter interface {
+	// OpenAgentStart reaches instance's guest's checkout service, writes the one request an
+	// owner's start, or restart when restart, is, and answers the connection the guest's one
+	// answer comes on, unread. Only a workspace's VMM proved unique and released is reached.
+	// It writes the request once: whatever follows, the caller asks again only as a new ask.
+	OpenAgentStart(ctx context.Context, instance string, restart bool) (io.ReadWriteCloser, error)
 }
 
 // HomeSettler is a backend that asks a running workspace's guest to settle its owner's home

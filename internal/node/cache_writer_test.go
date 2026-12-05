@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/junioryono/billet/internal/provider"
+	storecontract "github.com/junioryono/billet/internal/store"
 )
 
 // A WRITER LEASE WHOSE PUBLICATION FAILS IS GIVEN BACK. Left standing, it holds
@@ -182,7 +183,7 @@ func finalizeForTest(t *testing.T, service *CacheService, session *cacheSession,
 func namedActionsService(
 	t *testing.T,
 	root string,
-	storage *fakeCacheStore,
+	storage storecontract.Store,
 	volumes *fakeActionsVolumeManager,
 ) (*CacheService, string) {
 	t.Helper()

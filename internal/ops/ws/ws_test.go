@@ -121,6 +121,18 @@ type fakeEdge struct {
 	unshared   string
 	shareLogin string
 	shareRole  string
+	// started is the last agent's start's body as the edge read it, startAnswer what it answers
+	// (#1462); readAgent, when set, is the agent a read shows.
+	started     apiwire.StartAgentRequest
+	startedFor  string
+	startAnswer apiwire.StartAgentResponse
+	readAgent   *apiwire.AgentState
+	// startRaw, when set, is the start's answer as written; readRefused, when set, is the status a
+	// read is refused with once a start was asked.
+	startRaw    string
+	readRefused int
+	// readByAccess has Cloudflare Access refuse a read in the edge's place, once a start was asked.
+	readByAccess bool
 }
 
 func newFakeEdge(t *testing.T) *fakeEdge {
@@ -265,8 +277,50 @@ func newFakeEdge(t *testing.T) *fakeEdge {
 		if readState != "" {
 			state = readState
 		}
+		e.mu.Lock()
+		agent, refused := e.readAgent, e.readRefused != 0 && e.startedFor != ""
+		status, byAccess := e.readRefused, e.readByAccess && e.startedFor != ""
+		e.mu.Unlock()
+		if byAccess {
+			w.Header().Set("Cf-Access-Error", "access.denied")
+			w.WriteHeader(http.StatusForbidden)
+
+			return
+		}
+		if refused {
+			writeJSON(w, status, map[string]any{"error": map[string]string{"code": "not_found",
+				"message": "no such workspace"}})
+
+			return
+		}
 		writeJSON(w, http.StatusOK, apiwire.WorkspaceResponse{ID: id, Name: "feature-one", State: state,
-			Storage: readStorage, Request: readRequest, RemovalRefusal: removalRefusal, Recovery: recovery})
+			Storage: readStorage, Request: readRequest, RemovalRefusal: removalRefusal, Recovery: recovery,
+			Agent: agent})
+	})
+	mux.HandleFunc("POST /api/v1/workspaces/{id}/agent/start", func(w http.ResponseWriter, r *http.Request) {
+		if !e.authorised(w, r) {
+			return
+		}
+		var body apiwire.StartAgentRequest
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			http.Error(w, "unreadable", http.StatusBadRequest)
+
+			return
+		}
+		e.mu.Lock()
+		e.started, e.startedFor = body, r.PathValue("id")
+		answer, raw := e.startAnswer, e.startRaw
+		e.mu.Unlock()
+		if raw != "" {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusAccepted)
+			if _, err := io.WriteString(w, raw); err != nil {
+				e.t.Errorf("write the start's answer: %v", err)
+			}
+
+			return
+		}
+		writeJSON(w, http.StatusAccepted, answer)
 	})
 	mux.HandleFunc("DELETE /api/v1/workspaces/{id}", func(w http.ResponseWriter, r *http.Request) {
 		if !e.authorised(w, r) {

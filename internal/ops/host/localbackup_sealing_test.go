@@ -1055,8 +1055,18 @@ func TestCheckNamesASealingKeyThisHostLacks(t *testing.T) {
 		})
 	}
 
-	if out := check(); !strings.Contains(out, "holds every one of the ledger's 1 sealing keys") {
-		t.Errorf("check does not say the one key is held:\n%s", out)
+	// THE KEY IT HOLDS, BY ITS FINGERPRINT, what an operator compares between two
+	// controllers before retiring one (#1531): the file's own, computed from the key.
+	k, err := sealing.Read(sealing.Dir(f.stateDir), f.deployment, keyID)
+	if err != nil {
+		t.Fatalf("read the key: %v", err)
+	}
+
+	held := "holds key " + keyID + " (current), fingerprint " + sealing.Fingerprint(f.deployment, keyID, k)
+
+	if out := check(); !strings.Contains(out, "holds every one of the ledger's 1 sealing keys") ||
+		!strings.Contains(out, held) {
+		t.Errorf("check does not say the one key is held, by its fingerprint:\n%s", out)
 	}
 
 	keyPath := filepath.Join(sealing.Dir(f.stateDir), sealing.FileName(keyID))
@@ -1064,8 +1074,13 @@ func TestCheckNamesASealingKeyThisHostLacks(t *testing.T) {
 		t.Fatalf("move the key away: %v", err)
 	}
 
-	if out := check(); !strings.Contains(out, "WARN key "+keyID) || !strings.Contains(out, "is absent here") {
+	out := check()
+	if !strings.Contains(out, "WARN key "+keyID) || !strings.Contains(out, "is absent here") {
 		t.Errorf("check does not name the key this host lacks:\n%s", out)
+	}
+
+	if strings.Contains(out, "holds key "+keyID) {
+		t.Errorf("check lists a key this host no longer holds:\n%s", out)
 	}
 }
 
@@ -1152,9 +1167,50 @@ func TestCheckTellsAWrongKeyAndALostRetiredOne(t *testing.T) {
 		t.Fatalf("write: %v", err)
 	}
 
+	// AN IMPORT NEVER REPLACES A FILE, so the way back moves the wrong one aside first.
 	if out := check(); !strings.Contains(out, "WARN key "+keyID) ||
-		!strings.Contains(out, "not the key the ledger recorded") {
-		t.Errorf("check does not name a key file holding another key:\n%s", out)
+		!strings.Contains(out, "not the key the ledger recorded") ||
+		!strings.Contains(out, "move "+keyPath+" aside, since an import never replaces a file") {
+		t.Errorf("check does not name a key file holding another key, and how to put it back:\n%s", out)
+	}
+
+	// ANOTHER DEPLOYMENT'S FILE UNDER ITS NAME, and found among the retired: the file named
+	// is the one there.
+	body, err = sealing.Encode(strings.Repeat("9", 32), keyID, other)
+	if err != nil {
+		t.Fatalf("encode: %v", err)
+	}
+
+	if err := os.Remove(keyPath); err != nil {
+		t.Fatalf("remove: %v", err)
+	}
+
+	retiredPath := filepath.Join(sealing.Dir(f.stateDir), sealing.RetiredName, sealing.FileName(keyID))
+
+	if err := os.MkdirAll(filepath.Dir(retiredPath), 0o700); err != nil {
+		t.Fatalf("mkdir: %v", err)
+	}
+
+	if err := os.WriteFile(retiredPath, body, 0o600); err != nil {
+		t.Fatalf("write: %v", err)
+	}
+
+	if out := check(); !strings.Contains(out, "is another deployment's (its file holds another's key)") ||
+		!strings.Contains(out, "move "+retiredPath+" aside") || strings.Contains(out, "move "+keyPath) {
+		t.Errorf("check does not name another deployment's file where it is:\n%s", out)
+	}
+
+	// A WRONG FILE IN BOTH PLACES: both are named, since an import judges both.
+	if err := os.WriteFile(keyPath, body, 0o600); err != nil {
+		t.Fatalf("write: %v", err)
+	}
+
+	if out := check(); !strings.Contains(out, "move "+keyPath+" and "+retiredPath+" aside") {
+		t.Errorf("check does not name both wrong files:\n%s", out)
+	}
+
+	if err := os.Remove(retiredPath); err != nil {
+		t.Fatalf("remove: %v", err)
 	}
 
 	if err := os.WriteFile(keyPath, original, 0o600); err != nil {
@@ -1174,18 +1230,70 @@ func TestCheckTellsAWrongKeyAndALostRetiredOne(t *testing.T) {
 
 	_, _, _, rerr := app.RotateSealingKey(t.Context(), a, app.SealingRing(t.Context(), cfg, f.deployment, a),
 		f.stateDir, "operator test")
+
+	closeDB()
+
+	if rerr != nil {
+		t.Fatalf("rotate: %v", rerr)
+	}
+
+	// ROTATED AWAY FROM, IT WRAPS NOTHING NOW and is still what a ledger restored from before
+	// the rotation needs: said so held, and said so lost, with the import that puts it back.
+	if out := check(); !strings.Contains(out, "holds key "+keyID+" (previous)") ||
+		!strings.Contains(out, "it wraps nothing now, and a ledger restored from before its rotation needs it") {
+		t.Errorf("check does not say a held previous key wraps nothing now:\n%s", out)
+	}
+
+	if err := os.Remove(keyPath); err != nil {
+		t.Fatalf("remove: %v", err)
+	}
+
+	if out := check(); !strings.Contains(out, "WARN key "+keyID+" (previous) is absent here: it wraps nothing now") ||
+		!strings.Contains(out, "`billet sealing key import --from <archive>` puts it back") ||
+		strings.Contains(out, "aside, since an import never replaces a file") {
+		t.Errorf("check does not say a lost previous key wraps nothing now and how to put it back:\n%s", out)
+	}
+
+	if err := os.WriteFile(keyPath, original, 0o600); err != nil {
+		t.Fatalf("write: %v", err)
+	}
+
+	a, _, closeDB, err = app.OpenOperatorWith(t.Context(), cfg)
+	if err != nil {
+		t.Fatalf("OpenOperatorWith: %v", err)
+	}
+
 	_, terr := app.RetireSealingKey(t.Context(), a, f.stateDir, f.deployment, keyID, "operator test")
 
 	closeDB()
 
-	if rerr != nil || terr != nil {
-		t.Fatalf("rotate %v, retire %v", rerr, terr)
+	if terr != nil {
+		t.Fatalf("retire: %v", terr)
 	}
 
 	if err := os.Remove(filepath.Join(sealing.Dir(f.stateDir), sealing.RetiredName,
 		sealing.FileName(keyID))); err != nil {
 		t.Fatalf("remove: %v", err)
 	}
+
+	stageKeys(t, cfg, `INSERT INTO sealing_keys (id, provider, ref, fingerprint, state, created_by, created_at)
+		VALUES ('dddddddddddddddddddddddddddddddd', 'hsm', 'slot-1', '', 'previous', 'test', '2026-12-01T00:00:00Z')`)
+
+	unknown := ""
+
+	for line := range strings.Lines(check()) {
+		if strings.Contains(line, "key dddddddddddddddddddddddddddddddd") {
+			unknown += line
+		}
+	}
+
+	if !strings.Contains(unknown, "held by a provider this billet does not know") ||
+		!strings.Contains(unknown, "a billet that knows its provider opens it, and no import does") ||
+		strings.Contains(unknown, "import --from") {
+		t.Errorf("check of a key of an unknown provider said:\n%s", unknown)
+	}
+
+	stageKeys(t, cfg, `DELETE FROM sealing_keys WHERE id = 'dddddddddddddddddddddddddddddddd'`)
 
 	out := check()
 	if !strings.Contains(out, "retired key "+keyID+" is absent here; it wraps nothing") {
@@ -1965,12 +2073,57 @@ func TestCheckSaysWhatItDidNotAskAndWhatItCouldNotRead(t *testing.T) {
 		'arn:aws:kms:us-west-2:000000000000:key/1234abcd', '', 'retired', 'test', '2026-12-01T00:00:00Z',
 		'2026-12-01T00:00:00Z')`)
 
+	// A KEY IN KMS RETIRED AND WRAPPING NOTHING is not one values wait on: unasked, it keeps
+	// the summary of the keys they do wait on from nothing.
+	const idle = "key cccccccccccccccccccccccccccccccc (retired), held in AWS KMS as " +
+		"arn:aws:kms:us-west-2:000000000000:key/1234abcd"
+
+	waitedOn := "this host holds every one of the 1 sealing keys values wait on, of the ledger's 2"
+
 	said := checkSays(t, cfg, true)
-	if !strings.Contains(said, "key cccccccccccccccccccccccccccccccc (retired), held in AWS KMS as "+
-		"arn:aws:kms:us-west-2:000000000000:key/1234abcd, not asked: network probes are skipped") ||
-		strings.Contains(said, "holds every one") || strings.Contains(said, "could not be asked") {
+	if !strings.Contains(said, idle+", wraps nothing and is not asked: no value waits on it") ||
+		strings.Contains(said, "network probes are skipped") || !strings.Contains(said, waitedOn) ||
+		strings.Contains(said, "could not be asked") {
 		t.Errorf("check with network probes skipped said:\n%s", said)
 	}
+
+	// ASKED, IT IS STILL NOT ASKED: nothing waits on it, and its retirement said it may be
+	// destroyed. Nothing here can reach KMS, so an ask would be could-not-tell.
+	said = checkSays(t, cfg, false)
+	if !strings.Contains(said, idle+", wraps nothing and is not asked: no value waits on it") ||
+		!strings.Contains(said, waitedOn) || strings.Contains(said, "could not be asked") ||
+		!strings.Contains(said, "holds key "+keyID+" (current), fingerprint ") ||
+		!strings.Contains(said, "; values wait on it") {
+		t.Errorf("check of a retired key in KMS that wraps nothing said:\n%s", said)
+	}
+
+	// A DATA KEY PUT BACK UNDER IT makes it one values wait on: it is asked, and the summary
+	// is withheld until it answers.
+	stageKeys(t, cfg, `INSERT INTO sealing_data_keys (id, domain, owner, key_id, wrapped, created_at) VALUES
+		('eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee', 'workspace-secrets', 'repository:8', 'cccccccccccccccccccccccccccccccc',
+		'x', '2026-12-01T00:00:00Z')`)
+
+	if said := checkSays(t, cfg, true); strings.Contains(said, "holds every one") ||
+		!strings.Contains(said, idle+", not asked: network probes are skipped") ||
+		strings.Contains(said, "wraps nothing and is not asked") {
+		t.Errorf("check with a waited-on key in KMS unasked claimed every key, or not why it was unasked:\n%s",
+			said)
+	}
+
+	stageKeys(t, cfg, `DELETE FROM sealing_data_keys WHERE id = 'eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee'`)
+
+	// A DATA KEY UNDER A KEY THE LEDGER DOES NOT REGISTER withholds the summary: whatever
+	// this host holds, something sealed opens nowhere.
+	stageKeys(t, cfg, `INSERT INTO sealing_data_keys (id, domain, owner, key_id, wrapped, created_at) VALUES
+		('abababababababababababababababab', 'workspace-secrets', 'repository:7', 'ffffffffffffffffffffffffffffffff',
+		'x', '2026-12-01T00:00:00Z')`)
+
+	if said := checkSays(t, cfg, true); strings.Contains(said, "holds every one") ||
+		!strings.Contains(said, "it does not register") {
+		t.Errorf("check with a dangling data key claimed every key:\n%s", said)
+	}
+
+	stageKeys(t, cfg, `DELETE FROM sealing_data_keys WHERE id = 'abababababababababababababababab'`)
 
 	if err := os.Chmod(filepath.Join(sealing.Dir(f.stateDir), sealing.FileName(keyID)), 0o640); err != nil {
 		t.Fatalf("chmod: %v", err)

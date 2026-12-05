@@ -27,6 +27,11 @@ func describeAgent(a apiwire.AgentState) string {
 
 	words := agentSessionWords(a) + "; " + state
 
+	// THE LAST START ITS OWNER ASKED (#1462), and what became of it.
+	if a.StartRequest != "" {
+		words += "; its last start asked " + startOutcomeWords(a.StartOutcome)
+	}
+
 	if a.Event != "" || a.At != "" {
 		words += " ("
 
@@ -94,9 +99,27 @@ func agentSessionWords(a apiwire.AgentState) string {
 			words += " (it was started again " + strconv.Itoa(a.Restarts) + " times in a row)"
 		}
 
-		return words + "; `sudo systemctl restart billet-guest-coding-agent` in its terminal starts it"
+		return words + "; `billet ws agent start <workspace>` starts it again on its conversation"
 	default:
 		return "its session is " + strconv.Quote(a.Session)
+	}
+}
+
+// startOutcomeWords is what became of the last start its owner asked, in words.
+func startOutcomeWords(outcome string) string {
+	switch outcome {
+	case "starting":
+		return "is still being carried out"
+	case "started":
+		return "started it"
+	case "ended":
+		return "ended as it started"
+	case "not_started":
+		return "started nothing"
+	case "unknown":
+		return "could not be told"
+	default:
+		return "says " + strconv.Quote(outcome)
 	}
 }
 

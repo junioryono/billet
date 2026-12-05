@@ -4,7 +4,7 @@ output "node_role_arn" {
 }
 
 output "node_role_name" {
-  description = "The node role's NAME, plan-known, for a composing root to hand to control-plane-ec2-sqlite's instance_profile_role_name so the controller's backup grant lands on the role it actually runs with."
+  description = "The node role's NAME, plan-known, for a composing root to hand to control-plane-ec2-sqlite's instance_profile_role_name so the controller's backup and sealing grants land on the role it actually runs with."
   value       = aws_iam_role.node.name
 }
 

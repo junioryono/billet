@@ -53,10 +53,23 @@ func (f *forgotRows) ForgetApplicationKeysBefore(_ context.Context, before time.
 	return 2, nil
 }
 
+func (f *forgotRows) ForgetApplicationEventsBefore(_ context.Context, before time.Time) (int64, error) {
+	f.note("events", before)
+
+	return 3, nil
+}
+
+func (f *forgotRows) ForgetWebhookDeliveriesBefore(_ context.Context, before time.Time) (int64, error) {
+	f.note("deliveries", before)
+
+	return 4, nil
+}
+
 // THE RETENTION FORGETS EVERY KIND THE EDGE KEEPS, WHEN IT STARTS AND EVERY HOUR,
-// thirty days back (#1122): sessions, tokens and applications' keys, a failure of
-// one never keeping the others from theirs. The hour and the thirty days are the
-// policy's, written here apart from the constants they hold.
+// thirty days back (#1122): sessions, tokens and applications' keys; and an
+// application's events and settled webhook deliveries a week back (#1028); a failure of
+// one never keeping the others from theirs. The hour, the thirty days and the week are
+// the policy's, written here apart from the constants they hold.
 func TestTheEdgesRowsAreForgottenEveryHour(t *testing.T) {
 	t.Parallel()
 
@@ -69,12 +82,13 @@ func TestTheEdgesRowsAreForgottenEveryHour(t *testing.T) {
 
 		time.Sleep(2*time.Hour + time.Second)
 		synctest.Wait()
-		const kept = 30 * 24 * time.Hour
-		want := []time.Time{start.Add(-kept), start.Add(time.Hour - kept), start.Add(2*time.Hour - kept)}
 
 		rows.mu.Lock()
 		defer rows.mu.Unlock()
-		for _, kind := range []string{"sessions", "tokens", "keys"} {
+		for kind, kept := range map[string]time.Duration{"sessions": 30 * 24 * time.Hour,
+			"tokens": 30 * 24 * time.Hour, "keys": 30 * 24 * time.Hour, "events": 7 * 24 * time.Hour,
+			"deliveries": 7 * 24 * time.Hour} {
+			want := []time.Time{start.Add(-kept), start.Add(time.Hour - kept), start.Add(2*time.Hour - kept)}
 			got := rows.asked[kind]
 			if len(got) != 3 || !got[0].Equal(want[0]) || !got[1].Equal(want[1]) || !got[2].Equal(want[2]) {
 				t.Errorf("the start and two hours forgot the %s before %v; want %v", kind, got, want)

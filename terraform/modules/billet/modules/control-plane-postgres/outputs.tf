@@ -49,7 +49,7 @@ output "instance_profile_name" {
 }
 
 output "role_name" {
-  description = "This child's own IAM role, or empty when the caller supplied a profile. Attach anything else the controller needs to it — the backup grant and the state-secret grant already are."
+  description = "This child's own IAM role, or empty when the caller supplied a profile. Attach anything else the controller needs to it — the backup grant, the state-secret grant and the sealing keys' grant already are."
   value       = var.create_instance_profile ? aws_iam_role.this[0].name : ""
 }
 

@@ -605,6 +605,59 @@ func TestAnAgentStateStreamGoesOnlyToAProcessThatAsksIt(t *testing.T) {
 	}
 }
 
+// AN OWNER'S START OF A WORKSPACE'S AGENT IS ASKED ONLY OF A PROCESS THAT ASKS IT (VersionAgentStart,
+// #1462), either kind: one below it, which reads the agent's state, is refused before anything is
+// opened, so the plane says the node is too old; one at it is sent ONE open for one ask, since
+// the open changes the guest, on the interactive channel.
+func TestAnAgentStartStreamGoesOnlyToAProcessThatAsksIt(t *testing.T) {
+	t.Parallel()
+
+	for _, kind := range []nodeapi.StreamKind{nodeapi.StreamWorkspaceAgentStart, nodeapi.StreamWorkspaceAgentRestart} {
+		t.Run(string(kind), func(t *testing.T) {
+			t.Parallel()
+
+			open := nodeapi.StreamOpen{Kind: kind, Compute: "compute-1"}
+
+			p := aPlaneWithNode()
+			p.nodes["n1"].wireVersion = nodeapi.VersionAgentStart - 1
+			p.publishRegistration(p.nodes["n1"])
+
+			c, node := dialled(t, "incarnation-1")
+			p.channels.install(t.Context(), interactive, c, p.registrationOf("n1"))
+
+			if _, err := p.OpenNodeStream(t.Context(), "n1", open); !errors.Is(err, ErrChannelTooOld) {
+				t.Errorf("an agent's start to a process below its wire answered %v, want ErrChannelTooOld", err)
+			}
+
+			if n := node.opens.Load(); n != 0 {
+				t.Errorf("a process below the wire was sent %d opens, want none", n)
+			}
+
+			p = aPlaneWithNode()
+			p.nodes["n1"].wireVersion = nodeapi.VersionAgentStart
+			p.publishRegistration(p.nodes["n1"])
+
+			c, node = dialled(t, "incarnation-1")
+			p.channels.install(t.Context(), interactive, c, p.registrationOf("n1"))
+
+			stream, err := p.OpenNodeStream(t.Context(), "n1", open)
+			if err != nil {
+				t.Fatalf("an agent's start to a process at its wire: %v", err)
+			}
+
+			_ = stream.Close()
+
+			if n := node.opens.Load(); n != 1 {
+				t.Errorf("one ask of an agent's start sent %d opens, want one", n)
+			}
+
+			if got := nodeapi.StreamClass(kind); got != nodeapi.ChannelInteractive {
+				t.Errorf("an agent's start is opened on the %s channel, want interactive", got)
+			}
+		})
+	}
+}
+
 // A CHANNEL'S CERTIFICATE IS ASKED ABOUT AT EVERY OPEN: one revoked since the channel was
 // dialled closes it and opens nothing, and a revocation list that cannot be read opens
 // nothing as could-not-tell, leaving the channel for the next open.
@@ -2197,5 +2250,65 @@ func TestANodeThatNeverDialledLeavesNoRecord(t *testing.T) {
 
 	if kept {
 		t.Error("a node that never dialled left its record behind")
+	}
+}
+
+// AN OWNER'S START WHOSE ANSWER IS LOST IS OPENED ONCE (#1462): a node that resets the stream
+// before answering it is could-not-tell, and the plane never opens it again for the same ask, since
+// the open changes the guest.
+func TestAnAgentStartWhoseAnswerIsLostIsOpenedOnce(t *testing.T) {
+	t.Parallel()
+
+	p := aPlaneWithNode()
+	p.nodes["n1"].wireVersion = nodeapi.VersionAgentStart
+	p.publishRegistration(p.nodes["n1"])
+
+	planeEnd, nodeEnd := net.Pipe()
+	session := mux.Open(t.Context(), planeEnd, mux.Options{})
+
+	t.Cleanup(func() {
+		_ = session.Close()
+		_ = nodeEnd.Close()
+	})
+
+	var frames atomic.Int32
+
+	// THE NODE, BY HAND: it counts every frame it is sent and resets the first stream it is opened.
+	go func() {
+		for {
+			head := make([]byte, 9)
+			if _, err := io.ReadFull(nodeEnd, head); err != nil {
+				return
+			}
+
+			if _, err := io.CopyN(io.Discard, nodeEnd, int64(binary.BigEndian.Uint32(head[5:]))); err != nil {
+				return
+			}
+
+			if frames.Add(1) == 1 {
+				reset := []byte{7, head[1], head[2], head[3], head[4], 0, 0, 0, 1, mux.ResetLost}
+				if _, err := nodeEnd.Write(reset); err != nil {
+					return
+				}
+			}
+		}
+	}()
+
+	c := &channel{incarnation: "incarnation-1", session: session, admit: func(context.Context) error { return nil },
+		dial: dials.Add(1)}
+	if !p.channels.install(t.Context(), interactive, c, p.registrationOf("n1")) {
+		t.Fatal("the channel was not taken")
+	}
+
+	_, err := p.OpenNodeStream(t.Context(), "n1", nodeapi.StreamOpen{Kind: nodeapi.StreamWorkspaceAgentRestart,
+		Compute: "compute-1"})
+	if !errors.Is(err, ErrStreamUnavailable) {
+		t.Fatalf("an agent's start the node reset before answering answered %v, want ErrStreamUnavailable", err)
+	}
+
+	_ = session.Close()
+
+	if n := frames.Load(); n != 1 {
+		t.Fatalf("one ask of an agent's start sent the node %d frames, want its one open", n)
 	}
 }

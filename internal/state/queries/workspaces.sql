@@ -21,7 +21,8 @@ SELECT id, owner, organisation, repository, name, golden_id, volume, volume_hold
        branch, recovery, last_activity_at, idle_warned_at, created_by, created_at,
        updated_at, destroyed_at, owner_id, organisation_id, repository_id, network, token_refusal,
        secrets_refusal, request_guarded, removal_refusal, ref, clone_state, clone_refusal,
-       conversation, conversation_resumed, checkout_branch, conversation_home, resume_home, home_unsettled
+       conversation, conversation_resumed, checkout_branch, conversation_home, resume_home, home_unsettled,
+       home_persist_refusal
   FROM workspaces WHERE id = @id;
 
 -- name: ListWorkspaces :many
@@ -32,7 +33,8 @@ SELECT id, owner, organisation, repository, name, golden_id, volume, volume_hold
        branch, recovery, last_activity_at, idle_warned_at, created_by, created_at,
        updated_at, destroyed_at, owner_id, organisation_id, repository_id, network, token_refusal,
        secrets_refusal, request_guarded, removal_refusal, ref, clone_state, clone_refusal,
-       conversation, conversation_resumed, checkout_branch, conversation_home, resume_home, home_unsettled
+       conversation, conversation_resumed, checkout_branch, conversation_home, resume_home, home_unsettled,
+       home_persist_refusal
   FROM workspaces
  WHERE (CAST(@include_ended AS BIGINT) = 1 OR state NOT IN ('destroyed', 'failed'))
  ORDER BY created_at DESC, id
@@ -47,7 +49,8 @@ SELECT id, owner, organisation, repository, name, golden_id, volume, volume_hold
        branch, recovery, last_activity_at, idle_warned_at, created_by, created_at,
        updated_at, destroyed_at, owner_id, organisation_id, repository_id, network, token_refusal,
        secrets_refusal, request_guarded, removal_refusal, ref, clone_state, clone_refusal,
-       conversation, conversation_resumed, checkout_branch, conversation_home, resume_home, home_unsettled
+       conversation, conversation_resumed, checkout_branch, conversation_home, resume_home, home_unsettled,
+       home_persist_refusal
   FROM workspaces
  WHERE owner_id = @owner_id AND owner_id > 0
    AND (CAST(@include_ended AS BIGINT) = 1 OR state NOT IN ('destroyed', 'failed'))
@@ -62,7 +65,8 @@ SELECT id, owner, organisation, repository, name, golden_id, volume, volume_hold
        branch, recovery, last_activity_at, idle_warned_at, created_by, created_at,
        updated_at, destroyed_at, owner_id, organisation_id, repository_id, network, token_refusal,
        secrets_refusal, request_guarded, removal_refusal, ref, clone_state, clone_refusal,
-       conversation, conversation_resumed, checkout_branch, conversation_home, resume_home, home_unsettled
+       conversation, conversation_resumed, checkout_branch, conversation_home, resume_home, home_unsettled,
+       home_persist_refusal
   FROM workspaces
  WHERE state NOT IN ('destroyed', 'failed')
  ORDER BY created_at, id;
@@ -101,6 +105,13 @@ UPDATE workspaces SET token_refusal = @token_refusal
 -- epoch, and it is written only when it changes.
 UPDATE workspaces SET secrets_refusal = @secrets_refusal
  WHERE id = @id AND secrets_refusal <> @secrets_refusal;
+
+-- name: SetWorkspaceHomePersistRefusal :execrows
+-- Why a workspace's home persists none of its directories (#1339), a closed reason code,
+-- or empty, no refusal recorded, never a link. An observation, as the secrets' refusal is:
+-- it moves no epoch, and it is written only when it changes.
+UPDATE workspaces SET home_persist_refusal = @home_persist_refusal
+ WHERE id = @id AND home_persist_refusal <> @home_persist_refusal;
 
 -- name: SetWorkspaceClone :execrows
 -- What became of a workspace's clone (#1150): its state and a refusal's closed reason
@@ -141,7 +152,8 @@ SELECT id, owner, organisation, repository, name, golden_id, volume, volume_hold
        branch, recovery, last_activity_at, idle_warned_at, created_by, created_at,
        updated_at, destroyed_at, owner_id, organisation_id, repository_id, network, token_refusal,
        secrets_refusal, request_guarded, removal_refusal, ref, clone_state, clone_refusal,
-       conversation, conversation_resumed, checkout_branch, conversation_home, resume_home, home_unsettled
+       conversation, conversation_resumed, checkout_branch, conversation_home, resume_home, home_unsettled,
+       home_persist_refusal
   FROM workspaces
  WHERE owner_id = @owner_id AND owner_id > 0 AND conversation = @conversation AND conversation <> ''
    AND (CAST(@kept_only AS BIGINT) = 0 OR conversation_home <> '')

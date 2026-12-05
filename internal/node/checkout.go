@@ -295,6 +295,55 @@ func (r *Runner) releaseStoppedHome(ctx context.Context, cmd nodeapi.WorkspaceCo
 	return nil
 }
 
+// openWorkspaceAgentStart asks a workspace's guest for its owner's start of its coding agent
+// (#1462), a restart for StreamWorkspaceAgentRestart, only for a compute the ledger charges to
+// this node as a workspace: the provider writes the one request the kind names, once, and the
+// plane only reads the guest's answer, which this process never reads. A refusal is billet's
+// own words, as every stream's is.
+func (r *Runner) openWorkspaceAgentStart(ctx context.Context, open nodeapi.StreamOpen) (io.ReadWriteCloser, error) {
+	instance, err := instanceOf(open.Compute)
+	if err != nil {
+		return nil, refuse(nodeapi.StreamNotFound, "the open names no compute")
+	}
+
+	computes, err := r.workspaceComputesOrUnknown(ctx)
+	if err != nil {
+		r.log.Warn("could not tell whether a relay stream names a workspace here", "compute", open.Compute,
+			"error", err)
+
+		return nil, refuse(nodeapi.StreamUnavailable, "this node could not tell which workspaces it runs")
+	}
+
+	if computes[open.Compute] != workspace.KindWorkspace {
+		return nil, refuse(nodeapi.StreamNotFound, "this node runs no such workspace")
+	}
+
+	starter, ok := r.provider.(provider.AgentStarter)
+	if !ok {
+		return nil, refuse(nodeapi.StreamUnavailable, "this node's backend cannot start a workspace's agent")
+	}
+
+	stream, err := starter.OpenAgentStart(ctx, instance, open.Kind == nodeapi.StreamWorkspaceAgentRestart)
+	if err == nil {
+		// THE PLANE ONLY READS: the guest's one request is this node's.
+		return readOnlyStream{stream}, nil
+	}
+
+	r.log.Info("could not ask a workspace's guest its owner's start of its agent", "compute", open.Compute,
+		"error", err)
+
+	switch {
+	case errors.Is(err, provider.ErrNoGuestListener):
+		return nil, refuse(nodeapi.StreamNoListener, "nothing in the workspace is serving its agent's start")
+	case errors.Is(err, provider.ErrWorkspaceNotRunning):
+		return nil, refuse(nodeapi.StreamNotRunning, "the workspace could not be proved running yet")
+	case errors.Is(err, provider.ErrNotWorkspace):
+		return nil, refuse(nodeapi.StreamNotFound, "this node runs no such workspace")
+	default:
+		return nil, refuse(nodeapi.StreamUnavailable, "this node could not reach the workspace")
+	}
+}
+
 // openWorkspaceCheckout asks a workspace's guest what its checkout holds, only for a
 // compute the ledger charges to this node as a workspace, and answers the stream the
 // guest's answer comes on, which this process never reads.

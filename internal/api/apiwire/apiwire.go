@@ -57,6 +57,13 @@ type WorkspaceResponse struct {
 	// to rebuild, or together they are past what a workspace receives (#1008). Empty when
 	// a set was applied or none was sent.
 	SecretsRefusal string `json:"secrets_refusal"`
+	// HomePersistRefusal says why its home persists none of the directories the
+	// deployment's homes keep (server.workspaces.homes.persist), so a tool's sign-in in it
+	// stays in it: its node, or its golden, naming the golden to rebuild, predates them
+	// (#1339). Empty is no refusal recorded: its start named them to a guest that reads
+	// them, none are kept, or its start's answer was lost and asked again. It is never
+	// evidence that each was linked, which is its guest's word, in its own log.
+	HomePersistRefusal string `json:"home_persist_refusal"`
 	// RemovalRefusal says why the last removal asked without discard was refused when it
 	// was carried out: its checkout held work that is nowhere else, or could not be read
 	// with its writes held, or it was not running (#1039). The workspace runs on. Empty
@@ -141,18 +148,48 @@ const (
 // /exit among them; stopped: it was told to stop; crashed; unknown); Restarts is how many
 // times in a row its supervisor has started it again, at most 5, after which it is left
 // exited, beside any session once it is one or more. Beside restarting, the state is none, or
-// the finished of the agent that ended, never of the one started again. Only a read the guest
-// answered says any of them.
+// the finished of the agent that ended, never of the one started again. StartRequest is the
+// last start of the agent its owner asked (#1462), by the identity its start's answer named,
+// and StartOutcome what became of it: starting, started, ended (it ended as it started),
+// not_started or unknown. Only a read the guest answered says any of them.
 type AgentState struct {
-	Read       string `json:"read"`
-	Why        string `json:"why,omitempty"`
-	ReportedBy string `json:"reported_by"`
-	Session    string `json:"session,omitempty"`
-	State      string `json:"state,omitempty"`
-	Event      string `json:"event,omitempty"`
-	At         string `json:"at,omitempty"`
-	Exit       string `json:"exit,omitempty"`
-	Restarts   int    `json:"restarts,omitempty"`
+	Read         string `json:"read"`
+	Why          string `json:"why,omitempty"`
+	ReportedBy   string `json:"reported_by"`
+	Session      string `json:"session,omitempty"`
+	State        string `json:"state,omitempty"`
+	Event        string `json:"event,omitempty"`
+	At           string `json:"at,omitempty"`
+	Exit         string `json:"exit,omitempty"`
+	Restarts     int    `json:"restarts,omitempty"`
+	StartRequest string `json:"start_request,omitempty"`
+	StartOutcome string `json:"start_outcome,omitempty"`
+}
+
+// What became of an owner's start of a workspace's agent, as its guest reports it (#1462).
+const (
+	AgentStartStarting   = "starting"
+	AgentStartStarted    = "started"
+	AgentStartEnded      = "ended"
+	AgentStartNotStarted = "not_started"
+	AgentStartUnknown    = "unknown"
+)
+
+// StartAgentRequest is an owner's start of a workspace's coding agent (#1462), or a
+// collaborator's of one shared with them: by default the start of an agent that has ended, on
+// its conversation; with Restart, the end of a running one's session first, a hung agent's
+// among them, and its start on the same conversation. A body is optional.
+type StartAgentRequest struct {
+	Restart bool `json:"restart,omitempty"`
+}
+
+// StartAgentResponse is a start its workspace's guest accepted: Request is the identity it is
+// carried out under, which the workspace's agent shows beside what became of it
+// (agent.start_request and agent.start_outcome on GET /api/v1/workspaces/{id}).
+type StartAgentResponse struct {
+	Workspace string `json:"workspace"`
+	Restart   bool   `json:"restart"`
+	Request   string `json:"request"`
 }
 
 // WorkspaceList is one person's workspaces: their own, or those shared with them.

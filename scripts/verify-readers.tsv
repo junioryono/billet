@@ -54,6 +54,7 @@ docs/_static/examples/jobs-site/	internal/ops/fleetops
 docs/_templates/footer.html	scripts/mknotices
 docs/deploying/many-deployments.md	internal/e2e
 docs/operating/compatibility.md	scripts
+docs/operating/sealing.md	internal/sealing
 docs/reference/cli.md	cmd/billet
 docs/reference/usage-export.md	internal/ops/fleetops
 internal/guestagent/testdata/diag/	internal/node
@@ -92,6 +93,7 @@ scripts/acceptance/matrix-host.sh	internal/app
 scripts/acceptance/matrix/	cmd/billet
 scripts/boot-guest-image.sh	internal/provider/firecracker
 scripts/build-guest-image.sh	internal/provider/firecracker
+scripts/build-guest-image.sh	internal/ops/guest
 scripts/check-guest-image.sh	internal/provider/firecracker
 scripts/kernel/LICENSE	scripts/mknotices
 scripts/kernel/NOTICE	scripts/mknotices
@@ -113,7 +115,9 @@ terraform/modules/billet/	internal/tfclass
 terraform/modules/billet/.terraform.lock.hcl	scripts
 terraform/modules/billet/classification.json	internal/tfclass
 terraform/modules/billet/modules/control-plane-ec2-sqlite/policy/	internal/tfpolicy
+terraform/modules/billet/modules/control-plane-ec2-sqlite/variables.tf	internal/ops/setup
 terraform/modules/billet/modules/control-plane-postgres/policy/	internal/tfpolicy
+terraform/modules/billet/modules/control-plane-postgres/variables.tf	internal/ops/setup
 terraform/modules/billet/modules/fleet-codebuild/iam.tf	scripts
 terraform/modules/billet/modules/fleet-codebuild/main.tf	scripts
 terraform/modules/billet/modules/fleet-codebuild/policy/	internal/tfpolicy
@@ -124,6 +128,7 @@ terraform/modules/billet/modules/fleet-ec2/policy/	internal/tfpolicy
 terraform/modules/billet/modules/fleet-ec2/policy/spot-actions.json	internal/tfpolicy
 terraform/modules/billet/modules/homes-efs/main.tf	internal/tfpolicy
 terraform/modules/billet/modules/homes-efs/policy/	internal/tfpolicy
+terraform/modules/billet/variables.tf	internal/ops/setup
 terraform/modules/converge-aws-ssm/.terraform.lock.hcl	scripts
 terraform/modules/converge-cloudflare-warp/.terraform.lock.hcl	scripts
 terraform/modules/converge-cloudflare/.terraform.lock.hcl	scripts

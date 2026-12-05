@@ -18,6 +18,7 @@ import (
 	"github.com/junioryono/billet/internal/guestclone"
 	"github.com/junioryono/billet/internal/guesthold"
 	"github.com/junioryono/billet/internal/guestsecrets"
+	"github.com/junioryono/billet/internal/lease"
 	"github.com/junioryono/billet/internal/nodeapi"
 	"github.com/junioryono/billet/internal/provider"
 	"github.com/junioryono/billet/internal/workspace"
@@ -306,6 +307,27 @@ func (r *Runner) resumeStarted(ctx context.Context, host provider.WorkspaceSuspe
 	}
 }
 
+// ownAddressLearned refuses a routed guest's start on a node that learns its own public address
+// and has learned none (#1511): its egress host would refuse it, and a start that failed for that
+// and was answered nothing started would be taken as final, ending a create or sending a resume to
+// recovery. Asked before anything is asked of the backend: a start with no instance is answered
+// not attempted, and one with an instance not running could-not-tell; one running is asked of the
+// backend, which may end it and restore it afresh, and if that fails the start says nothing of
+// what started (answerFailedStart, from what this said before the backend was asked). Within one
+// process the node only learns, so a start this lets through is not refused for it after.
+func ownAddressLearned(p provider.Provider) error {
+	refuser, ok := p.(provider.OwnAddressRefuser)
+	if !ok {
+		return nil
+	}
+
+	if learns, refuses := refuser.OwnAddress(); learns && !refuses {
+		return egress.ErrOwnAddressUnlearned
+	}
+
+	return nil
+}
+
 // answerFailedStart says what a failed start of a workspace proves, once the provider
 // positively finds no instance of it: nothing started only when its checkout proves no
 // guest was ever given it, and stopped (its compute gone, its checkout kept) when one
@@ -314,9 +336,23 @@ func (r *Runner) resumeStarted(ctx context.Context, host provider.WorkspaceSuspe
 // nothing, and discards its checkout with it, while a compute proved gone leaves the
 // workspace for a person to recover. Anything unread answers neither, and the start is
 // asked again.
+//
+// learning is whether the node was still learning its own address before the backend was asked
+// (#1511): such a start says nothing of what started, since its egress refused whatever the
+// backend restored afresh, and it is asked again. READ BEFORE, NEVER AFTER: the node may learn
+// one while a refused restore unwinds, and a node that had learned one before cannot have had it
+// refused for that. A failure that has nothing to do with the address (a VMM that died between
+// two reads, its checkout kept) is deferred with it, never lost.
 func (r *Runner) answerFailedStart(ctx context.Context, host provider.WorkspaceHost, name, volume string,
-	out *nodeapi.WorkspaceResult,
+	learning bool, out *nodeapi.WorkspaceResult,
 ) {
+	if learning {
+		r.log.Info("a start failed on a node still learning its own address, and is asked again",
+			"instance", name)
+
+		return
+	}
+
 	if !r.nothingStarted(ctx, name) {
 		return
 	}
@@ -386,7 +422,7 @@ func (r *Runner) goldenBuild(ctx context.Context, cmd nodeapi.WorkspaceCommand, 
 		// ITS BUILD'S NETWORK, AS ITS DECLARATION LISTS IT (#518): an application's build runs
 		// only listed, on GitHub's runner endpoints and its build.egress, which the control
 		// plane held to its ceiling, never open; an empty list is GitHub's endpoints alone.
-		policy, timeout, err := buildOf(app)
+		policy, timeout, err := buildOf(app, cmd.Application.BuildHosts)
 		if err != nil {
 			out.NothingStarted = r.nothingStarted(ctx, name)
 
@@ -428,14 +464,31 @@ func applicationOf(a nodeapi.GoldenApplication) (provider.GoldenApplication, err
 }
 
 // buildOf is what an application's build runs on and within, as its declaration says: the
-// network, its build.egress and GitHub's runner endpoints, listed; and its build.timeout.
-func buildOf(app provider.GoldenApplication) (*egress.Policy, time.Duration, error) {
+// network, its build.egress (with its build.registries' hosts, as its control plane checked
+// them: buildHosts) and GitHub's runner endpoints, listed; and its build.timeout.
+//
+// A REGISTRY'S HOSTS ARE THE PLANE'S, never this billet's own (#1513): the plane held the ones
+// it names to the operator's ceiling, and a node whose billet names others would reach what
+// nobody checked. A declaration naming registries without them is refused, never built on its
+// list alone.
+func buildOf(app provider.GoldenApplication, buildHosts []string) (*egress.Policy, time.Duration, error) {
 	spec, err := goldenspec.Decode([]byte(app.Declaration))
 	if err != nil {
 		return nil, 0, fmt.Errorf("the application's declaration: %w", err)
 	}
 
-	policy, err := egress.Compile(spec.Build.Egress)
+	hosts := spec.Build.Egress
+
+	if len(spec.Build.Registries) > 0 {
+		if len(buildHosts) == 0 {
+			return nil, 0, errors.New("the application's declaration names build.registries, and its control " +
+				"plane sent none of their hosts it checked")
+		}
+
+		hosts = buildHosts
+	}
+
+	policy, err := egress.Compile(hosts)
 	if err != nil {
 		return nil, 0, fmt.Errorf("the application's build.egress: %w", err)
 	}
@@ -533,6 +586,23 @@ func (r *Runner) goldenHeld(ctx context.Context, cmd nodeapi.WorkspaceCommand, o
 		if answer.Reason == "" {
 			answer.Reason = nodeapi.UnfitGuest
 		}
+
+		// WHAT ITS RESOLVER REFUSED IT (#1513), from this node's own record of the build's
+		// guest, so a host its build.egress missed is named rather than discovered. A record this
+		// node could not read is a lower bound of nothing, never nothing refused, said only where
+		// a refused name could explain the failure: a build's own, or one past its timeout.
+		read := false
+
+		if r.egress != nil {
+			if refused, incomplete, ok := r.egress.Refused(name); ok {
+				answer.Refused, answer.RefusedIncomplete = heldRefusals(refused, incomplete)
+				read = true
+			}
+		}
+
+		if !read && (answer.Reason == nodeapi.UnfitBuild || answer.Reason == nodeapi.UnfitTimedOut) {
+			answer.RefusedIncomplete = true
+		}
 	}
 
 	if err := answer.Check(); err != nil {
@@ -542,6 +612,33 @@ func (r *Runner) goldenHeld(ctx context.Context, cmd nodeapi.WorkspaceCommand, o
 	out.Hold = &answer
 
 	return nil
+}
+
+// heldRefusals is what golden_held names of the names a build's resolver refused: those a
+// resolver keeps as themselves (lease.ValidEgressName), a registry's host first, since that is
+// the one a build's declaration missed, and then the rest as the record orders them, most
+// asked first; at most nodeapi.MaxHoldRefused. Incomplete says they are a lower bound: the
+// record was one, or a name was left out.
+func heldRefusals(refused []egress.Refused, incomplete bool) ([]string, bool) {
+	var registries, rest []string
+
+	for _, r := range refused {
+		switch _, ok := config.RegistryOf(r.Name); {
+		case !lease.ValidEgressName(r.Name):
+			incomplete = true
+		case ok:
+			registries = append(registries, r.Name)
+		default:
+			rest = append(rest, r.Name)
+		}
+	}
+
+	names := slices.Concat(registries, rest)
+	if len(names) > nodeapi.MaxHoldRefused {
+		names, incomplete = names[:nodeapi.MaxHoldRefused], true
+	}
+
+	return names, incomplete
 }
 
 // captureApplication captures an application's build, its application and the tokens its
@@ -842,6 +939,16 @@ func workspaceSpec(name string, cmd nodeapi.WorkspaceCommand, deliveries provide
 		Fork: fork,
 	}
 
+	// THE DIRECTORIES ITS HOME PERSISTS, only beside a home attached (#1339): kept only in a
+	// home, so a start without one names none to its guest.
+	if home.Guest.Kind != "" {
+		for _, d := range cmd.Deliveries {
+			if d.Kind == nodeapi.DeliveryHome && d.Home != nil {
+				ws.HomePersist = slices.Clone(d.Home.Persist)
+			}
+		}
+	}
+
 	// THE GOLDEN A LAUNCH OR A FORK RESTORES, by its snapshot's name, which is the golden's
 	// id (alloc.RequestGoldenBuild); a resume names none, and a snapshot that is no id names
 	// none either, since its guest would refuse to say which workspace it is over it.
@@ -884,15 +991,17 @@ func (r *Runner) workspaceLaunch(
 
 	// WHETHER AN INSTANCE IS THERE IS ASKED FIRST: a refusal below may claim nothing
 	// started only for a compute the provider finds no instance of. One there and not
-	// running is not refused here: the provider reconciles it (a fork whose VMM ended
-	// is torn down on proof, its checkout kept), and only then can nothing started be
-	// said of it.
+	// running is not refused here, but on a node still learning its own address (#1511),
+	// where it is could-not-tell: the provider reconciles it (a fork whose VMM ended is
+	// torn down on proof, its checkout kept), and only then can nothing started be said
+	// of it.
 	inst, started, err := r.provider.Find(ctx, name)
 	if err != nil {
 		return fmt.Errorf("find %s: %w", name, err)
 	}
 
 	running := started && inst != nil && inst.Running
+	learning := ownAddressLearned(r.provider) != nil
 
 	host, err := capability[provider.WorkspaceHost](r.provider, "run a workspace")
 	if err != nil {
@@ -906,6 +1015,19 @@ func (r *Runner) workspaceLaunch(
 		if err := host.WorkspaceReady(ctx); err != nil {
 			out.NothingStarted, out.NotAttempted = true, true
 
+			return err
+		}
+
+		if err := ownAddressLearned(r.provider); err != nil {
+			out.NothingStarted, out.NotAttempted = true, true
+
+			return err
+		}
+	} else if !running {
+		// ONE THERE AND NOT RUNNING IS RESTORED AGAIN BY THE PROVIDER, which its egress would refuse
+		// while the address is unlearned and which might then answer stopped: could-not-tell, so it
+		// is asked again (#1511).
+		if err := ownAddressLearned(r.provider); err != nil {
 			return err
 		}
 	}
@@ -954,7 +1076,7 @@ func (r *Runner) workspaceLaunch(
 	}
 
 	if cmd.Golden == nil {
-		r.answerFailedStart(ctx, host, name, cmd.Volume, out)
+		r.answerFailedStart(ctx, host, name, cmd.Volume, learning, out)
 
 		return errors.New("a workspace starts from a golden, and the command names none")
 	}
@@ -971,7 +1093,7 @@ func (r *Runner) workspaceLaunch(
 	// fails is could-not-tell, and the start is asked again.
 	attached, err := r.attachStartHome(ctx, cmd.Compute, home)
 	if err != nil {
-		r.answerFailedStart(ctx, host, name, cmd.Volume, out)
+		r.answerFailedStart(ctx, host, name, cmd.Volume, learning, out)
 
 		return r.homeNotAttached(ctx, cmd.Compute, err, out)
 	}
@@ -981,7 +1103,7 @@ func (r *Runner) workspaceLaunch(
 	// attached runs, and is no workspace until it is (#976).
 	spec, err := workspaceSpec(name, cmd, deliveries, attached, fork)
 	if err != nil {
-		r.answerFailedStart(ctx, host, name, cmd.Volume, out)
+		r.answerFailedStart(ctx, host, name, cmd.Volume, learning, out)
 
 		return err
 	}
@@ -993,7 +1115,7 @@ func (r *Runner) workspaceLaunch(
 		if kind == nodeapi.CommandWorkspaceFork {
 			forkRefused(err, out)
 		}
-		r.answerFailedStart(ctx, host, name, cmd.Volume, out)
+		r.answerFailedStart(ctx, host, name, cmd.Volume, learning, out)
 
 		return fmt.Errorf("start workspace %s from golden snapshot %s: %w", cmd.Workspace, cmd.Snapshot, err)
 	}
@@ -1001,6 +1123,7 @@ func (r *Runner) workspaceLaunch(
 	if launched != nil {
 		secretsResult(launched.Secrets, out)
 		out.TokenUnsupported = launched.TokenUnsupported
+		out.HomePersistUnsupported = launched.HomePersistUnsupported
 	}
 
 	if kind != nodeapi.CommandWorkspaceFork {
@@ -1088,6 +1211,14 @@ func (r *Runner) workspaceResume(ctx context.Context, cmd nodeapi.WorkspaceComma
 	}
 
 	if err := host.WorkspaceReady(ctx); err != nil {
+		out.NothingStarted, out.NotAttempted = true, true
+
+		return err
+	}
+
+	// A RESUME REFUSED FOR AN ADDRESS NOT YET LEARNED WOULD SEND ITS WORKSPACE TO RECOVERY, so it
+	// is answered not attempted before anything is claimed (#1511).
+	if err := ownAddressLearned(r.provider); err != nil {
 		out.NothingStarted, out.NotAttempted = true, true
 
 		return err
@@ -1626,6 +1757,13 @@ func deliveriesOf(kind nodeapi.CommandKind, cmd nodeapi.WorkspaceCommand) (provi
 			case !nodeapi.LaunchesWorkspace(kind) && kind != nodeapi.CommandWorkspaceDeliver:
 				return provider.WorkspaceDeliveries{}, nil, fmt.Errorf("the %s delivers a home, which only a "+
 					"workspace's start or a deliver does", kind)
+			case len(d.Home.Persist) > 0 && kind != nodeapi.CommandWorkspaceLaunch &&
+				kind != nodeapi.CommandWorkspaceFork:
+				// WHAT A HOME PERSISTS IS NAMED TO A GUEST AS IT IS RESTORED (#1339): a resume
+				// restores its own suspension, whose guest linked them at its first start, and a
+				// renewal hands a running guest a credential alone.
+				return provider.WorkspaceDeliveries{}, nil, fmt.Errorf("the %s names a home's persisted "+
+					"directories, which only a launch or a fork does", kind)
 			}
 
 			req, err := homeRequest(*d.Home)

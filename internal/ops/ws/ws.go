@@ -31,8 +31,8 @@ import (
 // Run is `billet ws`.
 func Run(ctx context.Context, env cli.Env, args []string) error {
 	if len(args) == 0 {
-		return errors.New("usage: billet ws login|logout|ls|show|new|fork|suspend|resume|rm|attach|share|unshare|schedule; " +
-			"`billet ws <command> -h` says more")
+		return errors.New("usage: billet ws login|logout|ls|show|new|fork|suspend|resume|rm|attach|share|unshare|" +
+			"schedule|agent; `billet ws <command> -h` says more")
 	}
 
 	switch args[0] {
@@ -62,10 +62,12 @@ func Run(ctx context.Context, env cli.Env, args []string) error {
 		return unshare(ctx, env, args[1:])
 	case "schedule", "schedules":
 		return schedule(ctx, env, args[1:])
+	case "agent":
+		return agentCmd(ctx, env, args[1:])
 	}
 
 	return fmt.Errorf("unknown ws command %q; try login, logout, ls, show, new, fork, suspend, resume, rm, attach, "+
-		"share, unshare or schedule", args[0])
+		"share, unshare, schedule or agent", args[0])
 }
 
 // common is the flags every command after login takes.
@@ -502,6 +504,9 @@ func printWorkspace(out io.Writer, ws apiwire.WorkspaceResponse, asJSON bool) er
 	}
 	if ws.SecretsRefusal != "" {
 		fmt.Fprintf(out, "  secrets:     %s\n", ws.SecretsRefusal)
+	}
+	if ws.HomePersistRefusal != "" {
+		fmt.Fprintf(out, "  persisted:   %s\n", ws.HomePersistRefusal)
 	}
 	if line := workspace.DescribeClone(ws.Repository, ws.Ref, workspace.CloneState(ws.Clone),
 		ws.CloneRefusal); line != "" {

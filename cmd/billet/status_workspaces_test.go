@@ -58,10 +58,11 @@ func TestStatusSaysWhichWorkspaceHostsRefuseTheirOwnAddress(t *testing.T) {
 
 	got := ownAddressLines(hosts, true)
 	want := []string{
-		"own addr  1 of 4 workspace host(s) refuse their own public address to every workspace; " +
-			"require_own_address places a workspace on no other",
+		"own addr  1 of 4 host(s) of workspaces, browser sessions or golden builds refuse their own public " +
+			"address; require_own_address places none of them on any other",
 		"          b-host                   learns none (no node.egress.own_address)",
-		"          c-host                   learns one and has learned none yet",
+		"          c-host                   learns one and has learned none yet; placed no workspace or browser " +
+			"session until it does",
 		"          d-host                   too old to say",
 	}
 
@@ -72,5 +73,11 @@ func TestStatusSaysWhichWorkspaceHostsRefuseTheirOwnAddress(t *testing.T) {
 	if got := ownAddressLines(map[string]string{"a-host": "yes"}, false); len(got) != 1 ||
 		strings.Contains(got[0], "require_own_address") {
 		t.Fatalf("with one refusing and nothing required status said %q", got)
+	}
+
+	// A HOST STILL LEARNING ONE IS NAMED WITH NOTHING REQUIRED (#1511): it is placed nothing.
+	if got := ownAddressLines(map[string]string{"c-host": "could-not-tell", "b-host": "no"}, false); len(got) != 2 ||
+		!strings.Contains(got[1], "c-host") || !strings.Contains(got[1], "placed no workspace or browser session") {
+		t.Fatalf("with a host still learning and nothing required status said %q, want it alone named", got)
 	}
 }
