@@ -592,7 +592,7 @@ func startUnits(ctx context.Context, env cli.Env, c converger, req lifeops.UpReq
 			// UNDER THE UNIT'S OWN START BOUND: the start runs under the
 			// caller's context and what systemd gives it, with the server's
 			// extension, plus a margin is the deadline.
-			startCtx, cancelStart := context.WithTimeout(ctx, unitStartDeadline(unit.Name))
+			startCtx, cancelStart := context.WithTimeout(ctx, unitStartDeadline(unit.Name, req.ServerStateDir))
 			proof, err := c.StartAndProve(startCtx, unit.Name)
 			cancelStart()
 
@@ -771,16 +771,17 @@ const lifecycleDeadlineMargin = 30 * time.Second
 // unitStartDeadline is how long billet waits for a start of unit before it
 // presumes the service manager silent: the unit's own start bound and the
 // margin, and for the server the start extension it asks for before opening
-// the ledger (NotifyExtendStart), which systemd grants on top of the time the
-// start had already taken, up to the unit's whole bound. Giving up sooner
-// would call a slow, healthy start a failed one while systemd still waits. A
-// server that asks for no extension (a PostgreSQL ledger) is ended by systemd at
-// the unit's own bound, so the longer wait never outlives it.
-func unitStartDeadline(unit string) time.Duration {
+// the ledger in serverStateDir (NotifyExtendStart), which grows with the
+// ledger's size (#1553) and which systemd grants on top of the time the start
+// had already taken, up to the unit's whole bound. Giving up sooner would call
+// a slow, healthy start a failed one while systemd still waits. A server that
+// asks for no extension (a PostgreSQL ledger) is ended by systemd at the unit's
+// own bound, so the longer wait never outlives it.
+func unitStartDeadline(unit, serverStateDir string) time.Duration {
 	deadline := deploy.UnitStartTimeout + lifecycleDeadlineMargin
 
 	if unit == deploy.ServerUnitName {
-		deadline += state.StartupBound() + deploy.UnitStartTimeout
+		deadline += state.StartupBoundAt(serverStateDir) + deploy.UnitStartTimeout
 	}
 
 	return deadline

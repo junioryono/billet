@@ -4,6 +4,9 @@ import (
 	"go/ast"
 	"go/parser"
 	"go/token"
+	"math"
+	"os"
+	"path/filepath"
 	"testing"
 	"time"
 
@@ -22,20 +25,145 @@ const readinessMargin = 10 * time.Second
 // the scan's bound plus ONE startup budget, because the startup budget is
 // paused for the scan rather than restarted after it.
 func TestTheIntegrityScanFitsTheServerUnitsStartBound(t *testing.T) {
-	if integrityScanBudget+defaultStartupTimeout+readinessMargin > deploy.UnitStartTimeout {
+	if integrityScanFloor+defaultStartupTimeout+readinessMargin > deploy.UnitStartTimeout {
 		t.Errorf("the integrity scan may take %s and the rest of the open %s, which with %s to "+
-			"report ready is past the server unit's %s start bound", integrityScanBudget,
+			"report ready is past the server unit's %s start bound", integrityScanFloor,
 			defaultStartupTimeout, readinessMargin, deploy.UnitStartTimeout)
 	}
 
-	if integrityScanBudget <= 55*time.Second {
-		t.Errorf("the integrity scan's bound %s does not cover the 55s cold read the reference "+
-			"ledger measured on 2026-10-17", integrityScanBudget)
+	if integrityScanFloor <= 55*time.Second {
+		t.Errorf("the integrity scan's floor %s does not cover the 55s cold read the reference "+
+			"ledger measured on 2026-10-17", integrityScanFloor)
 	}
 
-	if StartupBound() != integrityScanBudget+startupTimeout {
-		t.Errorf("StartupBound is %s, want the scan's bound and the startup budget, %s",
-			StartupBound(), integrityScanBudget+startupTimeout)
+	if StartupBound() != integrityScanFloor+startupTimeout {
+		t.Errorf("StartupBound is %s, want the scan's floor and the startup budget, %s",
+			StartupBound(), integrityScanFloor+startupTimeout)
+	}
+}
+
+// A LEDGER'S SCAN IS GIVEN TIME FOR ITS SIZE (#1553): the floor for a small one,
+// and the size read at the measured worst rate for a large one, never less as it
+// grows; the 1.1 GiB ledger that failed a reference deployment's upgrade on the
+// fixed bound is given more than the floor.
+func TestAScansBoundGrowsWithItsLedger(t *testing.T) {
+	t.Parallel()
+
+	const gib = int64(1) << 30
+
+	for _, c := range []struct {
+		size int64
+		want time.Duration
+	}{
+		{0, integrityScanFloor},
+		{-1, integrityScanFloor},
+		{80 * coldScanRate, integrityScanFloor},
+		{80*coldScanRate + 1, 81 * time.Second},
+		{gib + gib/10, time.Duration((gib+gib/10+coldScanRate-1)/coldScanRate) * time.Second},
+		{math.MaxInt64, (math.MaxInt64 / time.Second / 2) * time.Second},
+	} {
+		if got := integrityScanBound(c.size); got != c.want {
+			t.Errorf("a ledger of %d bytes is given %s, want %s", c.size, got, c.want)
+		}
+	}
+
+	if got := integrityScanBound(gib + gib/10); got <= integrityScanFloor {
+		t.Errorf("the 1.1 GiB ledger that failed on the fixed bound is given %s, not more than the floor", got)
+	}
+
+	// HELD TO THE MEASUREMENT, NOT TO ITSELF: the reference deployment's ledger, which
+	// took 174.0 s to integrity_check and 147.1 s to quick_check warm (2026-12-05), is
+	// given at least three times the slower, for a cold read on a busy host.
+	if got := integrityScanBound(1_169_920_000); got < 3*174*time.Second {
+		t.Errorf("the measured 1,169,920,000-byte ledger is given %s, less than three times its 174 s check", got)
+	}
+
+	// AND WHAT A CALLER ADDS TO THE LONGEST BOUND STILL HAS NOT PASSED.
+	if got := integrityScanBound(math.MaxInt64) + startupTimeout + 10*time.Minute; got <= 0 {
+		t.Errorf("the longest bound with a caller's additions overflowed to %s", got)
+	}
+
+	previous := time.Duration(0)
+
+	for size := int64(0); size <= 4*gib; size += gib / 8 {
+		got := integrityScanBound(size)
+		if got < previous {
+			t.Errorf("a ledger of %d bytes is given %s, less than a smaller one's %s", size, got, previous)
+		}
+
+		previous = got
+	}
+}
+
+// THE SIZE IS THE FILE'S AND ITS LOG'S, AS THEY ARE NOW, and a state directory
+// named by nobody is never the working directory's ledger.
+func TestAScansBoundReadsItsLedgerAndItsLog(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	db := filepath.Join(dir, "billet.db")
+
+	if got := StartupBoundAt(dir); got != integrityScanFloor+startupTimeout {
+		t.Errorf("a state directory with no ledger has an open bound of %s, want the floor's %s", got,
+			integrityScanFloor+startupTimeout)
+	}
+
+	// SPARSE, so a ledger past the floor costs no disk.
+	for path, size := range map[string]int64{db: 300 * coldScanRate, db + "-wal": 20 * coldScanRate} {
+		f, err := os.Create(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		if err := f.Truncate(size); err != nil {
+			t.Fatal(err)
+		}
+
+		if err := f.Close(); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	if got, want := StartupBoundAt(dir), 320*time.Second+startupTimeout; got != want {
+		t.Errorf("a ledger of 300 and a log of 20 seconds' read has an open bound of %s, want %s", got, want)
+	}
+
+	if got, want := ScanBeyondFloorAt(dir), 320*time.Second-integrityScanFloor; got != want {
+		t.Errorf("its scan is given %s beyond the floor, want %s", got, want)
+	}
+
+	if got := (&sqliteBackend{path: db}).integrityScanBound(); got != 320*time.Second {
+		t.Errorf("the open gives its scan %s, want the 320s its size needs", got)
+	}
+}
+
+// NO STATE DIRECTORY NAMED IS NEVER THE WORKING DIRECTORY'S LEDGER: a host with no
+// control plane is given the floor, whatever lies where it runs. Not parallel: it
+// changes the process's working directory.
+func TestNoStateDirectoryIsNeverTheWorkingDirectorysLedger(t *testing.T) {
+	dir := t.TempDir()
+
+	f, err := os.Create(filepath.Join(dir, "billet.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if err := f.Truncate(300 * coldScanRate); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := f.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	t.Chdir(dir)
+
+	if got := StartupBoundAt(""); got != integrityScanFloor+startupTimeout {
+		t.Errorf("no state directory has an open bound of %s, want the floor's", got)
+	}
+
+	if got := ScanBeyondFloorAt(""); got != 0 {
+		t.Errorf("no state directory is given %s beyond the floor, want none", got)
 	}
 }
 
@@ -45,8 +173,9 @@ func TestTheIntegrityScanFitsTheServerUnitsStartBound(t *testing.T) {
 // the open path is asserted structurally. openDir:
 //   - takes started before the first startup budget is derived;
 //   - measures spent := time.Since(started) before the scan;
-//   - scans under scanCtx := context.WithTimeout(ctx, integrityScanBudget),
-//     from the caller's context and not the one carrying the startup budget;
+//   - scans under scanCtx := context.WithTimeout(ctx, scanBound), its bound read
+//     from the backend's integrityScanBound before it, from the caller's context
+//     and not the one carrying the startup budget;
 //   - derives both startup budgets from budget, the one the open was given
 //     (startupTimeout unless WithStartupBudget said otherwise), and resumes
 //     context.WithTimeout(ctx, budget - spent) after the scan.
@@ -61,7 +190,7 @@ func TestTheIntegrityScanRunsOutsideTheStartupBudget(t *testing.T) {
 		t.Fatal("state.go no longer declares openDir, the open path this test reads")
 	}
 
-	var started, firstBudget, spent, bound, scan, resumed token.Pos
+	var started, firstBudget, spent, sized, bound, scan, resumed token.Pos
 
 	ast.Inspect(open.Body, func(n ast.Node) bool {
 		switch node := n.(type) {
@@ -83,9 +212,15 @@ func TestTheIntegrityScanRunsOutsideTheStartupBudget(t *testing.T) {
 			case lhs == "spent" && exprName(call.Fun) == "time.Since" && len(call.Args) == 1 &&
 				exprName(call.Args[0]) == "started":
 				spent = node.Pos()
+			case lhs == "scanBound" && len(call.Args) == 0:
+				if sel, ok := call.Fun.(*ast.SelectorExpr); !ok || sel.Sel.Name != "integrityScanBound" {
+					t.Error("the scan's bound is not read from the backend's integrityScanBound")
+				}
+
+				sized = node.Pos()
 			case lhs == "scanCtx" && exprName(call.Fun) == "context.WithTimeout" && len(call.Args) == 2:
-				if exprName(call.Args[0]) != "ctx" || exprName(call.Args[1]) != "integrityScanBudget" {
-					t.Error("the scan's context is not context.WithTimeout(ctx, integrityScanBudget)")
+				if exprName(call.Args[0]) != "ctx" || exprName(call.Args[1]) != "scanBound" {
+					t.Error("the scan's context is not context.WithTimeout(ctx, scanBound)")
 				}
 
 				bound = node.Pos()
@@ -145,6 +280,7 @@ func TestTheIntegrityScanRunsOutsideTheStartupBudget(t *testing.T) {
 		{"started := time.Now()", started, firstBudget},
 		{"the first startup budget", firstBudget, spent},
 		{"spent := time.Since(started)", spent, scan},
+		{"the scan's bound read from its ledger", sized, bound},
 		{"the scan's bound", bound, scan},
 		{"the scan", scan, resumed},
 	} {

@@ -6,7 +6,9 @@ import (
 	_ "embed" // the bookkeeping DDL is read from schema_migrations.sql.
 	"errors"
 	"fmt"
+	"math"
 	"net/url"
+	"os"
 	"path/filepath"
 	"strings"
 	"time"
@@ -201,8 +203,8 @@ func (*sqliteBackend) verifyDurability(ctx context.Context, w *sql.DB, _ bool) e
 	return errors.Join(errs...)
 }
 
-// integrityScanBudget bounds the integrity scan an open runs, which reads the
-// whole file.
+// integrityScanFloor is the least an open's integrity scan is given, whatever the
+// ledger's size.
 //
 // ITS OWN BOUND, NOT THE STARTUP ONE, and sized for a COLD read, which is what
 // a host upgrade always gets (the services stopped and the snapshot copy just
@@ -210,15 +212,100 @@ func (*sqliteBackend) verifyDurability(ctx context.Context, w *sql.DB, _ bool) e
 // cold and 0.5 seconds warm (2026-10-17, 2 vCPU, 1.8 GiB RAM, gp3). With the
 // startup budget it stays under the server unit's TimeoutStartSec even when
 // systemd grants no extension (TestTheIntegrityScanFitsTheServerUnitsStartBound).
-const integrityScanBudget = 80 * time.Second
+const integrityScanFloor = 80 * time.Second
 
-// StartupBound is the longest an open that scans may take: the scan's own
-// bound and the startup budget paused around it.
-func StartupBound() time.Duration { return integrityScanBudget + startupTimeout }
+// coldScanRate is the slowest a quick_check is taken to read a ledger, in bytes a
+// second: a quarter of the slowest measured, for a cold read on a busy host.
+//
+// A FIXED BOUND FAILS A HEALTHY LEDGER ONCE IT GROWS (#1553). A quick_check walks
+// every b-tree of the file and its time grows with the ledger, whose
+// job_history is unbounded. A reference deployment's 1,169,920,000-byte ledger
+// took 147.1 seconds to check WARM (a full quick_check, under nice beside its
+// live server, on a t4g.small running unthrottled on unlimited credits, gp3 at
+// 3000 IOPS and 125 MB/s; 2026-12-05), about 7.6 MiB a second: CPU, not the
+// disk. Its host upgrade failed on the fixed 80-second bound, and so did the
+// restored release's own start, which left the controller cordoned.
+const coldScanRate = 2 << 20
+
+// integrityScanBound is what an integrity scan of a ledger of size bytes is
+// given: the floor, or its size read at coldScanRate where that is longer. It
+// decides nothing but when to stop waiting: a scan that does not finish within
+// it refuses the open as one that found the ledger corrupt does.
+func integrityScanBound(size int64) time.Duration {
+	if size <= 0 {
+		return integrityScanFloor
+	}
+
+	// IN WHOLE SECONDS, rounded up, and held at half the longest Duration there is,
+	// so no size, nor what a caller adds to its bound, overflows into one that has
+	// already passed.
+	secs := size / coldScanRate
+	if size%coldScanRate != 0 {
+		secs++
+	}
+
+	if longest := int64(math.MaxInt64/time.Second) / 2; secs > longest {
+		secs = longest
+	}
+
+	return max(integrityScanFloor, time.Duration(secs)*time.Second)
+}
+
+// ledgerSize is what an integrity scan of the ledger at path reads: the file and
+// its write-ahead log, held at the largest size there is. A part that is not
+// there is nothing to read; one that cannot be stat'd is taken as nothing too,
+// so its scan has the floor, since the open that follows reads the same file and
+// says why it cannot. A caller that waits for another's open (StartupBoundAt) is
+// root or the ledger's own account, which may stat what it may open.
+func ledgerSize(path string) int64 {
+	var size int64
+
+	for _, part := range []string{path, path + "-wal"} {
+		if st, err := os.Stat(part); err == nil {
+			size = min(size, math.MaxInt64-st.Size()) + st.Size()
+		}
+	}
+
+	return size
+}
+
+// integrityScanBound is what this ledger's scan is given, from its size now.
+func (b *sqliteBackend) integrityScanBound() time.Duration {
+	return integrityScanBound(ledgerSize(b.path))
+}
+
+// StartupBound is the longest an open that scans may take of the least ledger:
+// the scan's floor and the startup budget paused around it.
+func StartupBound() time.Duration { return integrityScanFloor + startupTimeout }
+
+// StartupBoundAt is the longest an open of the SQLite ledger in stateDir may take
+// now: its scan's bound, from the ledger's size, and the startup budget paused
+// around it. What a caller waits for, or asks a service manager for, before an
+// open it does not run.
+func StartupBoundAt(stateDir string) time.Duration {
+	return scanBoundAt(stateDir) + startupTimeout
+}
+
+// ScanBeyondFloorAt is what the SQLite ledger in stateDir's scan is given beyond
+// the floor: zero for a ledger the floor covers. A caller whose own deadline was
+// sized from the floor adds it.
+func ScanBeyondFloorAt(stateDir string) time.Duration {
+	return scanBoundAt(stateDir) - integrityScanFloor
+}
+
+// scanBoundAt is the scan's bound for the ledger in stateDir, and the floor where
+// no state directory is named: never a ledger in the working directory.
+func scanBoundAt(stateDir string) time.Duration {
+	if stateDir == "" {
+		return integrityScanFloor
+	}
+
+	return newSQLiteBackend(stateDir).integrityScanBound()
+}
 
 // integrityCheck refuses to serve from a corrupt ledger, because scheduling
 // against corrupt capacity data is worse than not starting. Bounded by its
-// caller: an open bounds it with integrityScanBudget, and `billet check` waits
+// caller: an open bounds it with integrityScanBound, and `billet check` waits
 // for it.
 func (*sqliteBackend) integrityCheck(ctx context.Context, w *sql.DB) error {
 	var result string

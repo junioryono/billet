@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"fmt"
 	"strings"
+	"time"
 )
 
 // backend is the part of the ledger that differs between engines, and nothing
@@ -78,6 +79,10 @@ type backend interface {
 
 	// integrityCheck refuses to serve from a corrupt ledger.
 	integrityCheck(ctx context.Context, w *sql.DB) error
+
+	// integrityScanBound is how long an open waits for integrityCheck, from what
+	// the ledger is now.
+	integrityScanBound() time.Duration
 
 	// bootstrapSchema is the migration bookkeeping DDL, executed idempotently
 	// outside the versioned set.

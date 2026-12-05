@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/junioryono/billet/internal/cli"
+	"github.com/junioryono/billet/internal/config"
 	"github.com/junioryono/billet/internal/hostupgrade"
 )
 
@@ -269,6 +270,59 @@ func TestRunCandidateIgnoresAReadinessPrefix(t *testing.T) {
 
 	if !strings.Contains(err.Error(), "neither ready nor finished") {
 		t.Fatalf("the prefix was read as readiness: %v", err)
+	}
+}
+
+// A LARGE LEDGER'S PROBE IS GIVEN WHAT ITS SCAN IS GIVEN BEYOND THE FLOOR (#1553):
+// a candidate slower than the probe's own deadline passes beside a ledger whose
+// cold scan may take that long, and the same candidate beside a small one is
+// still given up on.
+func TestRunCandidateWaitsForALargeLedgersScan(t *testing.T) {
+	fixedCandidate(t, "sleep 1\nexit 0")
+	shortDeadline(t, 300*time.Millisecond)
+
+	large := &ledgerHost{cfg: &config.Config{Server: &config.ServerConfig{IdentityDir: largeLedger(t)}}}
+	if err := large.runCandidate(t.Context(), "server"); err != nil {
+		t.Fatalf("a probe beside a large ledger was given only the floor's deadline: %v", err)
+	}
+
+	// A NODE'S PROBE OPENS NO LEDGER, and is given nothing for one.
+	if err := large.runCandidate(t.Context(), "node"); err == nil ||
+		!strings.Contains(err.Error(), "neither ready nor finished within 300ms") {
+		t.Fatalf("a slow node probe beside a large ledger was waited for: %v", err)
+	}
+
+	small := &ledgerHost{cfg: &config.Config{Server: &config.ServerConfig{IdentityDir: t.TempDir()}}}
+	if err := small.runCandidate(t.Context(), "server"); err == nil ||
+		!strings.Contains(err.Error(), "neither ready nor finished within 300ms") {
+		t.Fatalf("a slow probe beside a small ledger was not given up on at its 300ms deadline: %v", err)
+	}
+
+	// A POSTGRESQL CONTROLLER SCANS NO FILE: a billet.db left in its identity
+	// directory lengthens nothing.
+	postgres := &ledgerHost{cfg: &config.Config{Server: &config.ServerConfig{IdentityDir: largeLedger(t),
+		State: &config.StateConfig{Backend: config.StatePostgres}}}}
+	if err := postgres.runCandidate(t.Context(), "server"); err == nil ||
+		!strings.Contains(err.Error(), "neither ready nor finished within 300ms") {
+		t.Fatalf("a slow probe beside a PostgreSQL controller's leftover file was waited for: %v", err)
+	}
+}
+
+// A PROBE GIVEN UP ON SAYS THE DEADLINE IT WAS GIVEN, which beside a large ledger is
+// longer than the floor's (#1553), whether it reported ready or not.
+func TestAProbeGivenUpOnSaysItsOwnDeadline(t *testing.T) {
+	t.Parallel()
+
+	ctx, cancel := context.WithDeadline(t.Context(), time.Now().Add(-time.Second))
+	defer cancel()
+
+	for _, ready := range []bool{false, true} {
+		out := &probeOutput{mark: cli.NewRefusalMark(), ready: make(chan struct{})}
+
+		err := judgeExit(ctx, "server", 7*time.Minute+30*time.Second, nil, out, ready)
+		if err == nil || !strings.Contains(err.Error(), "within 7m30s") {
+			t.Errorf("ready=%t: a probe given 7m30s was given up on saying %v", ready, err)
+		}
 	}
 }
 
