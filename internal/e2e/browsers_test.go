@@ -356,10 +356,6 @@ func awaitSession(t *testing.T, s *stack, id string, want sessions.State) sessio
 	return got
 }
 
-// A BROWSER SESSION RUNS FROM A BROWSER GOLDEN THIS DEPLOYMENT BUILT, OVER THE REAL
-// PLANE, WIRE AND NODE, LEARNING THE GUEST'S OWN FIELDS, AND IS CHARGED UNTIL ITS VMM IS
-// PROVED GONE (#1022's done-when, the node's half). A deployment that runs no workspace
-// runs sessions.
 // A SESSION IS REFUSED THE DENY LIST ITS CONTROL PLANE IS CONFIGURED WITH (#1469), assembled
 // as the CLI assembles it: server.workspaces.network.egress.deny reaches the session's start
 // over the wire, and its node asks its backend for a full workspace's egress refusing it.
@@ -405,6 +401,10 @@ func TestASessionIsRefusedTheConfiguredDenyList(t *testing.T) {
 	}
 }
 
+// A BROWSER SESSION RUNS FROM A BROWSER GOLDEN THIS DEPLOYMENT BUILT, OVER THE REAL
+// PLANE, WIRE AND NODE, LEARNING THE GUEST'S OWN FIELDS, AND IS CHARGED UNTIL ITS VMM IS
+// PROVED GONE (#1022's done-when, the node's half). A deployment that runs no workspace
+// runs sessions.
 func TestABrowserSessionRunsAndIsChargedUntilItsVMMIsGone(t *testing.T) {
 	host := simulated.NewHost()
 	engines := newSessionEngines(t)

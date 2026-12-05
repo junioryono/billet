@@ -36,11 +36,12 @@ const (
 // a node's relay stream reaches it, then fetches from a page of example.com, which loaded, so
 // a public destination is reached:
 //
-//   - 1.1.1.1 and an address on the host's public network are refused at once, not timed out,
-//     and the session's own refusals record both;
+//   - 1.1.1.1 and an address on the host's public network are refused, not timed out, and
+//     the session's own refusals record both;
 //   - with the session's own chain emptied, 1.1.1.1 answers, so the chain was the reason, and
 //     the address on the host's network is still dropped by the host's rules around every
-//     workspace, silently, by their counter, as the second layer.
+//     workspace, silently, as the second layer: their refused set's counter rises (the set's,
+//     every workspace veth's, in a sandbox where only this session runs).
 //
 // It skips wherever requireRealBrowserHost does, and runs in its sandbox, never beside a
 // production node in the host's network namespace (#1257).

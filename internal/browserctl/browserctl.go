@@ -782,8 +782,8 @@ const startRecordTries = 4
 
 // launchBody is a session's start: the same bytes every time it is asked, its profile
 // the READY version it started from; but for the deny list, which is the configuration's
-// now. A start asked again after the list changed is answered by the policy its fork was
-// started under, as a running workspace keeps the list it started with.
+// now. A start asked again after the list changed ends its fork, never recorded running,
+// and restores it under the list configured now (#1469).
 func (c *Controller) launchBody(s browser.Session, g workspace.Golden, profile *nodeapi.BrowserProfile,
 ) nodeapi.WorkspaceCommand {
 	return nodeapi.WorkspaceCommand{
@@ -798,6 +798,13 @@ func (c *Controller) launchBody(s browser.Session, g workspace.Golden, profile *
 // answeredAgain asks a running compute's node for the start it already took, which it
 // answers with its first answer, and records it.
 func (c *Controller) answeredAgain(ctx context.Context, s browser.Session, cmp workspace.Compute) error {
+	// ASKED OF A PROCESS THAT COULD TAKE IT ALONE, as a start is: no profile pushed to one that
+	// would never be handed it (#1469).
+	if target, ok := c.wire.WorkspaceTargetOf(cmp.Node); ok && target.Wire < launchWire {
+		return fmt.Errorf("session %s's host %s runs node wire %d, and its start needs %d", s.ID, cmp.Node,
+			target.Wire, launchWire)
+	}
+
 	g, err := c.alloc.Golden(ctx, s.GoldenID)
 	if err != nil {
 		return err

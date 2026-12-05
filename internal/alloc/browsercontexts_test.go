@@ -75,7 +75,7 @@ func TestAContextsSessionIsPlacedOnlyAtTheContextsWire(t *testing.T) {
 
 	if _, _, err := a.CreateBrowserSession(t.Context(), contextSessionRequest(t, a, app, g, c.ID, false)); !errors.Is(
 		err, ErrNoCapacity) {
-		t.Fatalf("a context's session on a host below the contexts' wire = %v, want ErrNoCapacity", err)
+		t.Fatalf("a context's session on a host below every session's wire = %v, want ErrNoCapacity", err)
 	}
 
 	if _, _, err := a.CreateBrowserSession(t.Context(), aSessionRequest(app, g)); !errors.Is(err, ErrNoCapacity) {

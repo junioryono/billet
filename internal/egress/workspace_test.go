@@ -262,6 +262,19 @@ func TestAGuestIsPublicOnlyWhileServedSo(t *testing.T) {
 				t.Errorf("a guest attached %s is public %t, want %t", name, got, c.want)
 			}
 
+			// A GUEST WHOSE RULES THIS PROCESS LOST IS NOT, whatever policy its entry still holds.
+			h.mu.Lock()
+			h.live[guestKey].lost = true
+			h.mu.Unlock()
+
+			if h.ServesPublic(guestKey, c.asked) {
+				t.Error("a guest whose rules were lost is public")
+			}
+
+			h.mu.Lock()
+			h.live[guestKey].lost = false
+			h.mu.Unlock()
+
 			h.Detach(t.Context(), guestKey)
 
 			if h.ServesPublic(guestKey, c.asked) {

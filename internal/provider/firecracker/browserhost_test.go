@@ -236,6 +236,19 @@ func TestAnInstanceThatIsNoBrowserSessionIsLeftAlone(t *testing.T) {
 				t.Errorf("LaunchBrowser over %s = %v, want errNotThisSession", name, err)
 			}
 
+			// NOR ENDED AS A FORK NOT SERVED AS ITS START'S FULL WORKSPACE (#1469): asked with another
+			// deny list, which this process does not serve it under.
+			denied := aBrowserSpec()
+			if denied.Egress, err = egress.Public().WithDeny([]netip.Prefix{
+				netip.MustParsePrefix("198.51.100.0/24"),
+			}); err != nil {
+				t.Fatal(err)
+			}
+
+			if _, err := h.p.LaunchBrowser(t.Context(), denied, "gold-1", want); !errors.Is(err, errNotThisSession) {
+				t.Errorf("LaunchBrowser over %s with another deny list = %v, want errNotThisSession", name, err)
+			}
+
 			if err := h.p.destroyUnproved(t.Context(), theInstance, theSession); !errors.Is(err, errNotThisSession) {
 				t.Errorf("ending %s as this session's unproved fork = %v, want errNotThisSession", name, err)
 			}
@@ -350,6 +363,15 @@ func TestABrowserForkNotServedAsAFullWorkspaceIsRestoredAfresh(t *testing.T) {
 
 	if !h.p.egress.ServesPublic(theInstance, nil) {
 		t.Error("the fresh fork is not served as a full workspace")
+	}
+
+	// A FORK SERVED SO BY THE TIME ITS TEARDOWN HOLDS THE LOCK IS NOT ENDED, and still runs.
+	if err := h.p.destroyUnserved(t.Context(), aBrowserSpec(), theSession); !errors.Is(err, errServedSince) {
+		t.Errorf("ending a fork served as its start's full workspace = %v, want errServedSince", err)
+	}
+
+	if inst, found, err := h.p.Find(t.Context(), theInstance); err != nil || !found || !inst.Running {
+		t.Errorf("the fork is found %t, running %t (%v), want it left running", found, inst != nil && inst.Running, err)
 	}
 }
 

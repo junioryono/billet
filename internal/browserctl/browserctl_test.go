@@ -629,12 +629,22 @@ func TestAnIdentityIsCheckedBeforeAnythingIsRecorded(t *testing.T) {
 }
 
 // A HOST WHOSE PROCESS IS BELOW THE START'S WIRE IS ASKED NOTHING FOR IT (#1469): a session
-// placed there before the plane's upgrade is fetched no golden and sent no start, and waits
+// placed there before the plane's upgrade is fetched no golden (its golden shared through its
+// store and its host holding no copy, so one would be fetched) and sent no start, and waits
 // charged for its start_timeout.
 func TestAHostBelowTheStartsWireIsAskedNothing(t *testing.T) {
 	t.Parallel()
 
 	h := newHarness(t)
+
+	err := h.a.MarkGoldenShared(t.Context(), h.golden)
+	if err == nil {
+		err = h.a.MarkGoldenCopy(t.Context(), h.golden, host, workspace.CopyRemoved)
+	}
+
+	if err != nil {
+		t.Fatalf("share the golden and remove its host's copy: %v", err)
+	}
 
 	s, err := h.c.Start(t.Context(), StartRequest{ApplicationID: h.app.ID})
 	if err != nil {
@@ -660,6 +670,31 @@ func TestAHostBelowTheStartsWireIsAskedNothing(t *testing.T) {
 
 	if got := h.session(t, s.ID); got.State != browser.StateStarting {
 		t.Errorf("its session reads %s, want starting", got.State)
+	}
+
+	// NOR ASKED AGAIN FOR A START RECORDED RUNNING whose session was not, on a host rolled below
+	// the start's wire since.
+	cmp, err := h.a.WorkspaceCompute(t.Context(), s.ComputeID)
+	if err != nil {
+		t.Fatalf("WorkspaceCompute: %v", err)
+	}
+
+	next, err := h.a.MarkComputeLaunching(t.Context(), cmp.ID, cmp.Epoch, holder)
+	if err == nil {
+		_, err = h.a.MarkComputeRunning(t.Context(), cmp.ID, next)
+	}
+
+	if err != nil {
+		t.Fatalf("mark the compute running: %v", err)
+	}
+
+	if err := h.passed(t); err == nil || !strings.Contains(err.Error(), "runs node wire") {
+		t.Errorf("a pass asking a start again of a host below its wire = %v, want it said", err)
+	}
+
+	// ITS PRESENCE IS STILL ASKED, which an older process answers; never its start.
+	if n := h.wire.count(nodeapi.CommandBrowserLaunch); n != 0 {
+		t.Errorf("a host below the start's wire was asked its start again %d times", n)
 	}
 }
 
