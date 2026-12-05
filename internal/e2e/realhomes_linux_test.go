@@ -504,13 +504,24 @@ func TestRealFirecrackerWorkspacesMountTheirOwnersHomesAndNoOneElses(t *testing.
 	}
 
 	// A TOOL'S SIGN-IN IN ONE WORKSPACE IS IN ITS OWNER'S OTHER, THROUGH THE HOME, AND NOT IN
-	// ANOTHER OWNER'S (#1339): each start linked ~/.aws/sso into its own home.
-	cached := signInThroughTheHome(t, "home-a", shells["home-a"], "persisted-a")
-	seesTheSignIn(t, "home-a2", shells["home-a2"], "persisted-a", cached)
-	seesNoSignIn(t, "home-b", shells["home-b"], "persisted-a")
+	// ANOTHER OWNER'S (#1339): each start linked ~/.aws/sso into its own home. The marker is
+	// this run's own, so nothing an earlier run left answers for it.
+	signed := signInThroughTheHome(t, "home-a", shells["home-a"], "persisted-"+nonce(t))
+	seesTheSignIn(t, "home-a2", shells["home-a2"], signed)
+	seesNoSignIn(t, "home-b", shells["home-b"], signed)
 
-	for _, name := range []string{"home-a", "home-a2", "home-b"} {
-		ws := map[string]workspace.Workspace{"home-a": a, "home-a2": a2, "home-b": b}[name]
+	// AND IN THE OWNER'S NEXT WORKSPACE, STARTED ONLY NOW: its start links ~/.aws/sso again,
+	// and what the first signed in is still there, so no start empties the home's directory.
+	a3 := create("octocat", "home-a3")
+
+	waitUntilWithin(t, 5*time.Minute, "workspace home-a3 to run", func() bool {
+		return workspaceIn(t, s, a3.ID).State == workspace.StateRunning
+	})
+
+	seesTheSignIn(t, "home-a3", openHomeShell(t, s.provider,
+		provider.InstanceName(workspaceIn(t, s, a3.ID).CurrentCompute)), signed)
+
+	for name, ws := range map[string]workspace.Workspace{"home-a": a, "home-a2": a2, "home-b": b, "home-a3": a3} {
 		if got := workspaceIn(t, s, ws.ID).HomePersistRefusal; got != "" {
 			t.Errorf("%s records its home persisting nothing (%s)", name, got)
 		}

@@ -315,9 +315,10 @@ type Workspace struct {
 	// the home holds of its guest's last writes, its agent's conversation among them, is
 	// then could-not-tell, and a resume of that conversation says so.
 	HomeUnsettled string
-	// HomePersistRefusal is why its last start's guest links none of the directories its
-	// owner's home persists (server.workspaces.homes.persist), empty when it links them or
-	// none are configured (migration 121, #1339).
+	// HomePersistRefusal is why its first start's guest was named none of the directories its
+	// owner's home persists (server.workspaces.homes.persist), or could link none (migration
+	// 121, #1339). Empty is no refusal recorded, never evidence each was linked: its guest
+	// says that in its own log.
 	HomePersistRefusal HomePersistRefusal
 }
 

@@ -10,51 +10,41 @@ import (
 	"testing"
 )
 
-// THE HOME'S PERSISTED DIRECTORIES ARE LINKED AS THE ACCOUNT, ONLY WHEN THE HOST NAMES THEM AND
-// THE HOME IS MOUNTED (#1339): no key asks nothing of the home or of billet, a home said and
-// not mounted links nothing, a read that got no answer is asked again after a fresh token,
-// and a link that fails is said while the workspace's branch goes on. billet is run through
-// setpriv as runner with an environment built from nothing, the list as the host wrote it.
+// THE HOME'S PERSISTED DIRECTORIES ARE LINKED AS THE ACCOUNT, ONLY WHEN THE HOST NAMES THEM,
+// WITHIN A BOUND (#1339): no key asks nothing of billet, a read that got no answer is asked
+// again after a fresh token, billet runs through setpriv as runner with an environment built
+// from nothing under timeout, the list as the host wrote it, and a refusal or a run past the
+// bound is said while the workspace's branch goes on. Nothing here touches the home itself:
+// billet holds it to its mount.
 func TestTheWorkspaceLinksItsHomesPersistedDirectoriesAsItsAccount(t *testing.T) {
 	t.Parallel()
 
-	block := agentBlock(t, "BILLET_GUEST_WORKSPACE_HOME") + "\n" + agentBlock(t, "BILLET_GUEST_WORKSPACE_PERSIST")
+	block := agentBlock(t, "BILLET_GUEST_WORKSPACE_PERSIST")
 
 	const list = `[".aws/sso"]`
 
-	setpriv := "setpriv --reuid=runner --regid=runner --init-groups --inh-caps=-all -- env -i " +
+	run := "timeout -k 5 60 setpriv --reuid=runner --regid=runner --init-groups --inh-caps=-all -- env -i " +
 		"PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin BILLET guest home persist --entries " + list
 
 	for _, tc := range []struct {
 		name string
-		// persist and home are what the metadata says, "" for no such key and "?-" a read
-		// that got no answer first; fstype is what the kernel names the home's directory.
-		persist, home, fstype string
-		// fails is a billet that refuses.
-		fails bool
-		calls []string
-		said  string
+		// persist is what the metadata says, "" for no such key and "?-" a read that got no
+		// answer first; status is what billet ends with.
+		persist, status string
+		calls           []string
+		said            string
 	}{
-		{name: "no list", home: "cephfs", fstype: "ceph", calls: []string{"fetch home-persist"}},
-		{name: "a list and a mounted home", persist: list, home: "cephfs", fstype: "ceph",
-			calls: []string{"fetch home-persist", "fetch home", "stat -f -c %T /var/lib/billet/home", setpriv},
-			said:  "persisted .aws/sso"},
-		{name: "a list and a mounted nfs home", persist: list, home: "nfs", fstype: "nfs",
-			calls: []string{"fetch home-persist", "fetch home", "stat -f -c %T /var/lib/billet/home", setpriv},
-			said:  "persisted .aws/sso"},
-		{name: "a list and a home not mounted", persist: list, home: "cephfs", fstype: "ext2/ext3",
-			calls: []string{"fetch home-persist", "fetch home", "stat -f -c %T /var/lib/billet/home"},
-			said:  "none of the directories it persists is linked"},
-		{name: "a list and no home said", persist: list,
-			calls: []string{"fetch home-persist", "fetch home"},
-			said:  "none of the directories it persists is linked"},
-		{name: "a read that got no answer, then the list", persist: "?-" + list, home: "cephfs", fstype: "ceph",
-			calls: []string{"fetch home-persist", "remint", "fetch home-persist", "fetch home",
-				"stat -f -c %T /var/lib/billet/home", setpriv},
+		{name: "no list", calls: []string{"fetch home-persist"}},
+		{name: "a list", persist: list, status: "0", calls: []string{"fetch home-persist", run},
 			said: "persisted .aws/sso"},
-		{name: "a billet that refuses", persist: list, home: "cephfs", fstype: "ceph", fails: true,
-			calls: []string{"fetch home-persist", "fetch home", "stat -f -c %T /var/lib/billet/home", setpriv},
-			said:  "were not linked"},
+		{name: "a read that got no answer, then the list", persist: "?-" + list, status: "0",
+			calls: []string{"fetch home-persist", "remint", "fetch home-persist", run}, said: "persisted .aws/sso"},
+		{name: "a billet that refuses", persist: list, status: "1", calls: []string{"fetch home-persist", run},
+			said: "the home is not mounted"},
+		{name: "a billet past the bound", persist: list, status: "124", calls: []string{"fetch home-persist", run},
+			said: "within the bound"},
+		{name: "a billet killed at the bound", persist: list, status: "137", calls: []string{"fetch home-persist", run},
+			said: "within the bound"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
@@ -63,7 +53,7 @@ func TestTheWorkspaceLinksItsHomesPersistedDirectoriesAsItsAccount(t *testing.T)
 			calls := filepath.Join(dir, "calls")
 			billet := filepath.Join(dir, "billet")
 
-			// AN EXECUTABLE AT GUEST_BILLET, which the block only tests for: setpriv's stand-in
+			// AN EXECUTABLE AT GUEST_BILLET, which the block only tests for: timeout's stand-in
 			// below is what records the call.
 			if err := os.WriteFile(billet, nil, 0o600); err != nil {
 				t.Fatal(err)
@@ -80,18 +70,10 @@ remint() {
 	: >"$REMINTED"
 }
 sleep() { :; }
-stat() {
-	echo "stat $*" >>"$CALLS"
-	echo "$FSTYPE"
-}
 fetch() {
 	echo "fetch $1" >>"$CALLS"
-	local value
-	case "$1" in
-	home) value=$HOME_KIND ;;
-	home-persist) value=$PERSIST ;;
-	*) return 3 ;;
-	esac
+	[ "$1" = home-persist ] || return 3
+	local value=$PERSIST
 	case "$value" in
 	'?-'*)
 		[ -e "$REMINTED" ] || return 1
@@ -101,28 +83,23 @@ fetch() {
 	[ -n "$value" ] || return 3
 	printf '%s' "$value"
 }
-setpriv() {
-	echo "setpriv ${*//$GUEST_BILLET/BILLET}" >>"$CALLS"
-	if [ -n "$FAILS" ]; then
-		echo "billet guest home persist: the home is not mounted" >&2
-		return 1
-	fi
-	echo "persisted .aws/sso"
+timeout() {
+	echo "timeout ${*//$GUEST_BILLET/BILLET}" >>"$CALLS"
+	case "$STATUS" in
+	0) echo "persisted .aws/sso" ;;
+	1) echo "billet guest home persist: the home is not mounted" >&2 ;;
+	esac
+	return "$STATUS"
 }
 ` + block + `
 persist_home
 echo after >>"$CALLS"
 `
 
-			fails := ""
-			if tc.fails {
-				fails = "1"
-			}
-
 			said := filepath.Join(dir, "said")
 			cmd := exec.CommandContext(t.Context(), "bash", "-c", script)
-			cmd.Env = append(os.Environ(), "CALLS="+calls, "SAID="+said, "HOME_KIND="+tc.home, "FSTYPE="+tc.fstype,
-				"PERSIST="+tc.persist, "FAILS="+fails, "GUEST_BILLET="+billet, "REMINTED="+filepath.Join(dir, "reminted"))
+			cmd.Env = append(os.Environ(), "CALLS="+calls, "SAID="+said, "PERSIST="+tc.persist, "STATUS="+tc.status,
+				"GUEST_BILLET="+billet, "REMINTED="+filepath.Join(dir, "reminted"))
 
 			if out, err := cmd.CombinedOutput(); err != nil {
 				t.Fatalf("the block failed the workspace's branch: %v\n%s", err, out)

@@ -3,8 +3,8 @@ package config
 import (
 	"errors"
 	"fmt"
+	"regexp"
 	"strings"
-	"unicode/utf8"
 )
 
 // A HOME'S PERSISTED DIRECTORIES (#1339): paths under its owner's ~ in a workspace, each
@@ -19,16 +19,27 @@ import (
 // directories' or anything an agent keeps beside them at the home's root.
 const HomePersistDir = "persist"
 
-// The bounds a home's persisted list is held to.
+// The bounds a home's persisted list is held to: entries, an entry's bytes, and a
+// component's, which no filesystem holds a name past.
 const (
 	MaxHomePersist      = 16
 	MaxHomePersistEntry = 256
+	maxPersistComponent = 255
 )
+
+// persistComponentRe is a component of an entry: the characters a tool's directory under ~
+// is named with, and nothing a shell, JSON or a terminal would escape or read as anything
+// else, so the list is the same bytes in the config, on the wire, in the guest's metadata
+// and in its log.
+var persistComponentRe = regexp.MustCompile(`^[A-Za-z0-9._-]+$`)
 
 // homePersistReserved are the paths under ~ billet sets itself, or the agents' own
 // configuration keeps: an entry at, beneath or above one would hand a tool's directory
-// billet's, or billet's to every workspace of the owner.
-var homePersistReserved = []string{".claude", ".codex", ".ssh", ".gitconfig", ".git-credentials", ".billet"}
+// billet's, or billet's to every workspace of the owner. Git's own configuration is one
+// either way it is kept (.gitconfig, or .config/git where XDG puts it): a helper set in one
+// workspace would be handed every repository token of every other.
+var homePersistReserved = []string{".claude", ".codex", ".ssh", ".gitconfig", ".git-credentials", ".billet",
+	".config/git"}
 
 // homePersistKept are the AWS CLI's long-lived keys and the configuration the owner chooses
 // in each workspace: what persists of the CLI is its SSO cache, a sign-in that expires,
@@ -62,33 +73,39 @@ func CheckHomePersist(entries []string) error {
 }
 
 // CheckHomePersistEntry refuses one persisted directory that is not a relative path
-// under ~ as written: no leading or trailing slash, no empty, `.` or `..` component, no
-// NUL, newline or other control character, valid UTF-8, at most MaxHomePersistEntry
-// bytes, and nothing at, beneath or above a path billet sets itself or the AWS CLI's keys
-// and configuration (.aws/credentials, .aws/config). A path is an
-// identity, so nothing is cleaned: one that is not already clean is refused.
+// under ~ as written: no leading or trailing slash, no empty, `.` or `..` component, each
+// component of letters, digits, `.`, `_` and `-` alone and at most 255 bytes, the whole at
+// most MaxHomePersistEntry bytes, and nothing at, beneath or above a path billet sets
+// itself or the AWS CLI's keys and configuration (.aws/credentials, .aws/config). A path
+// is an identity, so nothing is cleaned or trimmed: one that is not already clean is
+// refused.
+//
+// THE RULE IS THE WIRE'S: a node holds a start's list to it (nodeapi.HomeDelivery.Check),
+// and a guest to it again, so a change to what it admits is a change of the wire's
+// meaning, made with a new nodeapi version and a new guest barrier revision.
 func CheckHomePersistEntry(e string) error {
 	switch {
 	case e == "":
 		return errors.New("an entry is empty")
 	case len(e) > MaxHomePersistEntry:
 		return fmt.Errorf("an entry is %d bytes, over %d", len(e), MaxHomePersistEntry)
-	case !utf8.ValidString(e):
-		return errors.New("an entry is not UTF-8")
-	case strings.IndexFunc(e, func(r rune) bool { return r < 0x20 || r == 0x7f }) >= 0:
-		return fmt.Errorf("%q holds a control character", e)
 	case strings.HasPrefix(e, "/"):
-		return fmt.Errorf("%q is absolute, and an entry is a path under ~", e)
+		return fmt.Errorf("an entry is absolute (%s), and an entry is a path under ~", quoted(e))
 	case strings.HasPrefix(e, "~"):
-		return fmt.Errorf("%q names ~ itself, and an entry is written relative to it", e)
+		return fmt.Errorf("an entry names ~ itself (%s), and an entry is written relative to it", quoted(e))
 	}
 
 	for _, part := range strings.Split(e, "/") {
-		switch part {
-		case "":
-			return fmt.Errorf("%q has an empty component", e)
-		case ".", "..":
-			return fmt.Errorf("%q has a %q component, and an entry is a clean path under ~", e, part)
+		switch {
+		case part == "":
+			return fmt.Errorf("%s has an empty component", quoted(e))
+		case part == "." || part == "..":
+			return fmt.Errorf("%s has a %q component, and an entry is a clean path under ~", quoted(e), part)
+		case len(part) > maxPersistComponent:
+			return fmt.Errorf("%s has a component of %d bytes, over %d", quoted(e), len(part), maxPersistComponent)
+		case !persistComponentRe.MatchString(part):
+			return fmt.Errorf("%s has a component of other characters than letters, digits, '.', '_' and '-'",
+				quoted(e))
 		}
 	}
 
@@ -106,6 +123,16 @@ func CheckHomePersistEntry(e string) error {
 	}
 
 	return nil
+}
+
+// quoted is an entry as a refusal names it: quoted, and only its first 64 bytes, since a
+// refused one may hold anything.
+func quoted(e string) string {
+	if len(e) > 64 {
+		return fmt.Sprintf("%q...", e[:64])
+	}
+
+	return fmt.Sprintf("%q", e)
 }
 
 // within reports whether path is strictly beneath dir, both clean relative paths.

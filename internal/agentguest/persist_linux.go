@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"strconv"
 	"strings"
 
 	"golang.org/x/sys/unix"
@@ -55,9 +54,9 @@ const beneath = unix.RESOLVE_BENEATH | unix.RESOLVE_NO_SYMLINKS | unix.RESOLVE_N
 // THROUGH DESCRIPTORS, NO LINK FOLLOWED: the home's directory for an entry is made, one
 // component at a time, beneath the home's root, and ~/<entry>'s parent beneath accountHome,
 // each component opened beneath the last; a component that is a link, or that is not a
-// directory, is refused. Nothing at ~/<entry> but a link is ever replaced, and a link is
-// replaced by an exchange whose loser is inspected before it is removed, so a file the
-// account wrote meanwhile is put back, never lost.
+// directory, is refused. Nothing at ~/<entry> is ever replaced. It acts as the account
+// alone, so what it races (a directory renamed under it, say) is the account's own doing,
+// which could already write anywhere this does.
 func PersistHome(home, accountHome string, entries []string) ([]PersistOutcome, error) {
 	if persistEUID() == 0 {
 		return nil, errors.New("agentguest: a home's persisted directories are linked as the workspace's account, " +
@@ -126,7 +125,12 @@ func persistOne(root, own int, home, entry string) string {
 		return reason
 	}
 
+	reason = holdPrivate(dir)
 	_ = unix.Close(dir)
+
+	if reason != "" {
+		return reason
+	}
 
 	parts := strings.Split(entry, "/")
 	leaf := parts[len(parts)-1]
@@ -178,91 +182,56 @@ func makeBeneath(dir int, rel string) (int, string) {
 	return cur, ""
 }
 
-// linkAt makes name in dir a link to target, answering one of the closed reasons: a link
-// to target there already is kept, a link to anything else is replaced, and anything else
-// there is kept.
-func linkAt(dir int, name, target string) string {
-	for range 2 {
-		var st unix.Stat_t
-
-		switch err := unix.Fstatat(dir, name, &st, unix.AT_SYMLINK_NOFOLLOW); {
-		case errors.Is(err, unix.ENOENT):
-			// NEVER OVER WHAT APPEARED MEANWHILE: symlinkat refuses an existing name, which
-			// is looked at again.
-			if err := unix.Symlinkat(target, dir, name); err == nil {
-				return PersistLinked
-			} else if !errors.Is(err, unix.EEXIST) {
-				return PersistFailed
-			}
-
-			continue
-		case err != nil:
-			return PersistFailed
-		case st.Mode&unix.S_IFMT != unix.S_IFLNK:
-			return PersistExists
-		}
-
-		if got, err := readlinkat(dir, name); err == nil && got == target {
-			return PersistLinked
-		}
-
-		return replaceLink(dir, name, target)
+// holdPrivate holds the home's directory for an entry, open at dir, to 0700, as mkdirat
+// made it: one found otherwise (made by an earlier hand, or changed since) is put back where
+// the account may, and is failed where it may not, as on an EFS home whose access point's
+// uid the guest's account is not, so a tool is never pointed at a directory it cannot
+// write, or one others may read.
+func holdPrivate(dir int) string {
+	var st unix.Stat_t
+	if err := unix.Fstat(dir, &st); err != nil {
+		return PersistFailed
 	}
 
-	return PersistFailed
+	if st.Mode&0o7777 == 0o700 {
+		return ""
+	}
+
+	if err := unix.Fchmod(dir, 0o700); err != nil {
+		return PersistFailed
+	}
+
+	return ""
 }
 
-// replaceLink swaps a new link to target into name, which was a link, and removes what it
-// swapped out only if that is a link: anything else that appeared at name meanwhile is
-// swapped back and kept.
-func replaceLink(dir int, name, target string) string {
-	tmp := "." + name + ".billet-persist-" + strconv.Itoa(os.Getpid())
+// linkAt makes name in dir a link to target, answering one of the closed reasons: a link
+// to target there already is kept, and anything else there (a file, a directory, a link to
+// anywhere else) is kept and answered as existing. NOTHING IS EVER REPLACED OR REMOVED, so
+// nothing of the account's, a secret's link the start placed before among it, is lost to a
+// race with what the account does meanwhile.
+func linkAt(dir int, name, target string) string {
+	// NEVER OVER WHAT IS THERE: symlinkat refuses an existing name, which is then looked at.
+	err := unix.Symlinkat(target, dir, name)
 
-	// ONLY A LINK AN EARLIER RUN LEFT AT THE NAME IS REMOVED: anything else there is the
-	// account's, and nothing is replaced over it.
-	var left unix.Stat_t
-
-	switch err := unix.Fstatat(dir, tmp, &left, unix.AT_SYMLINK_NOFOLLOW); {
-	case errors.Is(err, unix.ENOENT):
-	case err != nil || left.Mode&unix.S_IFMT != unix.S_IFLNK:
-		return PersistFailed
-	default:
-		if err := unix.Unlinkat(dir, tmp, 0); err != nil {
-			return PersistFailed
-		}
-	}
-
-	if err := unix.Symlinkat(target, dir, tmp); err != nil {
-		return PersistFailed
-	}
-
-	if err := unix.Renameat2(dir, tmp, dir, name, unix.RENAME_EXCHANGE); err != nil {
-		_ = unix.Unlinkat(dir, tmp, 0)
-
+	switch {
+	case err == nil:
+		return PersistLinked
+	case !errors.Is(err, unix.EEXIST):
 		return PersistFailed
 	}
 
 	var st unix.Stat_t
-	if err := unix.Fstatat(dir, tmp, &st, unix.AT_SYMLINK_NOFOLLOW); err != nil {
+	if err := unix.Fstatat(dir, name, &st, unix.AT_SYMLINK_NOFOLLOW); err != nil {
 		return PersistFailed
 	}
 
-	if st.Mode&unix.S_IFMT != unix.S_IFLNK {
-		// THE ACCOUNT'S OWN, PUT BACK: the new link is swapped out again and removed.
-		if err := unix.Renameat2(dir, tmp, dir, name, unix.RENAME_EXCHANGE); err != nil {
-			return PersistFailed
+	if st.Mode&unix.S_IFMT == unix.S_IFLNK {
+		if got, err := readlinkat(dir, name); err == nil && got == target {
+			return PersistLinked
 		}
-
-		_ = unix.Unlinkat(dir, tmp, 0)
-
-		return PersistExists
 	}
 
-	if err := unix.Unlinkat(dir, tmp, 0); err != nil {
-		return PersistFailed
-	}
-
-	return PersistLinked
+	return PersistExists
 }
 
 // persistTarget is the absolute path ~/<entry> is linked to: the entry's directory beneath

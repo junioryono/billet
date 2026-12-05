@@ -2023,9 +2023,12 @@ check_home() {
 # every workspace of the owner. The host names them (home-persist, a JSON array) beside the
 # home's kind; billet links them AS THE ACCOUNT, NEVER ROOT, so nothing in the account's own
 # ~ becomes root's, keeping anything the account already has at a path. No such key asks
-# nothing; a home said and not mounted links nothing; and a link that cannot be made is said
-# and the workspace goes on. A read that got no answer is asked again after a fresh token,
-# as the home's is.
+# nothing; a home that is not mounted links nothing (billet holds the home to its mount, so
+# nothing here touches it); and a link that cannot be made is said and the workspace goes
+# on. BOUNDED, since what runs before the checkout service and the terminal must end: a
+# hard-mounted home whose node's tunnel stalls would otherwise hold them for as long, so
+# billet is ended after a minute, its uninterruptible wait on the home a killable one. A read
+# that got no answer is asked again after a fresh token, as the home's is.
 persist_home() {
 	local billet=${GUEST_BILLET:-/usr/libexec/billet/billet} persist persist_read persisted persist_line persist_status
 	if [ ! -x "$billet" ]; then
@@ -2043,19 +2046,16 @@ persist_home() {
 	if [ "$persist_read" -ne 0 ] || [ -z "$persist" ]; then
 		return 0
 	fi
-	check_home
-	if [ "$workspace_home" != 1 ]; then
-		log "the owner's home is not mounted, so none of the directories it persists is linked"
-		return 0
-	fi
 	persist_status=0
-	persisted=$(setpriv --reuid=runner --regid=runner --init-groups --inh-caps=-all -- \
-		env -i PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
+	persisted=$(timeout -k 5 "${BILLET_PERSIST_BOUND:-60}" setpriv --reuid=runner --regid=runner --init-groups \
+		--inh-caps=-all -- env -i PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
 		"$billet" guest home persist --entries "$persist" 2>&1) || persist_status=$?
 	while IFS= read -r persist_line; do
 		[ -z "$persist_line" ] || log "$persist_line"
 	done <<<"$persisted"
-	if [ "$persist_status" -ne 0 ]; then
+	if [ "$persist_status" -eq 124 ] || [ "$persist_status" -eq 137 ]; then
+		log "the directories the owner's home persists were not linked within the bound; its home did not answer"
+	elif [ "$persist_status" -ne 0 ]; then
 		log "the directories the owner's home persists were not linked"
 	fi
 }

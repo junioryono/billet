@@ -23,7 +23,8 @@ type HomesConfig struct {
 	// Persist are directories under the home's owner's ~ in a workspace, each a relative
 	// path such as .aws/sso, kept in the home beneath HomePersistDir and linked from ~ by
 	// the guest's start (#1339), so a tool's sign-in reaches every workspace of the owner.
-	// Absent is none. Held to CheckHomePersist.
+	// Absent is none. Held to CheckHomePersist as written, never trimmed: a path is an
+	// identity.
 	Persist []string `yaml:"persist,omitempty"`
 }
 
@@ -156,10 +157,6 @@ func (h *HomesConfig) normalize() {
 
 	h.Backend = strings.TrimSpace(h.Backend)
 	h.CephFS.normalize()
-
-	for i, e := range h.Persist {
-		h.Persist[i] = strings.TrimSpace(e)
-	}
 
 	if h.EFS == nil {
 		return

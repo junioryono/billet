@@ -2,6 +2,7 @@ package node
 
 import (
 	"slices"
+	"strings"
 	"testing"
 
 	"github.com/junioryono/billet/internal/agentauth"
@@ -44,5 +45,36 @@ func TestAStartsPersistedDirectoriesReachItsSpecOnlyWithItsHome(t *testing.T) {
 	if spec, err = workspaceSpec("billet-x", cmd, provider.WorkspaceDeliveries{}, HomeAttachment{}, nil); err != nil ||
 		len(spec.Workspace.HomePersist) != 0 {
 		t.Errorf("a start with no home attached names %q (%v), want none", spec.Workspace.HomePersist, err)
+	}
+}
+
+// ONLY A LAUNCH OR A FORK NAMES WHAT A HOME PERSISTS (#1339): a resume restores its own
+// suspension, and a renewal hands a running guest a credential alone, so either naming a list
+// is refused, and a launch or a fork naming one is taken.
+func TestOnlyALaunchOrAForkNamesWhatAHomePersists(t *testing.T) {
+	t.Parallel()
+
+	home := func(persist []string) nodeapi.WorkspaceCommand {
+		d := anEFSHomeDelivery("ASIAEXAMPLEEXAMPLE12")
+		d.Home.Persist = persist
+
+		return nodeapi.WorkspaceCommand{Deliveries: nodeapi.WorkspaceDeliveries{d}}
+	}
+
+	for _, kind := range []nodeapi.CommandKind{nodeapi.CommandWorkspaceLaunch, nodeapi.CommandWorkspaceFork} {
+		if _, req, err := deliveriesOf(kind, home([]string{".aws/sso"})); err != nil || req == nil {
+			t.Errorf("a %s naming a list was refused: %v", kind, err)
+		}
+	}
+
+	for _, kind := range []nodeapi.CommandKind{nodeapi.CommandWorkspaceResume, nodeapi.CommandWorkspaceDeliver} {
+		if _, _, err := deliveriesOf(kind, home([]string{".aws/sso"})); err == nil ||
+			!strings.Contains(err.Error(), "only a launch or a fork does") {
+			t.Errorf("a %s naming a list answered %v, want refused", kind, err)
+		}
+
+		if _, req, err := deliveriesOf(kind, home(nil)); err != nil || req == nil {
+			t.Errorf("a %s naming no list was refused: %v", kind, err)
+		}
 	}
 }

@@ -3,6 +3,8 @@
 package e2e
 
 import (
+	"regexp"
+	"slices"
 	"strings"
 	"testing"
 
@@ -14,7 +16,8 @@ import (
 const persistedEntry = ".aws/sso"
 
 // awsSSOHosts are what `aws sso login` reaches before it waits for a person: the IAM Identity
-// Center OIDC service of the throwaway session's region, whose RegisterClient answers anyone.
+// Center OIDC service of the throwaway session's region, whose RegisterClient answers anyone
+// and creates nothing in any account.
 var awsSSOHosts = []string{"oidc.us-east-1.amazonaws.com"}
 
 // awsSSOSession is a throwaway sso-session, written to the guest's local ~/.aws/config (never
@@ -26,12 +29,53 @@ sso_region = us-east-1
 sso_registration_scopes = sso:account:access
 `
 
+// cacheNameRe is a file name the CLI's cache may hold that is safe to type into another
+// guest's shell: anything else it wrote is refused before it is named there.
+var cacheNameRe = regexp.MustCompile(`^[A-Za-z0-9._-]{1,128}$`)
+
+// persistedSignIn is what a workspace signed in through its home: the test's marker, and each file
+// the AWS CLI cached there by its digest.
+type persistedSignIn struct {
+	marker string
+	cached map[string]string
+}
+
+// cacheListing is the names in sh's ~/.aws/sso/cache, each held to cacheNameRe.
+func cacheListing(t *testing.T, name string, sh *homeShell) []string {
+	t.Helper()
+
+	out, status := sh.run(t, "ls -1A ~/"+persistedEntry+"/cache")
+	if status != "0" {
+		t.Fatalf("%s cannot list ~/%s/cache (%s): %s", name, persistedEntry, status, out)
+	}
+
+	names := strings.Fields(out)
+	for _, n := range names {
+		if !cacheNameRe.MatchString(n) {
+			t.Fatalf("%s's ~/%s/cache holds a name this test will not type: %q", name, persistedEntry, n)
+		}
+	}
+
+	return names
+}
+
+// digest is the sha256 of path in sh, read as the runner.
+func digest(t *testing.T, name string, sh *homeShell, path string) string {
+	t.Helper()
+
+	out, status := sh.run(t, "sha256sum < "+path+" | cut -d' ' -f1")
+	if status != "0" || len(out) != 64 {
+		t.Fatalf("%s cannot read %s (%s): %s", name, path, status, out)
+	}
+
+	return out
+}
+
 // signInThroughTheHome checks sh's ~/.aws/sso is the runner's link into its home's persist/
 // directory, 0700, and writes a sign-in through it: a file of the test's, named marker, and,
-// where the image carries the AWS CLI, the CLI's own client registration, written by `aws
-// sso login` before it waits for a person. It answers the cache's file names the CLI wrote,
-// none without the CLI.
-func signInThroughTheHome(t *testing.T, name string, sh *homeShell, marker string) []string {
+// where the image carries the AWS CLI, the CLI's own client registration, written by `aws sso
+// login` before it waits for a person: each file new to the cache, by its digest.
+func signInThroughTheHome(t *testing.T, name string, sh *homeShell, marker string) persistedSignIn {
 	t.Helper()
 
 	want := agentauth.HomeMount + "/persist/" + persistedEntry
@@ -46,70 +90,95 @@ func signInThroughTheHome(t *testing.T, name string, sh *homeShell, marker strin
 	}
 
 	if _, status := sh.run(t, "mkdir -p ~/"+persistedEntry+"/cache && echo "+marker+" > ~/"+persistedEntry+
-		"/cache/"+marker+".json && sync"); status != "0" {
+		"/cache/"+marker+".json"); status != "0" {
 		t.Fatalf("the runner in %s cannot write through ~/%s (%s)", name, persistedEntry, status)
 	}
+
+	in := persistedSignIn{marker: marker, cached: map[string]string{}}
 
 	version, status := sh.run(t, "command -v aws && aws --version")
 	if status != "0" {
 		t.Logf("%s's guest carries no AWS CLI (%s), so only the test's own file is signed in through the home", name,
 			version)
 
-		return nil
+		return in
 	}
 
 	t.Logf("%s's guest carries %s", name, version)
 
+	before := cacheListing(t, name, sh)
+
 	// THE CLI'S OWN WRITE: what it caches before it prints the device's code, whatever the
-	// portal answers after. Bounded, and its output read only when nothing was cached.
-	if _, status := sh.run(t, "mkdir -p ~/.aws && printf '"+awsSSOSession+"' > ~/.aws/config && "+
-		"timeout 60 aws sso login --no-browser --sso-session billet-probe </dev/null >/tmp/billet-sso.out 2>&1; "+
-		"sync"); status != "0" {
-		t.Fatalf("the AWS CLI's sign-in in %s could not be run (%s)", name, status)
+	// portal answers after. Its status is no verdict, since it ends waiting for a person or
+	// refused by a portal that is no one's; what it cached is.
+	if _, status := sh.run(t, "mkdir -p ~/.aws && printf '"+awsSSOSession+"' > ~/.aws/config"); status != "0" {
+		t.Fatalf("%s's ~/.aws/config could not be written (%s)", name, status)
 	}
 
-	// GREP'S STATUS IS NOT THE VERDICT: none listed is grep's 1, and what was listed is.
-	out, _ := sh.run(t, "ls ~/"+persistedEntry+"/cache | grep -v '^"+marker+".json$'")
+	said, _ := sh.run(t, "timeout 60 aws sso login --no-browser --sso-session billet-probe </dev/null 2>&1 | "+
+		"tail -c 2000; sync")
 
-	cached := strings.Fields(out)
-	if len(cached) == 0 {
-		said, _ := sh.run(t, "tail -c 2000 /tmp/billet-sso.out")
-		t.Fatalf("the AWS CLI in %s cached nothing in ~/%s/cache; it said: %s", name, persistedEntry, said)
+	for _, f := range cacheListing(t, name, sh) {
+		if !slices.Contains(before, f) {
+			in.cached[f] = digest(t, name, sh, "~/"+persistedEntry+"/cache/"+f)
+		}
 	}
 
-	t.Logf("MEASURED: the AWS CLI in %s cached %v through ~/%s, into its owner's home", name, cached, persistedEntry)
+	if len(in.cached) == 0 {
+		t.Fatalf("the AWS CLI in %s cached nothing new in ~/%s/cache; it said: %s", name, persistedEntry, said)
+	}
 
-	return cached
+	t.Logf("MEASURED: the AWS CLI in %s cached %d file(s) through ~/%s, into its owner's home", name, len(in.cached),
+		persistedEntry)
+
+	return in
 }
 
 // seesTheSignIn checks sh's ~/.aws/sso, linked into its own home, holds what another of its
-// owner's workspaces signed in through it: the test's file and each of cached.
-func seesTheSignIn(t *testing.T, name string, sh *homeShell, marker string, cached []string) {
-	t.Helper()
-
-	if out, status := sh.run(t, "cat ~/"+persistedEntry+"/cache/"+marker+".json"); status != "0" || out != marker {
-		t.Errorf("%s reads %q (%s) through ~/%s, want %s, which its owner's other workspace wrote", name, out, status,
-			persistedEntry, marker)
-	}
-
-	for _, f := range cached {
-		if _, status := sh.run(t, "test -s ~/"+persistedEntry+"/cache/"+f); status != "0" {
-			t.Errorf("%s does not see %s, which the AWS CLI cached in its owner's other workspace", name, f)
-		}
-	}
-}
-
-// seesNoSignIn checks sh, another owner's workspace, holds none of what marker's owner signed
-// in through their home, though its own ~/.aws/sso is linked into its own.
-func seesNoSignIn(t *testing.T, name string, sh *homeShell, marker string) {
+// owner's workspaces signed in through it: the test's file, and each file the CLI cached there,
+// byte for byte.
+func seesTheSignIn(t *testing.T, name string, sh *homeShell, in persistedSignIn) {
 	t.Helper()
 
 	if out, status := sh.run(t, "readlink ~/"+persistedEntry); status != "0" ||
 		out != agentauth.HomeMount+"/persist/"+persistedEntry {
-		t.Errorf("%s's ~/%s links to %q (%s), want its own home's", name, persistedEntry, out, status)
+		t.Fatalf("%s's ~/%s links to %q (%s), want its own home's", name, persistedEntry, out, status)
 	}
 
-	if out, status := sh.run(t, "cat ~/"+persistedEntry+"/cache/"+marker+".json"); status == "0" {
-		t.Errorf("another owner's workspace %s reads %q, the first owner's sign-in", name, out)
+	if out, status := sh.run(t, "cat ~/"+persistedEntry+"/cache/"+in.marker+".json"); status != "0" ||
+		out != in.marker {
+		t.Errorf("%s reads %q (%s) through ~/%s, want %s, which its owner's other workspace wrote", name, out, status,
+			persistedEntry, in.marker)
+	}
+
+	for f, want := range in.cached {
+		if got := digest(t, name, sh, "~/"+persistedEntry+"/cache/"+f); got != want {
+			t.Errorf("%s reads %s as %s, want %s, what the AWS CLI cached in its owner's other workspace", name, f,
+				got, want)
+		}
+	}
+}
+
+// seesNoSignIn checks sh, another owner's workspace, holds none of what in's owner signed in
+// through their home: its own ~/.aws/sso is linked into its own home, which it writes and reads
+// back, and the first owner's marker is not there, by the filesystem's own answer.
+func seesNoSignIn(t *testing.T, name string, sh *homeShell, in persistedSignIn) {
+	t.Helper()
+
+	if out, status := sh.run(t, "readlink ~/"+persistedEntry); status != "0" ||
+		out != agentauth.HomeMount+"/persist/"+persistedEntry {
+		t.Fatalf("%s's ~/%s links to %q (%s), want its own home's", name, persistedEntry, out, status)
+	}
+
+	// ITS OWN HOME ANSWERS, so an absence below is an absence, not a home it cannot read.
+	if out, status := sh.run(t, "mkdir -p ~/"+persistedEntry+"/cache && echo own > ~/"+persistedEntry+
+		"/cache/own.json && cat ~/"+persistedEntry+"/cache/own.json"); status != "0" || out != "own" {
+		t.Fatalf("%s cannot write and read its own ~/%s (%s): %s", name, persistedEntry, status, out)
+	}
+
+	out, status := sh.run(t, "stat ~/"+persistedEntry+"/cache/"+in.marker+".json")
+	if status == "0" || !strings.Contains(out, "No such file or directory") {
+		t.Errorf("another owner's workspace %s finds the first owner's sign-in, or cannot tell (%s): %s", name, status,
+			out)
 	}
 }

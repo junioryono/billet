@@ -1637,6 +1637,13 @@ func deliveriesOf(kind nodeapi.CommandKind, cmd nodeapi.WorkspaceCommand) (provi
 			case !nodeapi.LaunchesWorkspace(kind) && kind != nodeapi.CommandWorkspaceDeliver:
 				return provider.WorkspaceDeliveries{}, nil, fmt.Errorf("the %s delivers a home, which only a "+
 					"workspace's start or a deliver does", kind)
+			case len(d.Home.Persist) > 0 && kind != nodeapi.CommandWorkspaceLaunch &&
+				kind != nodeapi.CommandWorkspaceFork:
+				// WHAT A HOME PERSISTS IS NAMED TO A GUEST AS IT IS RESTORED (#1339): a resume
+				// restores its own suspension, whose guest linked them at its first start, and a
+				// renewal hands a running guest a credential alone.
+				return provider.WorkspaceDeliveries{}, nil, fmt.Errorf("the %s names a home's persisted "+
+					"directories, which only a launch or a fork does", kind)
 			}
 
 			req, err := homeRequest(*d.Home)

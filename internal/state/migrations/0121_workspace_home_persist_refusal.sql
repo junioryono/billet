@@ -9,9 +9,11 @@
 -- owner and an operator can see it rather than sign in again and guess.
 --
 -- It holds a closed reason code (workspace.HomePersistRefusal: node_predates,
--- golden_predates) and NEVER A PATH OR WHAT IS IN ONE. Empty is no refusal: the start's
--- guest links them, none are configured, none was started yet, or a row from before
--- this migration. It is written only when it changes, and moves no epoch.
+-- golden_predates) and NEVER A PATH OR WHAT IS IN ONE. Empty is no refusal recorded: the
+-- start named them to a guest that reads them, none are configured, none was started yet,
+-- a start's answer was lost and it was asked again (which records nothing it cannot
+-- prove), or a row from before this migration; never evidence that each was linked, which
+-- is the guest's word. It is written only when it changes, and moves no epoch.
 --
 -- Everything between the markers below is PUBLISHED BYTES; the prose is not.
 -- Reformat one tab and every ledger that applied this migration refuses to open.

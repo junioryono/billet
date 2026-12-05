@@ -9,12 +9,11 @@ import (
 func TestAHomesPersistListLoads(t *testing.T) {
 	t.Parallel()
 
-	cfg, err := Load(writeConfig(t, withEFSHomes(t, goodEFSHomes+"  persist: [\" .aws/sso \", .config/gcloud]\n")))
+	cfg, err := Load(writeConfig(t, withEFSHomes(t, goodEFSHomes+"  persist: [.aws/sso, .config/gcloud]\n")))
 	if err != nil {
 		t.Fatalf("Load: %v", err)
 	}
 
-	// TRIMMED, AND NOTHING ELSE: a path is an identity.
 	if got, want := cfg.Server.Workspaces.Homes.Persist, []string{".aws/sso", ".config/gcloud"}; !slices.Equal(got, want) {
 		t.Fatalf("persist is %q, want %q", got, want)
 	}
@@ -31,8 +30,16 @@ func TestAHomesPersistListBilletCannotLinkIsRefused(t *testing.T) {
 		{"dot", `[./.aws]`, `a "." component`},
 		{"trailing slash", `[.aws/sso/]`, "an empty component"},
 		{"double slash", `[.aws//sso]`, "an empty component"},
-		{"newline", `[".aws\nsso"]`, "a control character"},
-		{"nul", `[".aws\0sso"]`, "a control character"},
+		{"newline", `[".aws\nsso"]`, "other characters"},
+		{"nul", `[".aws\0sso"]`, "other characters"},
+		{"a C1 control", `[".aws\u0085sso"]`, "other characters"},
+		{"not ASCII", `[".aws/sø"]`, "other characters"},
+		{"a space", `[".aws/s so"]`, "other characters"},
+		{"padded, never trimmed", `[" .aws/sso"]`, "other characters"},
+		{"a quote", `[".aws/s\"o"]`, "other characters"},
+		{"a component too long", `["` + strings.Repeat("a", 256) + `"]`, "a component of 256 bytes, over 255"},
+		{"git's own", `[.config/git]`, "which billet sets itself"},
+		{"beneath git's own", `[.config/git/hooks]`, "which billet sets itself"},
 		{"reserved", `[.ssh]`, "which billet sets itself"},
 		{"beneath reserved", `[.claude/settings]`, "which billet sets itself"},
 		{"above reserved", `[.billet]`, "which billet sets itself"},
@@ -41,9 +48,9 @@ func TestAHomesPersistListBilletCannotLinkIsRefused(t *testing.T) {
 		{"aws config", `[.aws/config]`, "never long-lived keys"},
 		{"all of aws", `[.aws]`, "never long-lived keys"},
 		{"twice", `[.aws/sso, .aws/sso]`, "named twice"},
-		{"one inside another", `[.config, .config/gcloud]`, "one inside the other"},
-		{"another inside one", `[.config/gcloud, .config]`, "one inside the other"},
-		{"too long", `["` + strings.Repeat("a", MaxHomePersistEntry+1) + `"]`, "over 256"},
+		{"one inside another", `[.local, .local/share]`, "one inside the other"},
+		{"another inside one", `[.local/share, .local]`, "one inside the other"},
+		{"too long", `["` + strings.Repeat("a/", MaxHomePersistEntry/2) + `a"]`, "over 256"},
 		{"too many", `[` + strings.TrimSuffix(strings.Repeat("a, ", MaxHomePersist+1), ", ") + `]`, "at most 16"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -63,7 +70,7 @@ func TestAHomesPersistEntryThatOnlySharesAPrefixLoads(t *testing.T) {
 	t.Parallel()
 
 	if err := CheckHomePersist([]string{".sshrc", ".aws/sso", ".aws/ssologin", ".aws/configs", ".aws/cli", ".claude-tools",
-		".billetx"}); err != nil {
+		".billetx", ".config/gitx", ".config/gcloud", ".local/share/pnpm_v-1.2"}); err != nil {
 		t.Fatalf("CheckHomePersist refused paths that only share a prefix: %v", err)
 	}
 

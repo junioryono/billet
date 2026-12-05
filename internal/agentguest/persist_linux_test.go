@@ -8,8 +8,6 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
-
-	"golang.org/x/sys/unix"
 )
 
 // persistFixture is a home and an account's own home in a temporary directory, the home
@@ -136,67 +134,59 @@ func TestWhatTheAccountMadeAtAnEntryIsKept(t *testing.T) {
 	}
 }
 
-// A REPLACEMENT THAT SWAPPED OUT THE ACCOUNT'S OWN PUTS IT BACK: what is at the name when the
-// exchange is made (a file or a directory written after it was looked at) is inspected, never
-// removed unless it is a link.
-func TestAReplacementThatSwappedOutTheAccountsOwnPutsItBack(t *testing.T) {
+// A LINK AT ~/<entry> NAMING ANYTHING ELSE IS KEPT, NEVER REPLACED: a golden's own link, or a
+// secret's the start placed, stays as it is, and nothing is left beside it.
+func TestALinkElsewhereIsKept(t *testing.T) {
 	f := newPersistFixture(t)
 
-	if err := os.WriteFile(filepath.Join(f.own, ".kube"), []byte("mine"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-
-	if err := os.Mkdir(filepath.Join(f.own, ".docker"), 0o700); err != nil {
-		t.Fatal(err)
-	}
-
-	own, err := openDirectory(f.own)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer func() { _ = unix.Close(own) }()
-
-	for _, name := range []string{".kube", ".docker"} {
-		if got := replaceLink(own, name, "/var/lib/billet/home/persist/"+name); got != PersistExists {
-			t.Errorf("replacing ~/%s answered %s, want exists", name, got)
+	for name, to := range map[string]string{".docker": "/data/docker", ".kube": "/run/billet/secrets/kube"} {
+		if err := os.Symlink(to, filepath.Join(f.own, name)); err != nil {
+			t.Fatal(err)
 		}
 	}
 
-	if got, err := os.ReadFile(filepath.Join(f.own, ".kube")); err != nil || string(got) != "mine" {
-		t.Errorf("~/.kube reads %q (%v), want the account's own", got, err)
-	}
-
-	if st, err := os.Lstat(filepath.Join(f.own, ".docker")); err != nil || !st.IsDir() {
-		t.Errorf("~/.docker is %v (%v), want the account's own directory", st, err)
-	}
-
-	if left, err := os.ReadDir(f.own); err != nil || len(left) != 2 {
-		t.Errorf("~ holds %v (%v), want the account's two and nothing beside them", left, err)
-	}
-}
-
-// A LINK AT ~/<entry> NAMING ANYTHING ELSE IS REPLACED by one into the home, and no stray
-// link is left beside it.
-func TestALinkElsewhereIsReplaced(t *testing.T) {
-	f := newPersistFixture(t)
-
-	if err := os.Symlink("/nowhere", filepath.Join(f.own, ".docker")); err != nil {
-		t.Fatal(err)
-	}
-
-	out, err := PersistHome(f.home, f.own, []string{".docker"})
-	if err != nil || reasons(out) != ".docker=linked" {
+	out, err := PersistHome(f.home, f.own, []string{".docker", ".kube"})
+	if err != nil || reasons(out) != ".docker=exists .kube=exists" {
 		t.Fatalf("PersistHome = %s, %v", reasons(out), err)
 	}
 
-	want := filepath.Join(f.home, "persist", ".docker")
-	if got, err := os.Readlink(filepath.Join(f.own, ".docker")); err != nil || got != want {
-		t.Errorf("~/.docker links to %q (%v), want %s", got, err, want)
+	for name, want := range map[string]string{".docker": "/data/docker", ".kube": "/run/billet/secrets/kube"} {
+		if got, err := os.Readlink(filepath.Join(f.own, name)); err != nil || got != want {
+			t.Errorf("~/%s links to %q (%v), want it kept at %s", name, got, err, want)
+		}
 	}
 
 	left, err := os.ReadDir(f.own)
-	if err != nil || len(left) != 1 {
-		t.Errorf("~ holds %v (%v), want ~/.docker alone", left, err)
+	if err != nil || len(left) != 2 {
+		t.Errorf("~ holds %v (%v), want the two links and nothing beside them", left, err)
+	}
+}
+
+// THE HOME'S DIRECTORY FOR AN ENTRY IS 0700 WHEREVER IT CAME FROM: one an earlier hand made
+// open to others, or closed to the account, is put back before anything is linked to it.
+func TestTheHomesDirectoryIsHeldPrivate(t *testing.T) {
+	f := newPersistFixture(t)
+
+	for dir, mode := range map[string]os.FileMode{".aws/sso": 0o755, ".kube": 0o500} {
+		path := filepath.Join(f.home, "persist", dir)
+		if err := os.MkdirAll(path, 0o700); err != nil {
+			t.Fatal(err)
+		}
+
+		if err := os.Chmod(path, mode); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	out, err := PersistHome(f.home, f.own, []string{".aws/sso", ".kube"})
+	if err != nil || reasons(out) != ".aws/sso=linked .kube=linked" {
+		t.Fatalf("PersistHome = %s, %v", reasons(out), err)
+	}
+
+	for _, dir := range []string{".aws/sso", ".kube"} {
+		if st, err := os.Stat(filepath.Join(f.home, "persist", dir)); err != nil || st.Mode().Perm() != 0o700 {
+			t.Errorf("the home's %s is %v (%v), want it held to 0700", dir, st, err)
+		}
 	}
 }
 

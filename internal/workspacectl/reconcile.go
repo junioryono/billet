@@ -1072,7 +1072,8 @@ func (c *Controller) compute(ctx context.Context, cmp workspace.Compute) error {
 
 	// WITH THE DIRECTORIES ITS HOME PERSISTS (#1339), on a launch or a fork to a process that
 	// names them to its guest; below that wire the start goes as it did.
-	if home = c.withHomePersist(home, kind, target.Wire); home != nil {
+	var persisted bool
+	if home, persisted = c.withHomePersist(home, kind, target.Wire); home != nil {
 		deliveries = append(deliveries, *home)
 	}
 
@@ -1133,6 +1134,12 @@ func (c *Controller) compute(ctx context.Context, cmp workspace.Compute) error {
 			"ask it in", ws.ID))
 	}
 
+	// A LIST TO PERSIST ONLY TO A PROCESS THAT NAMES IT TO ITS GUEST, read again at its dispatch:
+	// one that registered older since is sent nothing, and the next pass sends it without one.
+	if persisted {
+		minWire = max(minWire, nodeapi.VersionHomePersist)
+	}
+
 	if needsPublicWire {
 		minWire = max(minWire, nodeapi.VersionWorkspacePublic)
 	}
@@ -1156,7 +1163,7 @@ func (c *Controller) compute(ctx context.Context, cmp workspace.Compute) error {
 
 	c.startedWithToken(ctx, ws, cmp, deliveries, res)
 	c.startedWithHome(cmp, deliveries, homeMade, target.Incarnation)
-	c.homePersistStarted(ctx, ws, kind, target.Wire, home != nil, res)
+	c.homePersistStarted(ctx, ws, kind, home != nil, persisted, target.Wire, firstSend, res)
 
 	// ITS CONVERSATION IS IN ITS OWNER'S HOME (#1037): a launch or fork the node accepted
 	// carried the home beside the conversation, and the node attaches the home before it
