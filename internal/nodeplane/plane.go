@@ -174,6 +174,9 @@ type Plane struct {
 	// requireOwnAddress holds a workspace's start to a process that said it refuses its own
 	// public address (WithOwnAddressRequired, #1437).
 	requireOwnAddress bool
+	// browserSites are the sites a browser session's start is delivered at (WithBrowserSites),
+	// nil for every site.
+	browserSites []string
 	// logIndexID names the index of job logs this control plane holds, empty for none.
 	logIndexID string
 	// streams are the connections nodes below VersionRelayChannel dial back on command.
@@ -298,6 +301,8 @@ type node struct {
 	// forks is whether this registration said it forks a workspace (or suspends one, which
 	// forks too): a view, a release or a fork goes only to a process that said it.
 	forks bool
+	// site is where its newest registration said the machine is, "" for none.
+	site string
 	// ownAddress is what its newest registration said of refusing its own public address
 	// (#1437), as negotiatedWorkspaces reads it: under the deployment's requirement a
 	// workspace's start goes only to a process that said yes.
@@ -461,6 +466,9 @@ type pending struct {
 	// it refuses its own public address (#1437, WithOwnAddressRequired), checked at delivery:
 	// placement read the process that was registered then, and a replacement may say less.
 	needsOwnAddress bool
+	// needsBrowserSite holds a browser session's start to a process registered at a site
+	// server.browsers.sites names (WithBrowserSites), checked at delivery.
+	needsBrowserSite bool
 	// expectedIncarnation fences a bound destroy to the process that adopted its
 	// lease. A replacement sharing the node name must never take that command.
 	expectedIncarnation string
@@ -1043,6 +1051,14 @@ func WithHomes(backend string) Option {
 // a process that replaced the one placement read, and says less, is answered not attempted.
 func WithOwnAddressRequired(require bool) Option {
 	return func(p *Plane) { p.requireOwnAddress = require }
+}
+
+// WithBrowserSites delivers a browser session's start only to a process registered at one of
+// sites (server.browsers.sites), as placement chose its host: a session placed before the list
+// changed, and queued since, is answered not attempted rather than started where it may no
+// longer run. Nil delivers at any site.
+func WithBrowserSites(sites []string) Option {
+	return func(p *Plane) { p.browserSites = slices.Clone(sites) }
 }
 
 // tierFor reports a tier from the catalogue.
@@ -1777,6 +1793,7 @@ func (p *Plane) register(
 	// WHETHER IT REFUSES ITS OWN ADDRESS, said by a named process for itself: one that names none
 	// keeps the name's process, so it may say less of it and never more (#1437).
 	n.ownAddress = ownAddressSaid(req, negotiatedWorkspaces(req.Workspaces, negotiated))
+	n.site = req.Site
 
 	if req.Incarnation != "" || negotiated < nodeapi.VersionHomes {
 		n.homes = nil
@@ -2999,6 +3016,17 @@ func (p *Plane) takeLocked(n *node, incarnation string, holding []string) (nodea
 				ID: pend.cmd.ID,
 				Error: fmt.Sprintf("node %q's process has not said it refuses its own public address, which this "+
 					"deployment requires of a workspace's host; it was not delivered", n.name),
+				Workspace: &nodeapi.WorkspaceResult{NotAttempted: true},
+			})
+
+			continue
+		}
+
+		if pend.needsBrowserSite && p.browserSites != nil && !slices.Contains(p.browserSites, n.site) {
+			p.answerLocked(pend, nodeapi.CommandResult{
+				ID: pend.cmd.ID,
+				Error: fmt.Sprintf("node %q is registered at a site server.browsers.sites does not name, and this "+
+					"browser session's start runs only at one it names; it was not delivered", n.name),
 				Workspace: &nodeapi.WorkspaceResult{NotAttempted: true},
 			})
 

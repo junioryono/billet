@@ -232,6 +232,7 @@ func OpenControlPlane(
 		append([]alloc.Option{
 			alloc.WithPlacement(cfg.Server.Placement), alloc.WithMemoryReadings(memory),
 			alloc.WithOwnAddressRequired(ownAddressRequired(cfg)),
+			alloc.WithBrowserSites(browserSites(cfg)),
 		}, steering.Allocator...)...)
 	if err != nil {
 		return nil, errors.Join(fmt.Errorf("capacity allocator: %w", err), db.UnclaimedMove(), db.Close())
@@ -562,6 +563,8 @@ func (c *Controller) ServeWire(ctx context.Context, fleet FleetForgotten, adopte
 		// placed no workspace (#513).
 		nodeplane.WithHomes(cp.cfg.HomesBackend()),
 		nodeplane.WithOwnAddressRequired(ownAddressRequired(cp.cfg)),
+		// THE SITES A BROWSER SESSION RUNS AT, held at delivery as placement holds them.
+		nodeplane.WithBrowserSites(browserSites(cp.cfg)),
 		// The durable half of a compute barrier. `billet drain` and
 		// `billet local down` write a request into the ledger; this is what
 		// observes it, because a sealed idle deployment dispatches nothing at all

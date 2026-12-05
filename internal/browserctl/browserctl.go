@@ -659,7 +659,7 @@ func (c *Controller) session(ctx context.Context, s browser.Session, cmp workspa
 		return nil
 	}
 
-	s, err := c.askForRelease(ctx, s)
+	s, err := c.askForRelease(ctx, s, cmp)
 	if err != nil {
 		return err
 	}
@@ -695,14 +695,21 @@ func (c *Controller) session(ctx context.Context, s browser.Session, cmp workspa
 	return nil
 }
 
-// askForRelease records the release a due timeout or its application's removal asks
-// for, and answers the session as it now is.
-func (c *Controller) askForRelease(ctx context.Context, s browser.Session) (browser.Session, error) {
+// askForRelease records the release a due timeout, its application's removal or its site's
+// leaving server.browsers.sites asks for, and answers the session as it now is.
+func (c *Controller) askForRelease(ctx context.Context, s browser.Session, cmp workspace.Compute,
+) (browser.Session, error) {
 	if s.Request == browser.RequestRelease {
 		return s, nil
 	}
 
 	reason, due := s.Due(c.now())
+
+	// A START NOT YET HANDED TO ITS NODE, AT A SITE THE CONFIGURATION NO LONGER OFFERS, is
+	// released at once: it would never be delivered there. One handed over, or running, runs on.
+	if !due && cmp.Phase == workspace.PhasePlaced && !c.cfg.OffersSite(cmp.Site) {
+		reason, due = browser.ReleaseSiteNotOffered, true
+	}
 
 	if !due {
 		app, err := c.alloc.Application(ctx, s.ApplicationID)

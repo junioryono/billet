@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 )
@@ -42,6 +43,11 @@ type BrowsersConfig struct {
 	// Contexts keeps an application's saved browser state between its sessions (#1023).
 	// Absent, a session that names a context is refused.
 	Contexts *BrowserContextsConfig `yaml:"contexts,omitempty"`
+	// Sites are the only sites a session runs on, each one of `sites:` (#1469's follow-up for a
+	// deployment whose end users' sessions must stay off a home node): a session is placed only
+	// on a node registered at one of them, delivered only to a process at one, and one placed
+	// on another and not yet started is released. Absent, every site; listed empty, refused.
+	Sites []string `yaml:"sites,omitempty"`
 	// ViewBandwidth is each live view's budget a second (#1026): the screencast frames
 	// the edge carries to one viewer, held between frames, the engine dropping what it
 	// holds back. Absent, DefaultViewBandwidth; from MinViewBandwidth to MaxViewBandwidth,
@@ -56,6 +62,16 @@ const (
 	MinViewBandwidth     = 256 * KiB
 	MaxViewBandwidth     = 64 * MiB
 )
+
+// OffersSite says whether a session may run at site: every site when b names none, and
+// otherwise only those it lists.
+func (b *BrowsersConfig) OffersSite(site string) bool {
+	if b == nil || b.Sites == nil {
+		return true
+	}
+
+	return slices.Contains(b.Sites, site)
+}
 
 // EffectiveViewBandwidth is each live view's budget in force, in bytes a second.
 func (b *BrowsersConfig) EffectiveViewBandwidth() ByteSize {

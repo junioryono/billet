@@ -169,6 +169,15 @@ func ownAddressRequired(cfg *config.Config) bool {
 		cfg.Server.Workspaces.Network != nil && cfg.Server.Workspaces.Network.RequireOwnAddress
 }
 
+// browserSites is server.browsers.sites, nil for every site.
+func browserSites(cfg *config.Config) []string {
+	if cfg == nil || cfg.Server == nil || cfg.Server.Browsers == nil {
+		return nil
+	}
+
+	return cfg.Server.Browsers.Sites
+}
+
 // allocatorLimits is what a deployment's configuration lets the allocator
 // charge: the ceilings, the per-host policies and each target's share.
 func allocatorLimits(cfg *config.Config) alloc.Limits {
