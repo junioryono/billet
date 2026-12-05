@@ -349,8 +349,18 @@ VALUES ($1, $2, $3, $4, $5, $6,
 ON CONFLICT (context_id) DO UPDATE
    SET every_s = excluded.every_s, probe_url = excluded.probe_url,
        probe_signed_in = excluded.probe_signed_in, probe_signed_out = excluded.probe_signed_out,
-       next_at = excluded.next_at, attempts = 0, paused_reason = '', updated_at = excluded.updated_at,
-       settings = excluded.settings, epoch = browser_keepalive_schedules.epoch + 1,
+       attempts = 0, paused_reason = '', updated_at = excluded.updated_at,
+       epoch = browser_keepalive_schedules.epoch + 1,
+       next_at = CASE WHEN browser_keepalive_schedules.every_s = excluded.every_s
+                       AND browser_keepalive_schedules.probe_url = excluded.probe_url
+                       AND browser_keepalive_schedules.probe_signed_in = excluded.probe_signed_in
+                       AND browser_keepalive_schedules.probe_signed_out = excluded.probe_signed_out
+                      THEN browser_keepalive_schedules.next_at ELSE excluded.next_at END,
+       settings = CASE WHEN browser_keepalive_schedules.every_s = excluded.every_s
+                        AND browser_keepalive_schedules.probe_url = excluded.probe_url
+                        AND browser_keepalive_schedules.probe_signed_in = excluded.probe_signed_in
+                        AND browser_keepalive_schedules.probe_signed_out = excluded.probe_signed_out
+                       THEN browser_keepalive_schedules.settings ELSE excluded.settings END,
        sign_in = CASE WHEN browser_keepalive_schedules.probe_url <> excluded.probe_url
                        OR browser_keepalive_schedules.probe_signed_in <> excluded.probe_signed_in
                        OR browser_keepalive_schedules.probe_signed_out <> excluded.probe_signed_out
@@ -385,7 +395,9 @@ type UpsertBrowserKeepAliveParams struct {
 // Browser context keep-alive: a context's schedule, its runs, and what its signed-in probe
 // answered (migration 122, #1032).
 // Set a context's keep-alive: its interval, its probe, its next slot and the id of these
-// settings, clearing a pause and the count of unknowns. What the last probe answered is kept
+// settings, clearing a pause and the count of unknowns. The same interval and probe set
+// again keep their slot and their settings' id, so an application that sets its keep-alive
+// each time its user signs in neither pushes its slot out nor orphans a run in flight. What the last probe answered is kept
 // while the probe is the same one, and forgotten when the page or a selector changed, since
 // the new probe has found nothing yet.
 func (q *Queries) UpsertBrowserKeepAlive(ctx context.Context, arg UpsertBrowserKeepAliveParams) error {

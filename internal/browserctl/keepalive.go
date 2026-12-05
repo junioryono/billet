@@ -195,7 +195,14 @@ func (c *Controller) fire(ctx context.Context, k browser.KeepAlive, set config.K
 	}
 
 	reason := skipReason(err)
-	if reason == "" {
+
+	switch reason {
+	case browser.RunNoCapacity, browser.RunQuota:
+		// ROOM OR A QUOTA COMES BACK SOONER THAN AN INTERVAL: the slot is tried again after
+		// the keep-alive's back-off, so a context near the end of its sign-in is not left a
+		// whole interval for a moment's crowding.
+		next = c.now().Add(browser.RetryAfter(k.Attempts, k.Every))
+	case "":
 		// ANY OTHER ANSWER is not run this slot, and tried again after the keep-alive's own
 		// back-off rather than next pass, so a context that cannot start never holds the head
 		// of the due list from every other keep-alive.
@@ -236,8 +243,13 @@ func skipReason(err error) browser.RunReason {
 	return ""
 }
 
-// probeSlack is how long past a probe's bound its asking waits for the node's answer.
-const probeSlack = 30 * time.Second
+// probeSlack is how long past a probe's bound its asking waits for the node's answer, and
+// probeDispatch how long past it a node may still take it: the plane runs a probe with what
+// is left of its bound when taken, and refuses one left with less than the engine's least.
+const (
+	probeSlack    = 30 * time.Second
+	probeDispatch = 30 * time.Second
+)
 
 // keepAliveStep carries a running keep-alive session one step: its probe asked once and its
 // answer recorded, then its release. A probe that cannot be asked is asked again until twice
@@ -291,7 +303,7 @@ func (c *Controller) probe(ctx context.Context, s browser.Session, cmp workspace
 		return nil
 	}
 
-	bounded, cancel := context.WithTimeout(ctx, set.ProbeTimeout+probeSlack)
+	bounded, cancel := context.WithTimeout(ctx, set.ProbeTimeout+probeDispatch+probeSlack)
 	defer cancel()
 
 	res, _, err := c.computes.Ask(bounded, cmp.Node, nodeapi.CommandBrowserProbe,
@@ -300,7 +312,7 @@ func (c *Controller) probe(ctx context.Context, s browser.Session, cmp workspace
 				SignedOut: k.Probe.SignedOut, Within: set.ProbeTimeout.Milliseconds()},
 		}},
 		nodeplane.WorkspaceDispatch{Provider: cmp.Provider, MinWire: nodeapi.VersionBrowserProbe,
-			ProbeBy: c.now().Add(set.ProbeTimeout)})
+			ProbeBy: c.now().Add(set.ProbeTimeout + probeDispatch)})
 	if err != nil || !res.OK {
 		return workspacectl.ResultErr(res, err)
 	}

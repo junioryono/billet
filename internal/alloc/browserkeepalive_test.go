@@ -511,11 +511,28 @@ func TestARunWhoseSessionEndedUnansweredIsUnknown(t *testing.T) {
 	}
 
 	launchedAndRunning(t, f.a, s.ComputeID, computeEpoch(t, f.a, s.ComputeID))
+
+	if err := f.a.MarkBrowserStarted(t.Context(), s.ID, sessionOf(t, f.a, s.ID).Epoch, BrowserStarted{Launch: "l1",
+		Product: chrome158, Identity: `{"locale":"en-US"}`}); err != nil {
+		t.Fatalf("MarkBrowserStarted: %v", err)
+	}
+
 	endedSession(t, f.a, sessionOf(t, f.a, s.ID))
 
 	got, err := f.a.KeepAliveRun(t.Context(), run.ID)
 	if err != nil || got.Answer != browser.SignInUnknown || got.Reason != browser.RunNotRun || got.EndedAt.IsZero() {
 		t.Fatalf("a run whose session ended unanswered is %+v (%v), want unknown, not run, ended", got, err)
+	}
+
+	// ITS COMPUTE ENDED, AND IT BEGAN NO SAVE: no save was lost, and none is told failed.
+	if ended := sessionOf(t, f.a, s.ID); ended.SaveLost() || ended.Detail != KeepAliveNoSaveDetail || ended.Persist {
+		t.Errorf("a keep-alive session ended before its probe reads %q (persist %t)", ended.Detail, ended.Persist)
+	}
+
+	for _, e := range eventsOf(t, f.a, f.app.ID) {
+		if e.Type == appevent.ContextSaveFailed {
+			t.Errorf("a keep-alive session that began no save was told failed: %v", e.Data)
+		}
 	}
 
 	if k := keepAliveOf(t, f, c.ID); k.Attempts != 1 || !k.NeedsSignInAt.IsZero() {
@@ -612,8 +629,10 @@ func TestARunOfOlderSettingsChangesNothingOfTheNewer(t *testing.T) {
 			}
 		}
 
-		if set := f.set(t, c); set.Settings == k.Settings || set.Settings == "" {
-			t.Fatalf("%s: setting it again kept its settings %q", tc.name, set.Settings)
+		set, err := f.a.SetKeepAlive(t.Context(), KeepAliveSet{ApplicationID: f.app.ID, ContextID: c.ID,
+			Every: 7 * time.Hour, Probe: k.Probe, NextAt: f.clock.Now().Add(time.Hour), By: "application"})
+		if err != nil || set.Settings == k.Settings || set.Settings == "" {
+			t.Fatalf("%s: setting another interval kept its settings %q (%v)", tc.name, set.Settings, err)
 		}
 
 		raised, err := f.a.RecordKeepAliveProbe(t.Context(), run.ID, tc.signIn, tc.reason)
@@ -659,9 +678,14 @@ func TestAChangedProbeForgetsWhatTheOldOneFound(t *testing.T) {
 	launchedAndRunning(t, f.a, s.ComputeID, computeEpoch(t, f.a, s.ComputeID))
 	endedSession(t, f.a, sessionOf(t, f.a, s.ID))
 
-	// THE SAME PROBE SET AGAIN keeps the sign-out it found.
-	if got := f.set(t, c); got.SignIn != browser.SignInSignedOut || got.NeedsSignInAt.IsZero() {
-		t.Fatalf("the same probe set again forgot its sign-out: %+v", got)
+	// THE SAME KEEP-ALIVE SET AGAIN keeps the sign-out it found, its next slot and its
+	// settings' id, so a run in flight still answers for it.
+	before := keepAliveOf(t, f, c.ID)
+	f.clock.advance(time.Minute)
+
+	if got := f.set(t, c); got.SignIn != browser.SignInSignedOut || got.NeedsSignInAt.IsZero() ||
+		!got.NextAt.Equal(before.NextAt) || got.Settings != before.Settings {
+		t.Fatalf("the same keep-alive set again moved: %+v, was %+v", got, before)
 	}
 
 	f.clock.advance(time.Minute)

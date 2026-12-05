@@ -375,8 +375,9 @@ func (a *Allocator) SkipKeepAliveSlot(ctx context.Context, contextID string, epo
 			return err
 		}
 
-		// A SLOT NOT RUN COUNTS as an unknown does, so its back-off grows.
-		if reason == browser.RunNotRun {
+		// A SLOT NOT RUN, OR NOT RUN FOR ROOM OR A QUOTA, counts as an unknown does, so its
+		// back-off grows.
+		if reason == browser.RunNotRun || reason == browser.RunNoCapacity || reason == browser.RunQuota {
 			k.Attempts++
 		}
 
@@ -633,10 +634,11 @@ func insertKeepAliveRunTx(ctx context.Context, q state.WriteOps, r browser.KeepA
 		SessionID: r.SessionID,
 		Answer:    string(r.Answer), Reason: string(r.Reason), CreatedAt: ts(r.CreatedAt), EndedAt: stampOrEmpty(r.EndedAt),
 	}); err != nil {
-		// THE SLOT'S UNIQUE INDEX: a second firing of one slot is refused whatever the check
-		// before it missed.
-		return fmt.Errorf("%w: record keep-alive run of browser context %s at %s: %w", ErrKeepAliveMoved, r.ContextID,
-			ts(r.Slot), err)
+		// THE SLOT'S UNIQUE INDEX refuses a second firing of one slot whatever the check
+		// before it missed; writes are serialized and the firing is fenced on its epoch and
+		// slot before this, so an error here is the ledger's, said as one.
+		return fmt.Errorf("alloc: record keep-alive run of browser context %s at %s: %w", r.ContextID, ts(r.Slot),
+			err)
 	}
 
 	return nil

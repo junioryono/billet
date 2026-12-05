@@ -162,7 +162,8 @@ func TestAKeepAliveSavesAProvedSignIn(t *testing.T) {
 	if !asked || probe.Browser == nil || probe.Browser.Probe == nil || probe.Browser.Session != s.ID ||
 		*probe.Browser.Probe != (nodeapi.BrowserProbe{URL: keepAliveProbe.URL, SignedIn: keepAliveProbe.SignedIn,
 			SignedOut: keepAliveProbe.SignedOut, Within: config.DefaultKeepAliveProbeTimeout.Milliseconds()}) ||
-		fence.MinWire != nodeapi.VersionBrowserProbe || fence.ProbeBy.IsZero() ||
+		fence.MinWire != nodeapi.VersionBrowserProbe ||
+		fence.ProbeBy.Sub(h.clock()) < time.Duration(probe.Browser.Probe.Within)*time.Millisecond+probeDispatch ||
 		launchFence.MinWire != nodeapi.VersionBrowserProbe {
 		t.Fatalf("the probe asked %+v at %+v, its launch at wire %d", probe.Browser, fence, launchFence.MinWire)
 	}

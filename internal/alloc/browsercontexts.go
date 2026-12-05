@@ -1281,7 +1281,13 @@ func (a *Allocator) endPersistingTx(ctx context.Context, q state.WriteOps, s *br
 		return fmt.Errorf("alloc: end session %s's persisting: %w", s.ID, err)
 	}
 
-	if ended > 0 && !s.StartedAt.IsZero() {
+	// A KEEP-ALIVE THAT BEGAN NO SAVE LOST NONE (#1032), whichever way its compute ended.
+	lost, err := a.keepAliveSaveBegunTx(ctx, q, s)
+	if err != nil {
+		return err
+	}
+
+	if ended > 0 && !s.StartedAt.IsZero() && lost {
 		if err := a.saveFailedTx(ctx, q, s); err != nil {
 			return err
 		}
@@ -1289,8 +1295,12 @@ func (a *Allocator) endPersistingTx(ctx context.Context, q state.WriteOps, s *br
 
 	s.Persist = false
 
-	if s.Detail == "" && !s.StartedAt.IsZero() {
+	switch {
+	case s.Detail != "" || s.StartedAt.IsZero():
+	case lost:
 		s.Detail = browser.SaveLostDetail + why
+	default:
+		s.Detail = KeepAliveNoSaveDetail
 	}
 
 	return nil

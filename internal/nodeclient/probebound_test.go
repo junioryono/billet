@@ -4,7 +4,6 @@ import (
 	"fmt"
 	"strings"
 	"testing"
-	"time"
 
 	"github.com/junioryono/billet/internal/nodeapi"
 )
@@ -36,36 +35,5 @@ func TestAProbeGoesOnlyOnTheWireThatCarriesIt(t *testing.T) {
 		len(current.asked) != 1 {
 		t.Errorf("on wire %d a probe answered %+v after asking the runtime %v", nodeapi.VersionBrowserProbe, res,
 			current.asked)
-	}
-}
-
-// A PROBE THAT WAITED BEHIND THE NODE'S OTHER COMMANDS RUNS WITH WHAT IS LEFT OF ITS BOUND,
-// and one whose bound was spent while it waited reaches its runtime spent, which opens no
-// page; no other command is touched.
-func TestAProbeThatWaitedRunsWithWhatIsLeftOfItsBound(t *testing.T) {
-	t.Parallel()
-
-	left := probeLeft(aProbe(30_000), 10*time.Second)
-	if got := left.Workspace.Browser.Probe.Within; got != 20_000 {
-		t.Errorf("a probe that waited 10s of its 30s has %d ms left, want 20000", got)
-	}
-
-	if spent := probeLeft(aProbe(30_000), 31*time.Second); spent.Workspace.Browser.Probe.Within != -1 {
-		t.Errorf("a probe that waited past its bound has %d ms, want -1 (spent)",
-			spent.Workspace.Browser.Probe.Within)
-	}
-
-	// THE COMMAND QUEUED IS NOT CHANGED UNDER ITS QUEUE: the bound is cut on a copy.
-	orig := aProbe(30_000)
-	_ = probeLeft(orig, 10*time.Second)
-
-	if orig.Workspace.Browser.Probe.Within != 30_000 {
-		t.Errorf("probeLeft changed the command it was given: %d", orig.Workspace.Browser.Probe.Within)
-	}
-
-	save := nodeapi.Command{Kind: nodeapi.CommandBrowserSave, Workspace: &nodeapi.WorkspaceCommand{
-		Browser: &nodeapi.BrowserStart{SaveWithin: 5000}}}
-	if got := probeLeft(save, time.Hour); got.Workspace.Browser.SaveWithin != 5000 {
-		t.Errorf("probeLeft touched a save: %+v", got.Workspace.Browser)
 	}
 }
