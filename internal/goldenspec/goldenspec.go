@@ -684,8 +684,8 @@ func (s Spec) Check() error {
 	return nil
 }
 
-// checkRegistries holds build.registries to registries billet names, each once, and the
-// build's whole list, its own entries and its registries' hosts, to a node's bound.
+// checkRegistries holds build.registries to registries billet names, each once; its reach is
+// the control plane's to bound (Build.CheckReach).
 func checkRegistries(b Build) []error {
 	var errs []error
 

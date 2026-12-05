@@ -100,3 +100,19 @@ func TestRegistryHostsIsACopy(t *testing.T) {
 		t.Fatalf("GHCR's hosts are %v after a caller changed its copy", again)
 	}
 }
+
+// THE REGISTRIES ARE ONE LIST: every one with hosts is one of Registries, which a wire step pins,
+// and one of Registries has hosts, so none is accepted that the list does not name.
+func TestTheRegistriesAreOneList(t *testing.T) {
+	t.Parallel()
+
+	for r := range registryHosts {
+		if !slices.Contains(Registries(), r) {
+			t.Errorf("%s has hosts and is not one of Registries", r)
+		}
+	}
+
+	if len(registryHosts) != len(Registries()) {
+		t.Errorf("%d registries have hosts, and Registries names %d", len(registryHosts), len(Registries()))
+	}
+}

@@ -111,6 +111,13 @@ func BuildWithin(egress []string, registries []config.Registry, ceiling Network,
 		return err
 	}
 
+	// THE NAMES FIRST, WHATEVER THE LEVEL: one billet does not name reaches nothing it could hold.
+	for _, r := range registries {
+		if !r.Valid() {
+			return fmt.Errorf("build.registries names %q, which is no registry billet names", r)
+		}
+	}
+
 	switch ceiling.Level.Effective() {
 	case config.EgressFull:
 		return nil
@@ -135,10 +142,7 @@ func BuildWithin(egress []string, registries []config.Registry, ceiling Network,
 	}
 
 	for _, r := range registries {
-		hosts, ok := config.RegistryHosts(r)
-		if !ok {
-			return fmt.Errorf("build.registries names %q, which is no registry billet names", r)
-		}
+		hosts, _ := config.RegistryHosts(r)
 
 		if packages && config.RegistryCoveredByPackageHosts(r) {
 			continue

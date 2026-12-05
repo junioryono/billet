@@ -2243,6 +2243,17 @@ func execute(
 			if cmd.Kind == nodeapi.CommandGoldenBuild {
 				res.Workspace = &nodeapi.WorkspaceResult{NotAttempted: true}
 			}
+		case cmd.Workspace.Application != nil && negotiated < nodeapi.VersionBuildRegistries &&
+			cmd.Workspace.Application.NamesRegistries():
+			// AN APPLICATION NAMING REGISTRIES ONLY ON THE WIRE THAT CARRIES THEM (#1513): a plane
+			// below it never sends one, and one that does is not to be trusted with its reach.
+			res.Error = fmt.Sprintf("command %q carries an application naming build.registries, which needs "+
+				"protocol %d, and this registration negotiated %d", cmd.Kind, nodeapi.VersionBuildRegistries,
+				negotiated)
+
+			if cmd.Kind == nodeapi.CommandGoldenBuild {
+				res.Workspace = &nodeapi.WorkspaceResult{NotAttempted: true}
+			}
 		case cmd.Kind == nodeapi.CommandBrowserLaunch && negotiated < nodeapi.VersionBrowserSessions:
 			// A BROWSER SESSION ONLY ON THE WIRE THAT CARRIES IT (#1022): a plane below it
 			// never sends one, and its answer would carry what that plane cannot read.

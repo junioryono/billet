@@ -162,6 +162,9 @@ func TestAnUnfitBuildsDetailFitsWhatAGoldenKeeps(t *testing.T) {
 		"a registry's host sharing bytes with the build's token": {unfit([]string{"production.cloudfront.docker.com"},
 			false), []string{"ghs_QQQCLOUDQQQQ"}, false,
 			prefix + q("production.cloudfront.docker.com") + " (build.registries' docker-hub reaches it)"},
+		"a registry's host and a guest's name making a run of the token only together": {unfit([]string{
+			"production.cloudfront.docker.com", "zq1"}, false), []string{"ghs_KERCOMZQ1X"}, false,
+			prefix + q("production.cloudfront.docker.com") + " (build.registries' docker-hub reaches it), " + q("zq1")},
 		"pieces of the build's token out of their order": {unfit([]string{"ef12", "abcd", "cdn01.quay.io"}, false),
 			[]string{"ghs_ABCDEF12"}, false,
 			prefix + q("cdn01.quay.io") + " (build.registries' quay reaches it); and 2 names it does not quote, since " +

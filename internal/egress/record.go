@@ -56,9 +56,9 @@ type Record struct {
 	DeniedPackets, OutsideResolverPackets, IPv6Packets int64
 	Denied                                             []Denied
 	// Incomplete says these are a lower bound: the resolver did not watch the
-	// guest from its start (it was adopted from an earlier process), an answer
-	// could not be read, more was asked than is kept, or the counters could not
-	// be read as the guest went.
+	// guest from its start (it was adopted from an earlier process), a query or an
+	// answer could not be read, more was asked than is kept, or the counters could
+	// not be read as the guest went.
 	Incomplete bool
 }
 

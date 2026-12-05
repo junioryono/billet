@@ -163,7 +163,6 @@ func TestABuildsRegistriesAreHeldToTheirRules(t *testing.T) {
 	}
 }
 
-// A BUILD'S LIST AND ITS REGISTRIES' HOSTS TOGETHER FIT A NODE'S BOUND: a list a node takes
 // A BUILD'S LIST AND ITS REGISTRIES' HOSTS TOGETHER FIT A NODE'S BOUND BY THE CONTROL PLANE'S
 // CHECK (Build.CheckReach), never a reader's: Parse, which a build's guest runs too, reads a
 // declaration past it, since another billet may name more of a registry's hosts.

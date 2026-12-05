@@ -6,6 +6,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/junioryono/billet/internal/goldenspec"
 	"github.com/junioryono/billet/internal/nodeapi"
 )
 
@@ -46,5 +47,37 @@ func TestABuildsRefusedNamesAreSaidOnlyOnTheWireThatCarriesThem(t *testing.T) {
 			t.Errorf("wire %d: named %q (incomplete %v), want %q", wire, res.Workspace.Hold.Refused,
 				res.Workspace.Hold.RefusedIncomplete, want)
 		}
+	}
+}
+
+// AN APPLICATION NAMING REGISTRIES IS REFUSED ON A WIRE BELOW THE ONE THAT CARRIES THEM (#1513):
+// a plane below it never sends one, so its build is answered not attempted and its runtime is
+// never asked.
+func TestAnApplicationNamingRegistriesIsRefusedBelowItsWire(t *testing.T) {
+	t.Parallel()
+
+	spec, err := goldenspec.Parse([]byte("version: 1\ncompose: {files: [compose.yaml], project: app}\n" +
+		"build:\n  registries: [quay]\nservices:\n  db: {class: warm, health: compose}\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	raw, err := spec.Encode()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	cmd := nodeapi.Command{ID: "g2", Kind: nodeapi.CommandGoldenBuild, Workspace: &nodeapi.WorkspaceCommand{
+		Compute: strings.Repeat("b", 32), Application: &nodeapi.GoldenApplication{Declaration: string(raw)},
+	}}
+
+	res := execute(t.Context(), &unfitBuildCompute{}, cmd, false, nodeapi.VersionBuildRegistries-1)
+	if res.OK || res.Workspace == nil || !res.Workspace.NotAttempted ||
+		!strings.Contains(res.Error, "needs protocol 87") {
+		t.Errorf("below the wire: answered %+v (%s), want not attempted", res.Workspace, res.Error)
+	}
+
+	if res := execute(t.Context(), &unfitBuildCompute{}, cmd, false, nodeapi.VersionBuildRegistries); !res.OK {
+		t.Errorf("at the wire: answered %+v (%s), want the runtime asked", res.Workspace, res.Error)
 	}
 }

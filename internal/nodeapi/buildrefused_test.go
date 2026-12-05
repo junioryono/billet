@@ -110,6 +110,12 @@ func TestAnApplicationsBuildHostsAreHeldToTheirRules(t *testing.T) {
 
 			return a
 		}(), false},
+		"named, a host of its list again": {func() GoldenApplication {
+			a := named("a.example", "a.example")
+			a.Declaration = string(listed)
+
+			return a
+		}(), false},
 		"named, its list first": {func() GoldenApplication {
 			a := named("a.example", "auth.docker.io")
 			a.Declaration = string(listed)

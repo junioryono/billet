@@ -40,6 +40,8 @@ func TestABuildsRegistriesAreHeldToTheCeiling(t *testing.T) {
 		"docker hub under none":                      {nil, []config.Registry{config.RegistryDockerHub}, none, "build.registries names docker-hub, and server.workspaces.network.egress's level none reaches no registry: set its level limited and allow the registry's hosts, or full"},
 		"a list the ceiling lacks, with registries":  {[]string{"other.org"}, []config.Registry{config.RegistryDockerHub}, packages, `"other.org" reaches what`},
 		"a registry that is none":                    {nil, []config.Registry{"mcr"}, wildcard, `"mcr", which is no registry`},
+		"a registry that is none under full":         {nil, []config.Registry{"mcr"}, full, `"mcr", which is no registry`},
+		"a registry that is none under none":         {nil, []config.Registry{"mcr"}, none, `"mcr", which is no registry`},
 		"no registries under a list":                 {[]string{"registry-1.docker.io"}, nil, wildcard, ""},
 	} {
 		err := BuildWithin(c.egress, c.registries, c.ceiling, false)

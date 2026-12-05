@@ -48,7 +48,9 @@ const (
 //
 // Each redirect above was measured again from an EC2 host the same day, three times for
 // each registry, and went to the same host every time; and each list is measured by a pull
-// from a real listed guest (internal/e2e's TestRealFirecrackerEachRegistryPresetPulls).
+// from a real listed guest (internal/e2e's TestRealFirecrackerEachRegistryPresetPulls), which
+// on ubuntu-01 on 2026-12-05 pulled a fresh image through dockerd in a guest listing one
+// registry's hosts alone, for each of the four, the guest's resolver refusing another's.
 // Microsoft's registry is not one: it redirected a layer to a regional name
 // (westus.data.mcr.microsoft.com, 2026-12-04), which differs by where its client is.
 var registryHosts = map[Registry][]string{
@@ -64,12 +66,8 @@ func Registries() []Registry {
 	return []Registry{RegistryDockerHub, RegistryGHCR, RegistryQuay, RegistryECRPublic}
 }
 
-// Valid reports whether r is one of Registries.
-func (r Registry) Valid() bool {
-	_, ok := registryHosts[r]
-
-	return ok
-}
+// Valid reports whether r is one of Registries: the one list of them, which a wire step pins.
+func (r Registry) Valid() bool { return slices.Contains(Registries(), r) }
 
 // RegistryHosts is every host r reaches, false for a registry that is none.
 func RegistryHosts(r Registry) ([]string, bool) {

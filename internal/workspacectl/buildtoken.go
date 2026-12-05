@@ -329,8 +329,17 @@ const maxGoldenDetail = 512
 func unfitDetail(hold nodeapi.GoldenHold, bearers []string, unaccounted bool) string {
 	detail := "its guest refused at its hold: " + hold.Reason
 
-	// THE NAMES TOGETHER, as a guest could split a token across them.
-	guarded := unaccounted || credentialLike(strings.Join(hold.Refused, ""), bearers, minScrubbed)
+	// THE GUEST'S NAMES TOGETHER, as a guest could split a token across them; billet's own
+	// registries' hosts are none of a guest's.
+	var guests []string
+
+	for _, name := range hold.Refused {
+		if _, registry := config.RegistryOf(name); !registry {
+			guests = append(guests, name)
+		}
+	}
+
+	guarded := unaccounted || credentialLike(strings.Join(guests, ""), bearers, minScrubbed)
 
 	names := make([]string, 0, len(hold.Refused))
 	withheld := 0

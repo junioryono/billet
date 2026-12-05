@@ -1351,12 +1351,23 @@ type GoldenApplication struct {
 // refuses unread. A declaration that does not read is held to the newer, since no reader of
 // either wire builds it.
 func (a GoldenApplication) Wire() int {
-	spec, err := goldenspec.Decode([]byte(a.Declaration))
-	if err != nil || len(spec.Build.Registries) > 0 || len(a.BuildHosts) > 0 {
+	if _, err := goldenspec.Decode([]byte(a.Declaration)); err != nil || a.NamesRegistries() {
 		return VersionBuildRegistries
 	}
 
 	return VersionApplicationStarts
+}
+
+// NamesRegistries reports whether a reaches build.registries' hosts: its declaration, read,
+// names one, or it carries the reach a build naming one is launched with.
+func (a GoldenApplication) NamesRegistries() bool {
+	if len(a.BuildHosts) > 0 {
+		return true
+	}
+
+	spec, err := goldenspec.Decode([]byte(a.Declaration))
+
+	return err == nil && len(spec.Build.Registries) > 0
 }
 
 var (
@@ -1404,7 +1415,7 @@ func (a GoldenApplication) Check() error {
 
 	for i, h := range a.BuildHosts[n:] {
 		e, err := config.ParseEgressEntry(h)
-		if err != nil || e.Wildcard || e.Prefix.IsValid() || e.Name != h || slices.Contains(a.BuildHosts[n:n+i], h) {
+		if err != nil || e.Wildcard || e.Prefix.IsValid() || e.Name != h || slices.Contains(a.BuildHosts[:n+i], h) {
 			return errors.New("a golden's application reaches a registry's host that is no one exact name, or one twice")
 		}
 	}
