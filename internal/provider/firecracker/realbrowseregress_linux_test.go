@@ -4,6 +4,7 @@ package firecracker
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"net"
 	"net/netip"
@@ -107,10 +108,14 @@ func TestRealFirecrackerRefusesABrowserSessionWhatAWorkspaceIs(t *testing.T) {
 		}
 	}
 
-	// THE CHAIN WAS THE REASON: emptied, the deny list's address answers, and the host's rules
-	// around every workspace still refuse its own network, silently, by their own counter (the
-	// dummy link answers nothing either way, so the fetch's timeout alone would prove nothing).
-	sh(t, "nft", "flush", "chain", "inet", "billet_egress_routed", "job_"+s.name)
+	// THE CHAIN WAS THE REASON: with the session's veth no longer sent to it, the deny list's
+	// address answers, and the host's rules around every workspace still refuse its own network,
+	// silently, by their own counter (the dummy link answers nothing either way, so the fetch's
+	// timeout alone would prove nothing). TAKEN FROM THE DISPATCH, as the workspaces' tests take
+	// a guest's list away: an emptied chain sends a packet back to a base chain that admits only
+	// what a guest's chain accepted, which reaches nothing (measured on ubuntu-01, 2026-12-05).
+	link := guestLinkJumpingTo(t.Context(), t, "job_"+s.name)
+	sh(t, "nft", "delete", "element", "inet", "billet_egress_routed", "guests", fmt.Sprintf("{ %q }", link))
 
 	if outcome, took := pg.fetch(t, "https://"+refusedDenied+"/"); outcome != "reached" {
 		t.Errorf("with the session's chain emptied, %s was %s after %s, want reached", refusedDenied, outcome, took)
@@ -127,7 +132,63 @@ func TestRealFirecrackerRefusesABrowserSessionWhatAWorkspaceIs(t *testing.T) {
 			refusedLAN)
 	}
 
+	// PUT BACK before the session is ended, so its end is the one a node makes.
+	sh(t, "nft", "add", "element", "inet", "billet_egress_routed", "guests",
+		fmt.Sprintf("{ %q : jump %s }", link, "job_"+s.name))
+
 	s.destroy(t, p)
+}
+
+// guestLinkJumpingTo is the veth the routed egress table sends to chain, failing the test when
+// none or more than one is.
+func guestLinkJumpingTo(ctx context.Context, t *testing.T, chain string) string {
+	t.Helper()
+
+	out, err := exec.CommandContext(ctx, "nft", "-j", "list", "map", "inet", "billet_egress_routed", "guests").Output()
+	if err != nil {
+		t.Fatalf("list the egress table's map: %v", err)
+	}
+
+	var listed struct {
+		Nftables []struct {
+			Map *struct {
+				Elem [][]json.RawMessage `json:"elem"`
+			} `json:"map"`
+		} `json:"nftables"`
+	}
+
+	if err := json.Unmarshal(out, &listed); err != nil {
+		t.Fatalf("read the egress table's map: %v", err)
+	}
+
+	var links []string
+
+	for _, entry := range listed.Nftables {
+		if entry.Map == nil {
+			continue
+		}
+
+		for _, elem := range entry.Map.Elem {
+			var key string
+
+			var v struct {
+				Jump *struct {
+					Target string `json:"target"`
+				} `json:"jump"`
+			}
+
+			if len(elem) == 2 && json.Unmarshal(elem[0], &key) == nil && json.Unmarshal(elem[1], &v) == nil &&
+				v.Jump != nil && v.Jump.Target == chain {
+				links = append(links, key)
+			}
+		}
+	}
+
+	if len(links) != 1 {
+		t.Fatalf("the egress table sends %v to %s, want one veth", links, chain)
+	}
+
+	return links[0]
 }
 
 // fetch fetches url from the page, its answer opaque, and says what became of it: reached,
