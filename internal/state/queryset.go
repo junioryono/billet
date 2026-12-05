@@ -794,6 +794,7 @@ type WriteOps interface {
 	SetBrowserKeepAliveRunAnswer(ctx context.Context, arg ledgerdb.SetBrowserKeepAliveRunAnswerParams) (int64, error)
 	EndBrowserKeepAliveRun(ctx context.Context, arg ledgerdb.EndBrowserKeepAliveRunParams) (int64, error)
 	PruneBrowserKeepAliveRuns(ctx context.Context, before string) error
+	LatestBrowserKeepAliveSessionRun(ctx context.Context, contextID string) (string, error)
 	InsertWorkspaceSchedule(ctx context.Context, arg ledgerdb.InsertWorkspaceScheduleParams) error
 	SetWorkspaceSchedule(ctx context.Context, arg ledgerdb.SetWorkspaceScheduleParams) (int64, error)
 	InsertWorkspaceScheduleRun(ctx context.Context, arg ledgerdb.InsertWorkspaceScheduleRunParams) error

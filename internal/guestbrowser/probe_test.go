@@ -48,8 +48,10 @@ func probeCaller(list ...probeReading) *fakeCaller {
 	return &fakeCaller{
 		fail: map[string]error{},
 		results: map[string]func(string) string{
-			"Target.createTarget": func(string) string { return `{"targetId":"T1"}` },
-			"Runtime.evaluate":    r.next,
+			"Target.createTarget":      func(string) string { return `{"targetId":"T1"}` },
+			"Page.getFrameTree":        func(string) string { return `{"frameTree":{"frame":{"id":"F1"}}}` },
+			"Page.createIsolatedWorld": func(string) string { return `{"executionContextId":7}` },
+			"Runtime.evaluate":         r.next,
 		},
 	}
 }
@@ -353,4 +355,46 @@ func TestAProbesFieldsOnAnotherOperationAreRefused(t *testing.T) {
 			t.Errorf("%s reached the engine", line)
 		}
 	}
+}
+
+// A PROBE READS ITS PAGE FROM A WORLD OF ITS OWN: every evaluation names the isolated world
+// made on the page's main frame, so nothing the page's own script defines answers for it.
+func TestAProbeReadsItsPageFromAnIsolatedWorld(t *testing.T) {
+	t.Parallel()
+
+	synctest.Test(t, func(t *testing.T) {
+		c := probeCaller(signedIn)
+
+		if got := runProbe(t.Context(), c, sessionOf, validProbe()); got != (ProbeAnswer{Result: ProbeSignedIn}) {
+			t.Fatalf("the probe answered %+v", got)
+		}
+
+		c.mu.Lock()
+		defer c.mu.Unlock()
+
+		worlds, evaluations := 0, 0
+
+		for _, call := range c.calls {
+			params, _ := call.params.(map[string]any)
+
+			switch call.method {
+			case "Page.createIsolatedWorld":
+				if params["frameId"] != "F1" || params["worldName"] != probeWorld || params["grantUniveralAccess"] != false {
+					t.Errorf("a world was made as %v", params)
+				}
+
+				worlds++
+			case "Runtime.evaluate":
+				if params["contextId"] != int64(7) {
+					t.Errorf("an evaluation ran outside the probe's world: %v", params)
+				}
+
+				evaluations++
+			}
+		}
+
+		if evaluations == 0 || worlds != evaluations {
+			t.Errorf("%d evaluations in %d worlds, want one world for each", evaluations, worlds)
+		}
+	})
 }

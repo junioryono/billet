@@ -789,6 +789,20 @@ func (a *Allocator) BeginContextSave(ctx context.Context, save ContextSave) (bro
 			return fmt.Errorf("%w: session %s never ran, so it has nothing to save", ErrBadTransition, s.ID)
 		}
 
+		// A KEEP-ALIVE SAVES ONLY A PROVED SIGN-IN (#1032), decided here where its save is
+		// begun, whatever its controller decided before.
+		if s.KeepAliveRun != "" {
+			run, err := q.ReadBrowserKeepAliveRun(ctx, s.KeepAliveRun)
+			if err != nil {
+				return fmt.Errorf("alloc: read keep-alive run %s: %w", s.KeepAliveRun, err)
+			}
+
+			if browser.SignIn(run.Answer) != browser.SignInSignedIn {
+				return fmt.Errorf("%w: keep-alive session %s's probe proved no sign-in, so it saves nothing",
+					ErrBrowserContextRefused, s.ID)
+			}
+		}
+
 		c, err := q.ReadBrowserContext(ctx, s.ContextID)
 
 		switch {
@@ -1072,8 +1086,17 @@ func (a *Allocator) lostSaveTx(ctx context.Context, q state.WriteOps, sessionID,
 	}
 
 	if ended > 0 && !s.StartedAt.IsZero() {
-		if err := a.saveFailedTx(ctx, q, &s); err != nil {
+		// A KEEP-ALIVE THAT BEGAN NO SAVE LOST NONE (#1032): it saves only a proved sign-in,
+		// and telling its application of a lost save would say its context's sign-in failed.
+		told, err := a.keepAliveSaveBegunTx(ctx, q, &s)
+		if err != nil {
 			return err
+		}
+
+		if told {
+			if err := a.saveFailedTx(ctx, q, &s); err != nil {
+				return err
+			}
 		}
 	}
 
@@ -1085,6 +1108,71 @@ func (a *Allocator) lostSaveTx(ctx context.Context, q state.WriteOps, sessionID,
 
 	return setSessionTx(ctx, q, s)
 }
+
+// keepAliveSaveBegunTx answers whether s's lost save is one to tell: any persisting
+// session's, and a keep-alive's only once it began one.
+func (a *Allocator) keepAliveSaveBegunTx(ctx context.Context, q state.WriteOps, s *browser.Session) (bool, error) {
+	if s.KeepAliveRun == "" {
+		return true, nil
+	}
+
+	_, err := q.ReadBrowserContextVersionOfSession(ctx, s.ID)
+
+	switch {
+	case errors.Is(err, sql.ErrNoRows):
+		return false, nil
+	case err != nil:
+		return false, fmt.Errorf("alloc: read session %s's version: %w", s.ID, err)
+	}
+
+	return true, nil
+}
+
+// DeclineKeepAliveSave ends a keep-alive session's persisting without a save, because its
+// probe proved no sign-in (#1032): its context keeps the version it had, nothing is told
+// lost, and the session says why. A run that proved a sign-in is refused.
+func (a *Allocator) DeclineKeepAliveSave(ctx context.Context, sessionID string) error {
+	return a.db.Tx(ctx, func(tx *sql.Tx) error {
+		q := state.WriteQueries(tx)
+
+		s, err := readSessionTx(ctx, q, sessionID)
+
+		switch {
+		case err != nil:
+			return err
+		case s.KeepAliveRun == "":
+			return fmt.Errorf("%w: session %s is no keep-alive's", ErrBrowserContextRefused, sessionID)
+		case !s.Persist:
+			return nil
+		}
+
+		run, err := q.ReadBrowserKeepAliveRun(ctx, s.KeepAliveRun)
+		if err != nil {
+			return fmt.Errorf("alloc: read keep-alive run %s: %w", s.KeepAliveRun, err)
+		}
+
+		if browser.SignIn(run.Answer) == browser.SignInSignedIn {
+			return fmt.Errorf("%w: session %s's probe proved a sign-in, which is saved", ErrBrowserContextRefused,
+				sessionID)
+		}
+
+		if _, err := q.EndBrowserSessionPersist(ctx, sessionID); err != nil {
+			return fmt.Errorf("alloc: end session %s's persisting: %w", sessionID, err)
+		}
+
+		s, err = readSessionTx(ctx, q, sessionID)
+		if err != nil || s.Detail != "" {
+			return err
+		}
+
+		s.Detail = KeepAliveNoSaveDetail
+
+		return setSessionTx(ctx, q, s)
+	})
+}
+
+// KeepAliveNoSaveDetail is what a keep-alive session whose probe proved no sign-in says.
+const KeepAliveNoSaveDetail = "not saved: its keep-alive's probe proved no sign-in"
 
 // saveFailedTx tells session s's application that s, which ran, was released without its
 // save (#1028), in the transaction that ended its persisting: the session, its context and

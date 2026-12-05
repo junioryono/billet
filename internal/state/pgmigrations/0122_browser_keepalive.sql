@@ -49,7 +49,7 @@ CREATE TABLE browser_keepalive_schedules (
     sign_out_version text NOT NULL DEFAULT '',
     needs_sign_in_at text NOT NULL DEFAULT '',
     epoch bigint NOT NULL DEFAULT 0 CHECK (epoch >= 0),
-    generation bigint NOT NULL DEFAULT 1 CHECK (generation >= 1),
+    settings text NOT NULL DEFAULT '',
     created_at text NOT NULL,
     created_by text NOT NULL DEFAULT '',
     updated_at text NOT NULL
@@ -71,7 +71,7 @@ CREATE TABLE browser_keepalive_runs (
     context_id text NOT NULL,
     application_id text NOT NULL,
     slot text NOT NULL,
-    generation bigint NOT NULL DEFAULT 0,
+    settings text NOT NULL DEFAULT '',
     session_id text NOT NULL DEFAULT '',
     answer text NOT NULL DEFAULT '',
     reason text NOT NULL DEFAULT '',
@@ -87,6 +87,11 @@ CREATE UNIQUE INDEX browser_keepalive_runs_slot_idx ON browser_keepalive_runs(co
 -- +billet:statement
 CREATE INDEX browser_keepalive_runs_started_idx ON browser_keepalive_runs(created_at)
     WHERE session_id <> '';
+-- +billet:end
+
+-- +billet:statement
+CREATE INDEX browser_keepalive_runs_ended_idx ON browser_keepalive_runs(created_at)
+    WHERE ended_at <> '';
 -- +billet:end
 
 -- +billet:statement

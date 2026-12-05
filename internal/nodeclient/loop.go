@@ -1801,11 +1801,16 @@ func serve(ctx context.Context, c *Client, compute Compute, log *slog.Logger, op
 		// FOR A READ: with every slot taken it is answered busy at once, since a destroy
 		// behind it matters more, and a reader can ask again.
 		// A PROBE OF THE EFS HOMES THE SAME (#1184): it makes a tunnel of its own and
-		// touches no compute, and the plane's answer is bounded by its own wait.
-		if cmd.Kind == nodeapi.CommandReadLog || cmd.Kind == nodeapi.CommandHomesProbe {
+		// touches no compute, and the plane's answer is bounded by its own wait. AND A
+		// BROWSER SESSION'S SIGNED-IN PROBE (#1032): it reads a page in a browser already
+		// running, changes no compute or custody (the engine orders it against a stop
+		// itself), and runs to its whole bound on a page that never decides, which no launch,
+		// stop or save on this node should wait out.
+		if cmd.Kind == nodeapi.CommandReadLog || cmd.Kind == nodeapi.CommandHomesProbe ||
+			cmd.Kind == nodeapi.CommandBrowserProbe {
 			if !reads.tryStart(run) {
 				busy := "this node is reading as many logs as it may; ask again"
-				if cmd.Kind == nodeapi.CommandHomesProbe {
+				if cmd.Kind != nodeapi.CommandReadLog {
 					busy = "this node is reading as many logs and probes as it may; ask again"
 				}
 
@@ -1963,8 +1968,10 @@ func probeLeft(cmd nodeapi.Command, waited time.Duration) nodeapi.Command {
 		return cmd
 	}
 
+	// LESS THAN A PROBE IS RUN WITH IS NO PROBE: its page could not load and settle, and an
+	// unknown it answered would spend its run for nothing.
 	probe := *cmd.Workspace.Browser.Probe
-	if probe.Within -= waited.Milliseconds(); probe.Within <= 0 {
+	if probe.Within -= waited.Milliseconds(); probe.Within < nodeapi.MinBrowserProbeWithin {
 		probe.Within = -1
 	}
 

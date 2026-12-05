@@ -76,7 +76,7 @@ func (q *Queries) EndBrowserKeepAliveRun(ctx context.Context, arg EndBrowserKeep
 
 const insertBrowserKeepAliveRun = `-- name: InsertBrowserKeepAliveRun :exec
 INSERT INTO browser_keepalive_runs
-   (id, context_id, application_id, slot, generation, session_id, answer, reason, created_at, ended_at)
+   (id, context_id, application_id, slot, settings, session_id, answer, reason, created_at, ended_at)
 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9,
         $10)
 `
@@ -86,7 +86,7 @@ type InsertBrowserKeepAliveRunParams struct {
 	ContextID     string
 	ApplicationID string
 	Slot          string
-	Generation    int64
+	Settings      string
 	SessionID     string
 	Answer        string
 	Reason        string
@@ -100,7 +100,7 @@ func (q *Queries) InsertBrowserKeepAliveRun(ctx context.Context, arg InsertBrows
 		arg.ContextID,
 		arg.ApplicationID,
 		arg.Slot,
-		arg.Generation,
+		arg.Settings,
 		arg.SessionID,
 		arg.Answer,
 		arg.Reason,
@@ -111,7 +111,7 @@ func (q *Queries) InsertBrowserKeepAliveRun(ctx context.Context, arg InsertBrows
 }
 
 const latestBrowserKeepAliveRun = `-- name: LatestBrowserKeepAliveRun :one
-SELECT id, context_id, application_id, slot, generation, session_id, answer, reason, created_at, ended_at
+SELECT id, context_id, application_id, slot, settings, session_id, answer, reason, created_at, ended_at
   FROM browser_keepalive_runs WHERE context_id = $1
  ORDER BY created_at DESC, id DESC
  LIMIT 1
@@ -126,7 +126,7 @@ func (q *Queries) LatestBrowserKeepAliveRun(ctx context.Context, contextID strin
 		&i.ContextID,
 		&i.ApplicationID,
 		&i.Slot,
-		&i.Generation,
+		&i.Settings,
 		&i.SessionID,
 		&i.Answer,
 		&i.Reason,
@@ -136,10 +136,25 @@ func (q *Queries) LatestBrowserKeepAliveRun(ctx context.Context, contextID strin
 	return i, err
 }
 
+const latestBrowserKeepAliveSessionRun = `-- name: LatestBrowserKeepAliveSessionRun :one
+SELECT id FROM browser_keepalive_runs WHERE context_id = $1 AND session_id <> ''
+ ORDER BY created_at DESC, id DESC
+ LIMIT 1
+`
+
+// A context's newest run that started a session: the one whose answer speaks for its
+// keep-alive now.
+func (q *Queries) LatestBrowserKeepAliveSessionRun(ctx context.Context, contextID string) (string, error) {
+	row := q.db.QueryRowContext(ctx, latestBrowserKeepAliveSessionRun, contextID)
+	var id string
+	err := row.Scan(&id)
+	return id, err
+}
+
 const listDueBrowserKeepAlives = `-- name: ListDueBrowserKeepAlives :many
 SELECT context_id, application_id, every_s, probe_url, probe_signed_in, probe_signed_out, next_at,
        attempts, paused_reason, sign_in, probed_at, sign_out_version, needs_sign_in_at, epoch,
-       generation, created_at, created_by, updated_at
+       settings, created_at, created_by, updated_at
   FROM browser_keepalive_schedules
  WHERE paused_reason = '' AND next_at <= $1
  ORDER BY next_at, context_id
@@ -177,7 +192,7 @@ func (q *Queries) ListDueBrowserKeepAlives(ctx context.Context, arg ListDueBrows
 			&i.SignOutVersion,
 			&i.NeedsSignInAt,
 			&i.Epoch,
-			&i.Generation,
+			&i.Settings,
 			&i.CreatedAt,
 			&i.CreatedBy,
 			&i.UpdatedAt,
@@ -210,7 +225,7 @@ func (q *Queries) PruneBrowserKeepAliveRuns(ctx context.Context, before string) 
 const readBrowserKeepAlive = `-- name: ReadBrowserKeepAlive :one
 SELECT context_id, application_id, every_s, probe_url, probe_signed_in, probe_signed_out, next_at,
        attempts, paused_reason, sign_in, probed_at, sign_out_version, needs_sign_in_at, epoch,
-       generation, created_at, created_by, updated_at
+       settings, created_at, created_by, updated_at
   FROM browser_keepalive_schedules WHERE context_id = $1
 `
 
@@ -232,7 +247,7 @@ func (q *Queries) ReadBrowserKeepAlive(ctx context.Context, contextID string) (B
 		&i.SignOutVersion,
 		&i.NeedsSignInAt,
 		&i.Epoch,
-		&i.Generation,
+		&i.Settings,
 		&i.CreatedAt,
 		&i.CreatedBy,
 		&i.UpdatedAt,
@@ -241,7 +256,7 @@ func (q *Queries) ReadBrowserKeepAlive(ctx context.Context, contextID string) (B
 }
 
 const readBrowserKeepAliveRun = `-- name: ReadBrowserKeepAliveRun :one
-SELECT id, context_id, application_id, slot, generation, session_id, answer, reason, created_at, ended_at
+SELECT id, context_id, application_id, slot, settings, session_id, answer, reason, created_at, ended_at
   FROM browser_keepalive_runs WHERE id = $1
 `
 
@@ -253,7 +268,7 @@ func (q *Queries) ReadBrowserKeepAliveRun(ctx context.Context, id string) (Brows
 		&i.ContextID,
 		&i.ApplicationID,
 		&i.Slot,
-		&i.Generation,
+		&i.Settings,
 		&i.SessionID,
 		&i.Answer,
 		&i.Reason,
@@ -327,16 +342,31 @@ func (q *Queries) SetBrowserKeepAliveState(ctx context.Context, arg SetBrowserKe
 const upsertBrowserKeepAlive = `-- name: UpsertBrowserKeepAlive :exec
 
 INSERT INTO browser_keepalive_schedules
-   (context_id, application_id, every_s, probe_url, probe_signed_in, probe_signed_out, next_at,
+   (context_id, application_id, every_s, probe_url, probe_signed_in, probe_signed_out, next_at, settings,
     created_at, created_by, updated_at)
 VALUES ($1, $2, $3, $4, $5, $6,
-        $7, $8, $9, $8)
+        $7, $8, $9, $10, $9)
 ON CONFLICT (context_id) DO UPDATE
    SET every_s = excluded.every_s, probe_url = excluded.probe_url,
        probe_signed_in = excluded.probe_signed_in, probe_signed_out = excluded.probe_signed_out,
        next_at = excluded.next_at, attempts = 0, paused_reason = '', updated_at = excluded.updated_at,
-       epoch = browser_keepalive_schedules.epoch + 1,
-       generation = browser_keepalive_schedules.generation + 1
+       settings = excluded.settings, epoch = browser_keepalive_schedules.epoch + 1,
+       sign_in = CASE WHEN browser_keepalive_schedules.probe_url <> excluded.probe_url
+                       OR browser_keepalive_schedules.probe_signed_in <> excluded.probe_signed_in
+                       OR browser_keepalive_schedules.probe_signed_out <> excluded.probe_signed_out
+                      THEN '' ELSE browser_keepalive_schedules.sign_in END,
+       probed_at = CASE WHEN browser_keepalive_schedules.probe_url <> excluded.probe_url
+                         OR browser_keepalive_schedules.probe_signed_in <> excluded.probe_signed_in
+                         OR browser_keepalive_schedules.probe_signed_out <> excluded.probe_signed_out
+                        THEN '' ELSE browser_keepalive_schedules.probed_at END,
+       sign_out_version = CASE WHEN browser_keepalive_schedules.probe_url <> excluded.probe_url
+                                OR browser_keepalive_schedules.probe_signed_in <> excluded.probe_signed_in
+                                OR browser_keepalive_schedules.probe_signed_out <> excluded.probe_signed_out
+                               THEN '' ELSE browser_keepalive_schedules.sign_out_version END,
+       needs_sign_in_at = CASE WHEN browser_keepalive_schedules.probe_url <> excluded.probe_url
+                                OR browser_keepalive_schedules.probe_signed_in <> excluded.probe_signed_in
+                                OR browser_keepalive_schedules.probe_signed_out <> excluded.probe_signed_out
+                               THEN '' ELSE browser_keepalive_schedules.needs_sign_in_at END
 `
 
 type UpsertBrowserKeepAliveParams struct {
@@ -347,14 +377,17 @@ type UpsertBrowserKeepAliveParams struct {
 	ProbeSignedIn  string
 	ProbeSignedOut string
 	NextAt         string
+	Settings       string
 	At             string
 	By             string
 }
 
 // Browser context keep-alive: a context's schedule, its runs, and what its signed-in probe
 // answered (migration 122, #1032).
-// Set a context's keep-alive: its interval, its probe and its next slot, clearing a pause
-// and the count of unknowns; what the last probe answered is kept.
+// Set a context's keep-alive: its interval, its probe, its next slot and the id of these
+// settings, clearing a pause and the count of unknowns. What the last probe answered is kept
+// while the probe is the same one, and forgotten when the page or a selector changed, since
+// the new probe has found nothing yet.
 func (q *Queries) UpsertBrowserKeepAlive(ctx context.Context, arg UpsertBrowserKeepAliveParams) error {
 	_, err := q.db.ExecContext(ctx, upsertBrowserKeepAlive,
 		arg.ContextID,
@@ -364,6 +397,7 @@ func (q *Queries) UpsertBrowserKeepAlive(ctx context.Context, arg UpsertBrowserK
 		arg.ProbeSignedIn,
 		arg.ProbeSignedOut,
 		arg.NextAt,
+		arg.Settings,
 		arg.At,
 		arg.By,
 	)

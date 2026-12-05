@@ -441,6 +441,11 @@ type BrowserStart struct {
 // BrowserProbe is a signed-in probe on the wire (#1032): the page the engine opens, the
 // two selectors it reads, and how long it may take, in milliseconds. The node holds it to
 // the engine's grammar (guestbrowser.CheckProbe) before anything is asked.
+// MinBrowserProbeWithin is the least time in milliseconds a probe is run with, the engine's
+// own bound (guestbrowser.MinProbeWithin, held equal by nodeplane's test): a node gives a
+// probe left with less, after waiting behind its other commands, no run at all.
+const MinBrowserProbeWithin = 10_000
+
 type BrowserProbe struct {
 	URL       string `json:"url"`
 	SignedIn  string `json:"signed_in"`

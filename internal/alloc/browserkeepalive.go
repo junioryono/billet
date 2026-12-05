@@ -84,9 +84,14 @@ func (a *Allocator) SetKeepAlive(ctx context.Context, set KeepAliveSet) (browser
 		}
 	}
 
+	settings, err := newLeaseID()
+	if err != nil {
+		return browser.KeepAlive{}, err
+	}
+
 	var out browser.KeepAlive
 
-	err := a.db.Tx(ctx, func(tx *sql.Tx) error {
+	err = a.db.Tx(ctx, func(tx *sql.Tx) error {
 		q := state.WriteQueries(tx)
 
 		if _, err := standingContextTx(ctx, q, set.ApplicationID, set.ContextID); err != nil {
@@ -98,7 +103,7 @@ func (a *Allocator) SetKeepAlive(ctx context.Context, set KeepAliveSet) (browser
 		if err := q.UpsertBrowserKeepAlive(ctx, ledgerdb.UpsertBrowserKeepAliveParams{
 			ContextID: set.ContextID, ApplicationID: set.ApplicationID, EveryS: int64(set.Every / time.Second),
 			ProbeUrl: set.Probe.URL, ProbeSignedIn: set.Probe.SignedIn, ProbeSignedOut: set.Probe.SignedOut,
-			NextAt: ts(set.NextAt), At: at, By: set.By,
+			NextAt: ts(set.NextAt), Settings: settings, At: at, By: set.By,
 		}); err != nil {
 			return fmt.Errorf("alloc: record browser context %s's keep-alive: %w", set.ContextID, err)
 		}
@@ -327,7 +332,7 @@ func (a *Allocator) FireKeepAlive(ctx context.Context, fire KeepAliveFire) (brow
 		}
 
 		run = browser.KeepAliveRun{ID: runID, ContextID: k.ContextID, ApplicationID: k.ApplicationID,
-			Slot: fire.Slot.UTC(), Generation: k.Generation, SessionID: s.ID, CreatedAt: parseStamp(ts(now))}
+			Slot: fire.Slot.UTC(), Settings: k.Settings, SessionID: s.ID, CreatedAt: parseStamp(ts(now))}
 
 		if err := insertKeepAliveRunTx(ctx, q, run); err != nil {
 			return err
@@ -358,6 +363,10 @@ func (a *Allocator) SkipKeepAliveSlot(ctx context.Context, contextID string, epo
 	}
 
 	return a.db.Tx(ctx, func(tx *sql.Tx) error {
+		if err := refuseIfSealed(ctx, tx); err != nil {
+			return err
+		}
+
 		q := state.WriteQueries(tx)
 		now := a.now()
 
@@ -366,10 +375,15 @@ func (a *Allocator) SkipKeepAliveSlot(ctx context.Context, contextID string, epo
 			return err
 		}
 
+		// A SLOT NOT RUN COUNTS as an unknown does, so its back-off grows.
+		if reason == browser.RunNotRun {
+			k.Attempts++
+		}
+
 		at := parseStamp(ts(now))
 
 		if err := insertKeepAliveRunTx(ctx, q, browser.KeepAliveRun{ID: runID, ContextID: contextID,
-			ApplicationID: k.ApplicationID, Slot: slot.UTC(), Generation: k.Generation, Reason: reason, CreatedAt: at,
+			ApplicationID: k.ApplicationID, Slot: slot.UTC(), Settings: k.Settings, Reason: reason, CreatedAt: at,
 			EndedAt: at}); err != nil {
 			return err
 		}
@@ -483,14 +497,28 @@ func (a *Allocator) recordProbeTx(ctx context.Context, q state.WriteOps, runID s
 
 	k := keepAliveFrom(&krow)
 
-	// A RUN OF SETTINGS SINCE REPLACED (another URL, other selectors) tells the keep-alive
-	// nothing: its answer is the run's alone.
-	if row.Generation != k.Generation {
+	// A RUN OF SETTINGS SINCE REPLACED (another URL, other selectors, or the keep-alive
+	// cleared and set again) tells the keep-alive nothing, and nor does one a newer run's
+	// session has come after (a session that ended late): its answer is the run's alone.
+	if row.Settings != k.Settings {
+		return false, nil
+	}
+
+	latest, err := q.LatestBrowserKeepAliveSessionRun(ctx, row.ContextID)
+	if err != nil {
+		return false, fmt.Errorf("alloc: read browser context %s's newest keep-alive run: %w", row.ContextID, err)
+	}
+
+	if latest != row.ID {
 		return false, nil
 	}
 
 	now := a.now()
-	k.SignIn, k.ProbedAt = answer, now
+
+	// WHAT ITS NEWEST DEFINITE PROBE FOUND, and when: an unknown says nothing of it.
+	if answer != browser.SignInUnknown {
+		k.SignIn, k.ProbedAt = answer, now
+	}
 
 	var raise bool
 
@@ -601,7 +629,7 @@ func setKeepAliveTx(ctx context.Context, q state.WriteOps, k browser.KeepAlive, 
 
 func insertKeepAliveRunTx(ctx context.Context, q state.WriteOps, r browser.KeepAliveRun) error {
 	if err := q.InsertBrowserKeepAliveRun(ctx, ledgerdb.InsertBrowserKeepAliveRunParams{
-		ID: r.ID, ContextID: r.ContextID, ApplicationID: r.ApplicationID, Slot: ts(r.Slot), Generation: r.Generation,
+		ID: r.ID, ContextID: r.ContextID, ApplicationID: r.ApplicationID, Slot: ts(r.Slot), Settings: r.Settings,
 		SessionID: r.SessionID,
 		Answer:    string(r.Answer), Reason: string(r.Reason), CreatedAt: ts(r.CreatedAt), EndedAt: stampOrEmpty(r.EndedAt),
 	}); err != nil {
@@ -620,7 +648,7 @@ func keepAliveFrom(r *ledgerdb.BrowserKeepaliveSchedule) browser.KeepAlive {
 		Probe:  browser.KeepAliveProbe{URL: r.ProbeUrl, SignedIn: r.ProbeSignedIn, SignedOut: r.ProbeSignedOut},
 		NextAt: parseStamp(r.NextAt), Attempts: int(r.Attempts), Paused: browser.RunReason(r.PausedReason),
 		SignIn: browser.SignIn(r.SignIn), ProbedAt: endedStamp(r.ProbedAt), SignOutVersion: r.SignOutVersion,
-		NeedsSignInAt: endedStamp(r.NeedsSignInAt), Epoch: r.Epoch, Generation: r.Generation,
+		NeedsSignInAt: endedStamp(r.NeedsSignInAt), Epoch: r.Epoch, Settings: r.Settings,
 		CreatedAt: parseStamp(r.CreatedAt),
 		CreatedBy: r.CreatedBy, UpdatedAt: parseStamp(r.UpdatedAt),
 	}
@@ -630,6 +658,6 @@ func keepAliveRunFrom(r *ledgerdb.BrowserKeepaliveRun) browser.KeepAliveRun {
 	return browser.KeepAliveRun{
 		ID: r.ID, ContextID: r.ContextID, ApplicationID: r.ApplicationID, Slot: parseStamp(r.Slot),
 		SessionID: r.SessionID, Answer: browser.SignIn(r.Answer), Reason: browser.RunReason(r.Reason),
-		CreatedAt: parseStamp(r.CreatedAt), EndedAt: endedStamp(r.EndedAt), Generation: r.Generation,
+		CreatedAt: parseStamp(r.CreatedAt), EndedAt: endedStamp(r.EndedAt), Settings: r.Settings,
 	}
 }

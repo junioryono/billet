@@ -194,7 +194,7 @@ A site's sign-in ends unless it is used. Where `server.browsers.contexts.keep_al
 
 | Route | What |
 |---|---|
-| `PUT /api/v1/browser/contexts/<id>/keep-alive` | set it, or replace it: `every_s`, the interval, within the deployment's `min_every` and `max_every`; and `probe`, with `url` (an https page of the site, at most 2048 bytes, with no user information), `signed_in` and `signed_out` (CSS selectors of 1 to 1024 printable characters, different from each other, each of which only one of the two states shows). Its first slot is one interval away, spread across the deployment's window. Setting it again clears a pause |
+| `PUT /api/v1/browser/contexts/<id>/keep-alive` | set it, or replace it: `every_s`, the interval, within the deployment's `min_every` and `max_every`; and `probe`, with `url` (an https page of the site, at most 2048 bytes, with no user information), `signed_in` and `signed_out` (CSS selectors of 1 to 1024 printable characters, different from each other, each of which only one of the two states shows). Its first slot is one interval away, spread across the deployment's window. Setting it again clears a pause, and a changed page or selector forgets what the old probe found |
 | `GET /api/v1/browser/contexts/<id>/keep-alive` | read it: its `next_run_at`, why it is `paused`, what its newest definite probe found (`sign_in`, `probed_at`), whether a sign-out is still unanswered (`needs_sign_in`) and its `last_run`: the slot, its session, its `answer` and `reason`, or why the slot was skipped |
 | `DELETE /api/v1/browser/contexts/<id>/keep-alive` | stop it, answered with it as it stood; a session already started finishes |
 

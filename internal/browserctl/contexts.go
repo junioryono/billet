@@ -401,7 +401,7 @@ func (c *Controller) saved(ctx context.Context, s browser.Session, cmp workspace
 			}
 
 			if !saves {
-				return true, c.alloc.ReleasedWithoutSave(ctx, s.ID, "its keep-alive's probe proved no sign-in")
+				return true, c.alloc.DeclineKeepAliveSave(ctx, s.ID)
 			}
 		}
 

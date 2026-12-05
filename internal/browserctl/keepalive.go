@@ -124,7 +124,14 @@ func (c *Controller) fireKeepAlives(ctx context.Context) error {
 	var errs []error
 
 	for i := range due {
-		if err := c.fire(ctx, due[i], set); err != nil {
+		err := c.fire(ctx, due[i], set)
+
+		// A FULL WINDOW IS FULL FOR EVERY ONE: the rest wait for the next pass.
+		if errors.Is(err, alloc.ErrKeepAliveWindowFull) {
+			break
+		}
+
+		if err != nil {
 			errs = append(errs, fmt.Errorf("context %s: %w", due[i].ContextID, err))
 		}
 	}
@@ -177,8 +184,11 @@ func (c *Controller) fire(ctx context.Context, k browser.KeepAlive, set config.K
 	switch {
 	case errors.Is(err, alloc.ErrKeepAliveMoved):
 		return nil
-	case errors.Is(err, alloc.ErrKeepAliveWindowFull), errors.Is(err, alloc.ErrFenced),
-		errors.Is(err, alloc.ErrGoldenRetired):
+	case errors.Is(err, alloc.ErrKeepAliveWindowFull):
+		return err
+	case errors.Is(err, alloc.ErrFenced), errors.Is(err, alloc.ErrGoldenRetired), errors.Is(err, alloc.ErrAdmissionSealed):
+		// A DEPLOYMENT THAT ADMITS NOTHING NOW (sealed for a drain or a retirement) is no
+		// reason to lose the slot either.
 		c.log.Debug("a browser context's keep-alive waits for its next pass", "context", k.ContextID, "error", err)
 
 		return nil
@@ -274,6 +284,11 @@ func (c *Controller) probe(ctx context.Context, s browser.Session, cmp workspace
 		return nil
 	case err != nil:
 		return err
+	case k.Settings != run.Settings:
+		// SET AGAIN SINCE THIS RUN FIRED: its probe would be the new settings' on a session
+		// the old ones started, and its answer would count for neither. It is released
+		// unasked and saves nothing; the new settings' first slot asks.
+		return nil
 	}
 
 	bounded, cancel := context.WithTimeout(ctx, set.ProbeTimeout+probeSlack)

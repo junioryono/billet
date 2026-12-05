@@ -446,7 +446,7 @@ server:
   #     # min_every and max_every bound what an application asks (min_every at least
   #     # 1h); no more than max_per_window keep-alive sessions start in any window,
   #     # deployment-wide; a keep-alive's session lives at most lifetime and its probe
-  #     # takes at most probe_timeout (1s to 2m).
+  #     # takes at most probe_timeout (10s to 2m); a window is at most 24h.
   #     keep_alive:
   #       min_every: 6h
   #       max_every: 720h

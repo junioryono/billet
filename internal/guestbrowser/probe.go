@@ -90,7 +90,9 @@ const (
 	MaxProbeSelector = 1024
 	// MaxProbeWithin is the longest a probe may take, and MinProbeWithin the shortest.
 	MaxProbeWithin = 2 * time.Minute
-	MinProbeWithin = time.Second
+	// MinProbeWithin leaves a probe room to open its page, load it and see one answer
+	// settle (probeSettle): a probe given less could only ever answer unknown.
+	MinProbeWithin = 10 * time.Second
 	probePoll      = 250 * time.Millisecond
 	// probeSettle is how long one answer must hold, reading after reading, before it is
 	// given: a page that renders a sign-in link before its script finds the account, or an
@@ -235,6 +237,39 @@ func runProbe(ctx context.Context, c cdpCaller, sessionFor func(context.Context,
 	return pollProbe(ctx, c, session, script)
 }
 
+// probeWorld is the name of the isolated world a probe reads its page from.
+const probeWorld = "billet-probe"
+
+// readIsolated evaluates script in a world of its own on the page's main frame: it shares
+// the page's DOM and none of its script's globals, so nothing the page runs (its own code,
+// or a third party's it loads) can redefine document.querySelector, or anything the
+// script calls, to answer a sign-in the page does not show. A world is made for each
+// reading, since a navigation destroys the last.
+func readIsolated(ctx context.Context, c cdpCaller, session, script string, out any) error {
+	var tree struct {
+		FrameTree struct {
+			Frame struct {
+				ID string `json:"id"`
+			} `json:"frame"`
+		} `json:"frameTree"`
+	}
+
+	if err := c.Call(ctx, session, "Page.getFrameTree", nil, &tree); err != nil || tree.FrameTree.Frame.ID == "" {
+		return errors.New("guestbrowser: the probe's page has no frame to read")
+	}
+
+	var world struct {
+		ExecutionContextID int64 `json:"executionContextId"`
+	}
+
+	if err := c.Call(ctx, session, "Page.createIsolatedWorld", map[string]any{"frameId": tree.FrameTree.Frame.ID,
+		"worldName": probeWorld, "grantUniveralAccess": false}, &world); err != nil || world.ExecutionContextID == 0 {
+		return errors.New("guestbrowser: the probe's world could not be made")
+	}
+
+	return evaluateIn(ctx, c, session, world.ExecutionContextID, script, out)
+}
+
 // pollProbe reads the page in session until an answer has held for probeSettle, or ctx
 // ends. A sign-in or a sign-out is given only once every reading across probeSettle said
 // it; one still settling when ctx ends is not_loaded, never the answer it was settling on.
@@ -250,8 +285,11 @@ func pollProbe(ctx context.Context, c cdpCaller, session, script string) ProbeAn
 		var r probeReading
 
 		// A READING THAT FAILED (a navigation tore the page's context down between two
-		// readings) decides nothing: the next one is taken, and an answer settling holds.
-		if err := evaluate(ctx, c, session, script, &r); err == nil {
+		// readings) decides nothing, and an answer settling starts again: two readings either
+		// side of a navigation are not one page that held still.
+		if err := readIsolated(ctx, c, session, script, &r); err != nil {
+			held = ""
+		} else {
 			reading := ProbeResult("")
 
 			switch {

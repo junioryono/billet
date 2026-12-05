@@ -580,44 +580,106 @@ func TestASlotWithNothingToKeepIsSkippedAndADeletionEndsTheKeepAlive(t *testing.
 	}
 }
 
-// A RUN OF SETTINGS SINCE REPLACED TELLS THE KEEP-ALIVE NOTHING: an application that fixed
-// its selectors is not paused by the old ones' invalid_selector, nor told a sign-out its
-// old URL found; the run keeps its own answer.
+// A RUN OF SETTINGS SINCE REPLACED TELLS THE KEEP-ALIVE NOTHING: an application that set
+// its keep-alive again is not paused by the old settings' invalid_selector, nor told a
+// sign-out they found, and nor is one that cleared it and set it anew; each run keeps its
+// own answer. Each case on a context of its own, so no answer is held back by another's.
 func TestARunOfOlderSettingsChangesNothingOfTheNewer(t *testing.T) {
+	f := newKeepAliveFixture(t)
+
+	for _, tc := range []struct {
+		name   string
+		signIn browser.SignIn
+		reason browser.RunReason
+		clear  bool
+	}{
+		{"set again, then invalid_selector", browser.SignInUnknown, browser.RunInvalidSelector, false},
+		{"set again, then signed_out", browser.SignInSignedOut, "", false},
+		{"cleared and set anew, then invalid_selector", browser.SignInUnknown, browser.RunInvalidSelector, true},
+		{"cleared and set anew, then signed_out", browser.SignInSignedOut, "", true},
+	} {
+		c := f.readyContext(t, "user-"+strings.ReplaceAll(tc.name, " ", "-"))
+		k := f.set(t, c)
+
+		_, run, err := f.a.FireKeepAlive(t.Context(), f.fireOf(t, k, time.Hour, 100))
+		if err != nil {
+			t.Fatalf("%s: FireKeepAlive: %v", tc.name, err)
+		}
+
+		if tc.clear {
+			if err := f.a.ClearKeepAlive(t.Context(), f.app.ID, c.ID); err != nil {
+				t.Fatalf("%s: ClearKeepAlive: %v", tc.name, err)
+			}
+		}
+
+		if set := f.set(t, c); set.Settings == k.Settings || set.Settings == "" {
+			t.Fatalf("%s: setting it again kept its settings %q", tc.name, set.Settings)
+		}
+
+		raised, err := f.a.RecordKeepAliveProbe(t.Context(), run.ID, tc.signIn, tc.reason)
+		if err != nil || raised {
+			t.Fatalf("%s: RecordKeepAliveProbe = %t, %v", tc.name, raised, err)
+		}
+
+		if got := keepAliveOf(t, f, c.ID); got.Paused != "" || got.Attempts != 0 || got.SignIn != "" ||
+			!got.NeedsSignInAt.IsZero() {
+			t.Errorf("%s: an older run's answer moved the keep-alive set since: %+v", tc.name, got)
+		}
+
+		if got, err := f.a.KeepAliveRun(t.Context(), run.ID); err != nil || got.Answer != tc.signIn ||
+			got.Settings != k.Settings {
+			t.Errorf("%s: the older run reads %+v, %v; want its own answer under its own settings", tc.name, got, err)
+		}
+	}
+
+	for _, e := range eventsOf(t, f.a, f.app.ID) {
+		if e.Type == appevent.ContextNeedsSignIn {
+			t.Errorf("an older run's sign-out was told: %v", e.Data)
+		}
+	}
+}
+
+// A PROBE CHANGED FORGETS WHAT THE OLD ONE FOUND: a sign-out its old selectors found no
+// longer holds its slots awaiting a sign-in, so the corrected probe runs on the version it
+// was found on; a keep-alive set again with the same probe keeps it.
+func TestAChangedProbeForgetsWhatTheOldOneFound(t *testing.T) {
 	f := newKeepAliveFixture(t)
 	c := f.readyContext(t, "user-1")
 	k := f.set(t, c)
 
-	if k.Generation != 1 {
-		t.Fatalf("a keep-alive set once is of generation %d, want 1", k.Generation)
-	}
-
-	_, first, err := f.a.FireKeepAlive(t.Context(), f.fireOf(t, k, time.Hour, 10))
+	s, run, err := f.a.FireKeepAlive(t.Context(), f.fireOf(t, k, time.Hour, 100))
 	if err != nil {
 		t.Fatalf("FireKeepAlive: %v", err)
 	}
 
-	if set := f.set(t, c); set.Generation != 2 {
-		t.Fatalf("a keep-alive set again is of generation %d, want 2", set.Generation)
+	if _, err := f.a.RecordKeepAliveProbe(t.Context(), run.ID, browser.SignInSignedOut, ""); err != nil {
+		t.Fatalf("RecordKeepAliveProbe: %v", err)
 	}
 
-	for _, answer := range []struct {
-		signIn browser.SignIn
-		reason browser.RunReason
-	}{{browser.SignInUnknown, browser.RunInvalidSelector}, {browser.SignInSignedOut, ""}} {
-		raised, err := f.a.RecordKeepAliveProbe(t.Context(), first.ID, answer.signIn, answer.reason)
-		if err != nil || raised {
-			t.Fatalf("RecordKeepAliveProbe(%s) = %t, %v", answer.signIn, raised, err)
-		}
+	launchedAndRunning(t, f.a, s.ComputeID, computeEpoch(t, f.a, s.ComputeID))
+	endedSession(t, f.a, sessionOf(t, f.a, s.ID))
+
+	// THE SAME PROBE SET AGAIN keeps the sign-out it found.
+	if got := f.set(t, c); got.SignIn != browser.SignInSignedOut || got.NeedsSignInAt.IsZero() {
+		t.Fatalf("the same probe set again forgot its sign-out: %+v", got)
 	}
 
-	if got := keepAliveOf(t, f, c.ID); got.Paused != "" || got.Attempts != 0 || got.SignIn != "" ||
-		!got.NeedsSignInAt.IsZero() {
-		t.Errorf("an older run's answer moved the keep-alive set since: %+v", got)
+	f.clock.advance(time.Minute)
+
+	changed, err := f.a.SetKeepAlive(t.Context(), KeepAliveSet{ApplicationID: f.app.ID, ContextID: c.ID,
+		Every: 6 * time.Hour, Probe: browser.KeepAliveProbe{URL: "https://example.com/account",
+			SignedIn: "#account", SignedOut: "form#login-form"}, NextAt: f.clock.Now(), By: "application"})
+	if err != nil {
+		t.Fatalf("SetKeepAlive: %v", err)
 	}
 
-	if run, err := f.a.KeepAliveRun(t.Context(), first.ID); err != nil || run.Reason != browser.RunInvalidSelector ||
-		run.Generation != 1 {
-		t.Errorf("the older run reads %+v, %v; want its own first answer under generation 1", run, err)
+	if changed.SignIn != "" || changed.SignOutVersion != "" || !changed.NeedsSignInAt.IsZero() ||
+		!changed.ProbedAt.IsZero() {
+		t.Fatalf("a changed probe kept what the old one found: %+v", changed)
+	}
+
+	// ITS NEXT SLOT RUNS on the version the old probe found signed out.
+	if _, _, err := f.a.FireKeepAlive(t.Context(), f.fireOf(t, changed, time.Hour, 100)); err != nil {
+		t.Errorf("the corrected probe's slot = %v, want it fired", err)
 	}
 }

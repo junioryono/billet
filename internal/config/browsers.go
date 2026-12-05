@@ -327,6 +327,12 @@ const (
 	// MaxBrowserProbeTimeout is the longest a probe may take, the engine's own bound
 	// (guestbrowser.MaxProbeWithin, held equal by a test).
 	MaxBrowserProbeTimeout = 2 * time.Minute
+	// MinBrowserProbeTimeout is the shortest, the engine's own (guestbrowser.MinProbeWithin,
+	// held equal by a test): a probe given less could only answer unknown.
+	MinBrowserProbeTimeout = 10 * time.Second
+	// MaxKeepAliveWindow is the longest window: a window's starts are counted from runs the
+	// ledger keeps for 30 days.
+	MaxKeepAliveWindow = 24 * time.Hour
 )
 
 // KeepAliveSettings are a keep-alive's settings in force, the defaults filled.
@@ -503,17 +509,17 @@ func validateKeepAlive(k *BrowserKeepAliveConfig, start time.Duration) []error {
 		errs = append(errs, fmt.Errorf("%smax_every %s is under min_every %s", where, s.MaxEvery, s.MinEvery))
 	}
 
-	if s.Window < time.Minute {
-		errs = append(errs, fmt.Errorf("%swindow %s is under a minute", where, s.Window))
+	if s.Window < time.Minute || s.Window > MaxKeepAliveWindow {
+		errs = append(errs, fmt.Errorf("%swindow %s is not a minute to %s", where, s.Window, MaxKeepAliveWindow))
 	}
 
 	if k.MaxPerWindow < 0 || s.MaxPerWindow > 100_000 {
 		errs = append(errs, fmt.Errorf("%smax_per_window %d is not 1 to 100000", where, k.MaxPerWindow))
 	}
 
-	if s.ProbeTimeout < time.Second || s.ProbeTimeout > MaxBrowserProbeTimeout {
-		errs = append(errs, fmt.Errorf("%sprobe_timeout %s is not 1s to %s", where, s.ProbeTimeout,
-			MaxBrowserProbeTimeout))
+	if s.ProbeTimeout < MinBrowserProbeTimeout || s.ProbeTimeout > MaxBrowserProbeTimeout {
+		errs = append(errs, fmt.Errorf("%sprobe_timeout %s is not %s to %s", where, s.ProbeTimeout,
+			MinBrowserProbeTimeout, MaxBrowserProbeTimeout))
 	}
 
 	// A SESSION LIVES LONG ENOUGH TO START AND BE PROBED, and no longer than an hour: its

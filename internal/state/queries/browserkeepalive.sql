@@ -2,24 +2,41 @@
 -- answered (migration 122, #1032).
 
 -- name: UpsertBrowserKeepAlive :exec
--- Set a context's keep-alive: its interval, its probe and its next slot, clearing a pause
--- and the count of unknowns; what the last probe answered is kept.
+-- Set a context's keep-alive: its interval, its probe, its next slot and the id of these
+-- settings, clearing a pause and the count of unknowns. What the last probe answered is kept
+-- while the probe is the same one, and forgotten when the page or a selector changed, since
+-- the new probe has found nothing yet.
 INSERT INTO browser_keepalive_schedules
-   (context_id, application_id, every_s, probe_url, probe_signed_in, probe_signed_out, next_at,
+   (context_id, application_id, every_s, probe_url, probe_signed_in, probe_signed_out, next_at, settings,
     created_at, created_by, updated_at)
 VALUES (@context_id, @application_id, @every_s, @probe_url, @probe_signed_in, @probe_signed_out,
-        @next_at, @at, @by, @at)
+        @next_at, @settings, @at, @by, @at)
 ON CONFLICT (context_id) DO UPDATE
    SET every_s = excluded.every_s, probe_url = excluded.probe_url,
        probe_signed_in = excluded.probe_signed_in, probe_signed_out = excluded.probe_signed_out,
        next_at = excluded.next_at, attempts = 0, paused_reason = '', updated_at = excluded.updated_at,
-       epoch = browser_keepalive_schedules.epoch + 1,
-       generation = browser_keepalive_schedules.generation + 1;
+       settings = excluded.settings, epoch = browser_keepalive_schedules.epoch + 1,
+       sign_in = CASE WHEN browser_keepalive_schedules.probe_url <> excluded.probe_url
+                       OR browser_keepalive_schedules.probe_signed_in <> excluded.probe_signed_in
+                       OR browser_keepalive_schedules.probe_signed_out <> excluded.probe_signed_out
+                      THEN '' ELSE browser_keepalive_schedules.sign_in END,
+       probed_at = CASE WHEN browser_keepalive_schedules.probe_url <> excluded.probe_url
+                         OR browser_keepalive_schedules.probe_signed_in <> excluded.probe_signed_in
+                         OR browser_keepalive_schedules.probe_signed_out <> excluded.probe_signed_out
+                        THEN '' ELSE browser_keepalive_schedules.probed_at END,
+       sign_out_version = CASE WHEN browser_keepalive_schedules.probe_url <> excluded.probe_url
+                                OR browser_keepalive_schedules.probe_signed_in <> excluded.probe_signed_in
+                                OR browser_keepalive_schedules.probe_signed_out <> excluded.probe_signed_out
+                               THEN '' ELSE browser_keepalive_schedules.sign_out_version END,
+       needs_sign_in_at = CASE WHEN browser_keepalive_schedules.probe_url <> excluded.probe_url
+                                OR browser_keepalive_schedules.probe_signed_in <> excluded.probe_signed_in
+                                OR browser_keepalive_schedules.probe_signed_out <> excluded.probe_signed_out
+                               THEN '' ELSE browser_keepalive_schedules.needs_sign_in_at END;
 
 -- name: ReadBrowserKeepAlive :one
 SELECT context_id, application_id, every_s, probe_url, probe_signed_in, probe_signed_out, next_at,
        attempts, paused_reason, sign_in, probed_at, sign_out_version, needs_sign_in_at, epoch,
-       generation, created_at, created_by, updated_at
+       settings, created_at, created_by, updated_at
   FROM browser_keepalive_schedules WHERE context_id = @context_id;
 
 -- name: ListDueBrowserKeepAlives :many
@@ -27,7 +44,7 @@ SELECT context_id, application_id, every_s, probe_url, probe_signed_in, probe_si
 -- fires.
 SELECT context_id, application_id, every_s, probe_url, probe_signed_in, probe_signed_out, next_at,
        attempts, paused_reason, sign_in, probed_at, sign_out_version, needs_sign_in_at, epoch,
-       generation, created_at, created_by, updated_at
+       settings, created_at, created_by, updated_at
   FROM browser_keepalive_schedules
  WHERE paused_reason = '' AND next_at <= @now
  ORDER BY next_at, context_id
@@ -49,18 +66,25 @@ DELETE FROM browser_keepalive_schedules WHERE application_id = @application_id;
 
 -- name: InsertBrowserKeepAliveRun :exec
 INSERT INTO browser_keepalive_runs
-   (id, context_id, application_id, slot, generation, session_id, answer, reason, created_at, ended_at)
-VALUES (@id, @context_id, @application_id, @slot, @generation, @session_id, @answer, @reason, @created_at,
+   (id, context_id, application_id, slot, settings, session_id, answer, reason, created_at, ended_at)
+VALUES (@id, @context_id, @application_id, @slot, @settings, @session_id, @answer, @reason, @created_at,
         @ended_at);
 
 -- name: ReadBrowserKeepAliveRun :one
-SELECT id, context_id, application_id, slot, generation, session_id, answer, reason, created_at, ended_at
+SELECT id, context_id, application_id, slot, settings, session_id, answer, reason, created_at, ended_at
   FROM browser_keepalive_runs WHERE id = @id;
 
 -- name: LatestBrowserKeepAliveRun :one
 -- A context's newest run, which its view shows.
-SELECT id, context_id, application_id, slot, generation, session_id, answer, reason, created_at, ended_at
+SELECT id, context_id, application_id, slot, settings, session_id, answer, reason, created_at, ended_at
   FROM browser_keepalive_runs WHERE context_id = @context_id
+ ORDER BY created_at DESC, id DESC
+ LIMIT 1;
+
+-- name: LatestBrowserKeepAliveSessionRun :one
+-- A context's newest run that started a session: the one whose answer speaks for its
+-- keep-alive now.
+SELECT id FROM browser_keepalive_runs WHERE context_id = @context_id AND session_id <> ''
  ORDER BY created_at DESC, id DESC
  LIMIT 1;
 

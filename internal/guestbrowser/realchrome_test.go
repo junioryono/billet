@@ -1373,8 +1373,8 @@ func TestRealChromeProbesASignIn(t *testing.T) {
 		want           ProbeAnswer
 	}{
 		{"/probe/account", "#account", 10 * time.Second, ProbeAnswer{Result: ProbeSignedOut}},
-		{"/probe/both", "#account", 3 * time.Second, ProbeAnswer{Result: ProbeUnknown, Reason: ProbeBoth}},
-		{"/probe/neither", "#account", 3 * time.Second, ProbeAnswer{Result: ProbeUnknown, Reason: ProbeNeither}},
+		{"/probe/both", "#account", 10 * time.Second, ProbeAnswer{Result: ProbeUnknown, Reason: ProbeBoth}},
+		{"/probe/neither", "#account", 10 * time.Second, ProbeAnswer{Result: ProbeUnknown, Reason: ProbeNeither}},
 		{"/probe/account", "div[", 10 * time.Second, ProbeAnswer{Result: ProbeUnknown,
 			Reason: ProbeInvalidSelector}},
 	} {
@@ -1393,7 +1393,7 @@ func TestRealChromeProbesASignIn(t *testing.T) {
 
 	// A PAGE THAT NEVER LOADS: a port nothing listens on.
 	answer, err := r.Probe(t.Context(), started.Launch, Probe{URL: "http://127.0.0.1:9/", SignedIn: "#account",
-		SignedOut: "form", Within: 5 * time.Second})
+		SignedOut: "form", Within: 10 * time.Second})
 	if err != nil || answer.Result != ProbeUnknown ||
 		(answer.Reason != ProbeNavigationFailed && answer.Reason != ProbeNotLoaded) {
 		t.Errorf("the probe of a page that never loads answered %+v, %v", answer, err)

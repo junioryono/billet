@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/junioryono/billet/internal/config"
+	"github.com/junioryono/billet/internal/guestbrowser"
 	"github.com/junioryono/billet/internal/nodeapi"
 )
 
@@ -201,5 +202,16 @@ func TestAProbeIsGivenNoMoreThanTheTimeLeftWhenItIsTaken(t *testing.T) {
 
 	if res := <-answered; res.OK || !strings.Contains(res.Error, "bound passed") {
 		t.Fatalf("a probe past its bound answered %+v, want not delivered", res)
+	}
+}
+
+// THE WIRE'S LEAST BOUND ON A PROBE IS THE ENGINE'S: a node gives a probe left with less no
+// run, and the engine refuses one given less, so the two say the same.
+func TestTheWiresLeastProbeIsTheEngines(t *testing.T) {
+	t.Parallel()
+
+	if nodeapi.MinBrowserProbeWithin != guestbrowser.MinProbeWithin.Milliseconds() {
+		t.Errorf("the wire's least probe is %d ms, the engine's %s", nodeapi.MinBrowserProbeWithin,
+			guestbrowser.MinProbeWithin)
 	}
 }

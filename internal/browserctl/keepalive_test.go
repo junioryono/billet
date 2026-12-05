@@ -116,6 +116,13 @@ func (h *contextHarness) runSlot(t *testing.T) browser.Session {
 func (h *contextHarness) needsSignIn(t *testing.T) int {
 	t.Helper()
 
+	return h.eventsOfType(t, appevent.ContextNeedsSignIn)
+}
+
+// eventsOfType is how many events of kind the application's log holds.
+func (h *contextHarness) eventsOfType(t *testing.T, kind appevent.Type) int {
+	t.Helper()
+
 	logged, err := h.a.ApplicationEventsAfter(t.Context(), h.app.ID, 0, 1000)
 	if err != nil {
 		t.Fatalf("ApplicationEventsAfter: %v", err)
@@ -124,7 +131,7 @@ func (h *contextHarness) needsSignIn(t *testing.T) int {
 	n := 0
 
 	for _, e := range logged {
-		if e.Type == appevent.ContextNeedsSignIn {
+		if e.Type == kind {
 			n++
 		}
 	}
@@ -191,6 +198,13 @@ func TestAKeepAliveNeverSavesASignOutAndSaysItOnce(t *testing.T) {
 
 	if n := h.needsSignIn(t); n != 1 {
 		t.Fatalf("a sign-out told context.needs_sign_in %d times, want once", n)
+	}
+
+	// A SAVE DECLINED IS NO SAVE LOST: the session does not say it lost one, and nothing
+	// is told failed.
+	if s.SaveLost() || h.eventsOfType(t, appevent.ContextSaveFailed) != 0 {
+		t.Errorf("a declined save reads lost (%t), or was told failed %d times", s.SaveLost(),
+			h.eventsOfType(t, appevent.ContextSaveFailed))
 	}
 
 	k, _ := h.keepAlive(t)
@@ -339,6 +353,7 @@ func TestTheProbeTimeoutsBoundIsTheEngines(t *testing.T) {
 	t.Parallel()
 
 	if config.MaxBrowserProbeTimeout != guestbrowser.MaxProbeWithin ||
+		config.MinBrowserProbeTimeout != guestbrowser.MinProbeWithin ||
 		config.DefaultKeepAliveProbeTimeout < guestbrowser.MinProbeWithin {
 		t.Errorf("the configuration bounds a probe at %s (default %s), the engine at %s to %s",
 			config.MaxBrowserProbeTimeout, config.DefaultKeepAliveProbeTimeout, guestbrowser.MinProbeWithin,
