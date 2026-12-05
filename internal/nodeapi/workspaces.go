@@ -16,6 +16,7 @@ import (
 
 	"github.com/junioryono/billet/internal/config"
 	"github.com/junioryono/billet/internal/goldenspec"
+	"github.com/junioryono/billet/internal/lease"
 	"github.com/junioryono/billet/internal/workspacesecret"
 )
 
@@ -1335,6 +1336,38 @@ type GoldenApplication struct {
 	Digest       string `json:"digest"`
 	Repository   string `json:"repository"`
 	RepositoryID int64  `json:"repository_id"`
+	// BuildHosts, from VersionBuildRegistries and on a golden_build of a declaration naming
+	// build.registries alone, is everything the build reaches by its declaration as the control
+	// plane held it to its configured network when it launched it (#1513): its build.egress, then
+	// each registry's host no entry of it covers, each an exact name. Its node compiles this list
+	// rather than expand the registries by its own billet's, so a node from another release
+	// reaches nothing the plane did not check. Never empty where it is carried: a registry's
+	// hosts are listed or covered by an entry of build.egress.
+	BuildHosts []string `json:"build_hosts,omitempty"`
+}
+
+// Wire is the oldest wire a command carrying a is sent at: an application's build's, and for a
+// declaration naming build.registries the wire that reads them (#1513), which an older node
+// refuses unread. A declaration that does not read is held to the newer, since no reader of
+// either wire builds it.
+func (a GoldenApplication) Wire() int {
+	if _, err := goldenspec.Decode([]byte(a.Declaration)); err != nil || a.NamesRegistries() {
+		return VersionBuildRegistries
+	}
+
+	return VersionApplicationStarts
+}
+
+// NamesRegistries reports whether a reaches build.registries' hosts: its declaration, read,
+// names one, or it carries the reach a build naming one is launched with.
+func (a GoldenApplication) NamesRegistries() bool {
+	if len(a.BuildHosts) > 0 {
+		return true
+	}
+
+	spec, err := goldenspec.Decode([]byte(a.Declaration))
+
+	return err == nil && len(spec.Build.Registries) > 0
 }
 
 var (
@@ -1354,8 +1387,37 @@ func (a GoldenApplication) Check() error {
 		return errors.New("a golden's application names no repository")
 	}
 
-	if _, err := goldenspec.Decode([]byte(a.Declaration)); err != nil {
+	spec, err := goldenspec.Decode([]byte(a.Declaration))
+	if err != nil {
 		return fmt.Errorf("a golden's application: %w", err)
+	}
+
+	if len(a.BuildHosts) == 0 {
+		return nil
+	}
+
+	if len(spec.Build.Registries) == 0 {
+		return errors.New("a golden's application carries what its build reaches, and its declaration names no " +
+			"registry")
+	}
+
+	if len(a.BuildHosts) > config.MaxEgressEntries {
+		return fmt.Errorf("a golden's application reaches %d hosts, past the %d a build may", len(a.BuildHosts),
+			config.MaxEgressEntries)
+	}
+
+	// ITS DECLARATION'S OWN LIST FIRST, AS WRITTEN; then registries' hosts, each one exact name
+	// and none twice. Nothing of a host is quoted: a refusal is logged.
+	n := len(spec.Build.Egress)
+	if len(a.BuildHosts) < n || !slices.Equal(a.BuildHosts[:n], spec.Build.Egress) {
+		return errors.New("a golden's application reaches what its declaration's build.egress does not begin")
+	}
+
+	for i, h := range a.BuildHosts[n:] {
+		e, err := config.ParseEgressEntry(h)
+		if err != nil || e.Wildcard || e.Prefix.IsValid() || e.Name != h || slices.Contains(a.BuildHosts[:n+i], h) {
+			return errors.New("a golden's application reaches a registry's host that is no one exact name, or one twice")
+		}
 	}
 
 	return nil
@@ -1414,7 +1476,19 @@ type GoldenHold struct {
 	// Tokens is every token the build's jail recorded before it was pushed to the guest,
 	// whether or not the guest took it: what a capture must clear.
 	Tokens []PushedToken `json:"tokens,omitempty"`
+	// Refused, from VersionBuildRegistries, is what an unfit build's resolver refused its
+	// guest (#1513), read from its node's own record of the guest, a registry's host first,
+	// at most MaxHoldRefused. THE GUEST CHOSE EVERY NAME by asking for it, so each is held to
+	// the bytes a resolver keeps (lease.ValidEgressName) and nothing is decided from it.
+	// RefusedIncomplete says the names are a lower bound: more were refused than are named,
+	// or the record itself was.
+	Refused           []string `json:"refused,omitempty"`
+	RefusedIncomplete bool     `json:"refused_incomplete,omitempty"`
 }
+
+// MaxHoldRefused bounds the names golden_held says an unfit build's resolver refused: enough
+// to name the one a build missed, few enough that a guest asking for noise fills nothing.
+const MaxHoldRefused = 8
 
 // MaxBuildTokens bounds the tokens a golden build's jail records pushed to its guest, and so
 // what golden_held reports and golden_capture clears: a build is handed one, and another
@@ -1505,6 +1579,10 @@ func (h GoldenHold) Check() error {
 		}
 	}
 
+	if h.State != HoldUnfit && (len(h.Refused) > 0 || h.RefusedIncomplete) {
+		return errors.New("a golden build names what its resolver refused, and only an unfit one does")
+	}
+
 	switch h.State {
 	case HoldHeld:
 		if h.Reason != "" {
@@ -1522,6 +1600,17 @@ func (h GoldenHold) Check() error {
 	case HoldUnfit:
 		if !unfitReasons[h.Reason] || h.Commit != "" || h.Digest != "" {
 			return errors.New("an unfit golden build names no reason of the closed set")
+		}
+
+		// NOTHING OF A NAME IS QUOTED: the guest chose it.
+		if len(h.Refused) > MaxHoldRefused {
+			return fmt.Errorf("an unfit golden build names %d refused names, past %d", len(h.Refused), MaxHoldRefused)
+		}
+
+		for i, name := range h.Refused {
+			if !lease.ValidEgressName(name) || slices.Contains(h.Refused[:i], name) {
+				return errors.New("an unfit golden build names a refused name that is not one, or one twice")
+			}
 		}
 	default:
 		// NOTHING OF IT IS QUOTED: a poll that carried the build's token is answered with

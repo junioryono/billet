@@ -111,7 +111,7 @@ func (e JobEgress) validateLists() error {
 	}
 
 	for _, r := range e.RefusedNames {
-		if !validEgressName(r.Name) {
+		if !ValidEgressName(r.Name) {
 			return fmt.Errorf("alloc: an egress report refuses a name that is not one")
 		}
 
@@ -171,7 +171,7 @@ func (e JobEgress) validateNames() error {
 		}
 
 		for _, name := range n.Names {
-			if !validEgressName(name) {
+			if !ValidEgressName(name) {
 				return fmt.Errorf("alloc: address %s carries a name that is not one", n.Addr)
 			}
 		}
@@ -186,9 +186,9 @@ func canonicalAddr(s string) bool {
 	return err == nil && addr.Zone() == "" && addr.String() == s
 }
 
-// validEgressName reports whether a name is one the node's resolver keeps: lower
+// ValidEgressName reports whether a name is one the node's resolver keeps: lower
 // case letters, digits, a hyphen, an underscore and dots.
-func validEgressName(name string) bool {
+func ValidEgressName(name string) bool {
 	if name == "" || len(name) > maxEgressName {
 		return false
 	}

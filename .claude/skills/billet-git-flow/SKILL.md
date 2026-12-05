@@ -66,6 +66,7 @@ Details that each cost a debugging session to learn:
 - **Pass the model and reasoning effort explicitly.** Never rely on `~/.codex/config.toml` defaults; they vary per machine. `gpt-6-astra` needs Codex CLI 0.153 or newer: 0.145.0 answers it with a 400, "requires a newer version of Codex", before reading anything, so an old CLI is upgraded (`npm install -g @openai/codex@latest`) rather than pointed at an older model.
 - **State the design intent in the prompt.** A reviewer that does not know the App key must never be overwritten cannot tell you that it can be.
 - **Write output to a deterministic path** keyed to the topic, so a fresh shell can re-derive it after the notification.
+- **When Codex refuses for its usage limit**, Gemini 4 Neon through the Antigravity CLI takes its place, read-only with the diff as a file: [references/review-fallback.md](references/review-fallback.md).
 
 **Validate every finding yourself before acting on it.** Codex grades severity and is not always right — across this project's reviews it was correct on `zfs promote` semantics, the BuildKit trust boundary and Tart's license, and overstated an argument about token validation that did not apply. Open the cited `file:line`, decide Confirmed / False positive, and fix what is confirmed. Say in the PR which findings were accepted and which were rejected, with the reason.
 

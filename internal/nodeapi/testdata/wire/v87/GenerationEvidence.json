@@ -1,0 +1,11 @@
+{
+  "workspace": "GenerationEvidence.workspace",
+  "generation": "GenerationEvidence.generation",
+  "source": "GenerationEvidence.source",
+  "fingerprint": "GenerationEvidence.fingerprint",
+  "record": "GenerationEvidence.record",
+  "state": "GenerationEvidence.state",
+  "memory": "GenerationEvidence.memory",
+  "system_snap": "GenerationEvidence.system_snap",
+  "volume_snap": "GenerationEvidence.volume_snap"
+}

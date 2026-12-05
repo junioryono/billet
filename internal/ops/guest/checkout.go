@@ -103,8 +103,12 @@ func checkoutServe(ctx context.Context, env cli.Env, args []string) error {
 	agent := guestcheckout.SystemdAgent{Systemctl: *systemctl, Unit: *agentUnit, Home: *home, Checkout: *dir,
 		AttemptEnded: settle.attemptEnded, Restart: settle.startAgain, Ending: settle.ending}
 
-	if err := guestcheckout.Serve(ctx, listener, &guestcheckout.Server{Checkout: m, Agent: agent, Log: log},
-		log); err != nil {
+	// AND ITS OWNER STARTS IT AGAIN (#1462), judged at once and carried out the way its other
+	// restarts are, one start of it at a time.
+	starter := newAgentOwner(*systemctl, *agentUnit, env.Stderr)
+
+	if err := guestcheckout.Serve(ctx, listener, &guestcheckout.Server{Checkout: m, Agent: agent, Starter: starter,
+		Log: log}, log); err != nil {
 		return fmt.Errorf("billet guest checkout serve: %w", err)
 	}
 

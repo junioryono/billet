@@ -132,12 +132,15 @@ func aBuildToken() nodeapi.WorkspaceDelivery {
 		Token: nodeapi.NewCredential(buildBearer), ExpiresAt: buildExpiry}
 }
 
-// sameHold compares two answers whole, their recorded tokens included.
+// sameHold compares two answers whole, their recorded tokens and what their resolver refused
+// included.
 func sameHold(a, b nodeapi.GoldenHold) bool {
 	return a.State == b.State && a.Reason == b.Reason && a.Commit == b.Commit && a.Digest == b.Digest &&
-		a.TokenHeld == b.TokenHeld && slices.EqualFunc(a.Tokens, b.Tokens, func(x, y nodeapi.PushedToken) bool {
-		return x.Fingerprint == y.Fingerprint && x.ExpiresAt.Equal(y.ExpiresAt)
-	})
+		a.TokenHeld == b.TokenHeld && slices.Equal(a.Refused, b.Refused) &&
+		a.RefusedIncomplete == b.RefusedIncomplete &&
+		slices.EqualFunc(a.Tokens, b.Tokens, func(x, y nodeapi.PushedToken) bool {
+			return x.Fingerprint == y.Fingerprint && x.ExpiresAt.Equal(y.ExpiresAt)
+		})
 }
 
 // THE TWO BOUNDS ON A BUILD'S RECORDED TOKENS ARE ONE: a backend recording more than the wire
@@ -261,7 +264,10 @@ func TestAGoldenBuildsHoldIsAnsweredAsItsGuestClaims(t *testing.T) {
 			pushErr error
 			want    nodeapi.GoldenHold
 		}{provider.GoldenHold{State: provider.HoldUnfit, Reason: refused}, nil,
-			nodeapi.GoldenHold{State: nodeapi.HoldUnfit, Reason: unfit}}
+			// A RECORD THIS NODE HAS NONE OF (it runs no egress host) is a lower bound where a
+			// refused name could explain the failure, and nothing otherwise.
+			nodeapi.GoldenHold{State: nodeapi.HoldUnfit, Reason: unfit,
+				RefusedIncomplete: unfit == nodeapi.UnfitBuild || unfit == nodeapi.UnfitTimedOut}}
 	}
 
 	for name, c := range cases {
