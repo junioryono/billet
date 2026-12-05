@@ -39,6 +39,9 @@ type checkOptions struct {
 	// maintenanceProbe is the host-upgrade transaction's quiescent probe: it
 	// crosses the maintenance fence and skips every network call.
 	maintenanceProbe bool
+	// showAddress prints a node's own public addresses (#1437), which every other line of the
+	// check counts and never names: on a node at home they are its owner's.
+	showAddress bool
 }
 
 // githubVerdict is what the App verification ESTABLISHED, carried as a value
@@ -125,6 +128,9 @@ func Check(ctx context.Context, env cli.Env, args []string) error {
 			"(what the check opens to run, an App key held in SSM included, is still reached), "+
 			"and do not compare the installed manifest's record, which billet host-upgrade writes "+
 			"only once it commits (local and cluster checks still run)")
+	showAddress := fs.Bool("show-address", false,
+		"also print the public addresses this node refuses to every workspace as its own "+
+			"(node.egress.own_address), which the check otherwise only counts")
 	if err := cli.Parse(fs, args); err != nil {
 		return err
 	}
@@ -133,6 +139,7 @@ func Check(ctx context.Context, env cli.Env, args []string) error {
 		configPath:       *cfgPath,
 		authorize:        *authorize,
 		maintenanceProbe: *maintenanceProbe,
+		showAddress:      *showAddress,
 	})
 
 	return err
@@ -515,6 +522,13 @@ func runCheck(ctx context.Context, env cli.Env, opts checkOptions) (checkReport,
 		printNodeReport := func() {
 			printNodeCache(env, cacheLines)
 			printFinding(env, "mirrors", mirrorLines)
+
+			// THE HOST'S DRIVES, WITH THE REPORT EVERY PATH PRINTS: a node whose identity,
+			// cluster or VMM cannot be reached is when its root pool's drive matters most,
+			// and every return below carries this failure with the cache's (#707).
+			if cfg.Node.Provider.RunsOnHost() {
+				cacheFailure = errors.Join(cacheFailure, checkDriveWear(ctx, env, cfg, isRoot(), hostDriveWearOps))
+			}
 		}
 
 		var bundle *wirecert.Bundle
@@ -538,6 +552,9 @@ func runCheck(ctx context.Context, env cli.Env, opts checkOptions) (checkReport,
 		fmt.Fprintf(env.Stdout, "node     %s at %s via %s -> %s\n", cfg.Node.Name, site,
 			cfg.Node.Provider, strings.Join(cfg.Node.ControlPlanes(), ", "))
 		printNodeReport()
+
+		// THE OWN ADDRESS EVERY WORKSPACE IS REFUSED (#1437), counted and never named unless asked.
+		reportOwnAddress(ctx, env, cfg, opts.showAddress, skipNetworkProbes)
 
 		// WHAT THE NODE WILL OFFER, resolved as the node resolves it at startup, and
 		// refused here for the reason it would be refused there (#755).

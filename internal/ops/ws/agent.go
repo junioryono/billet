@@ -14,7 +14,18 @@ func describeAgent(a apiwire.AgentState) string {
 		return "unknown: " + agentWhyWords(a.Why)
 	}
 
-	words := agentSessionWords(a.Session) + "; " + agentStateWords(a.State)
+	state := agentStateWords(a.State)
+
+	// A RESTARTING AGENT'S FINISHED IS THE ONE THAT ENDED, never the one started again (#1391); and
+	// none is no finish it reported, whatever else it last did.
+	switch {
+	case a.Session == "restarting" && a.State == "finished":
+		state = "the agent that ended had finished responding before it ended"
+	case a.Session == "restarting" && a.State == "none":
+		state = "the agent that ended had not reported finishing"
+	}
+
+	words := agentSessionWords(a) + "; " + state
 
 	if a.Event != "" || a.At != "" {
 		words += " ("
@@ -59,16 +70,49 @@ func agentWhyWords(why string) string {
 	}
 }
 
-func agentSessionWords(session string) string {
-	switch session {
+// agentSessionWords is a's session in words: for an agent its guest's supervisor saw end
+// (#1391), how it ended and what becomes of it.
+func agentSessionWords(a apiwire.AgentState) string {
+	switch a.Session {
 	case "up":
+		if a.Restarts > 0 {
+			return "its session is up (started again " + strconv.Itoa(a.Restarts) + " times in a row after it " +
+				"ended unexpectedly)"
+		}
+
 		return "its session is up"
 	case "down":
 		return "no session of it is running"
 	case "unknown":
 		return "whether its session is up could not be told"
+	case "restarting":
+		return "it " + agentExitWords(a.Exit) + " and is being started again on its conversation (restart " +
+			strconv.Itoa(a.Restarts) + " of 5)"
+	case "exited":
+		words := "it " + agentExitWords(a.Exit) + " and is not started again"
+		if a.Exit == "crashed" || a.Exit == "unknown" {
+			words += " (it was started again " + strconv.Itoa(a.Restarts) + " times in a row)"
+		}
+
+		return words + "; `sudo systemctl restart billet-guest-coding-agent` in its terminal starts it"
 	default:
-		return "its session is " + strconv.Quote(session)
+		return "its session is " + strconv.Quote(a.Session)
+	}
+}
+
+// agentExitWords is how an agent ended, in words.
+func agentExitWords(exit string) string {
+	switch exit {
+	case "deliberate":
+		return "exited by its own choice (its owner's /exit, for one)"
+	case "stopped":
+		return "was stopped"
+	case "crashed":
+		return "ended unexpectedly"
+	case "unknown":
+		return "ended in a way its guest could not tell"
+	default:
+		return "ended (" + strconv.Quote(exit) + ")"
 	}
 }
 

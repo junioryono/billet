@@ -734,6 +734,16 @@ linters:
           allow:
             - $gostd
 
+        # How worn a host's NVMe drives are, from each drive's health log through
+        # smartctl (#707): read by the node's metrics and `billet check`, and a leaf,
+        # the standard library only.
+        drivewear:
+          list-mode: strict
+          files:
+            - "${config-path}/internal/drivewear/**"
+          allow:
+            - $gostd
+
         thinpool:
           list-mode: strict
           files:
@@ -741,6 +751,7 @@ linters:
           allow:
             - $gostd
             - github.com/junioryono/billet/internal/durablefile$
+            - github.com/junioryono/billet/internal/regularfile$
 
         # A Firecracker node's root disks as thin volumes over Ceph origins (ADR-033):
         # the thin pool and the Ceph store's origin calls, composed below the
@@ -752,6 +763,9 @@ linters:
           allow:
             - $gostd
             - github.com/junioryono/billet/internal/config$
+            - github.com/junioryono/billet/internal/durablefile$
+            - github.com/junioryono/billet/internal/psi$
+            - github.com/junioryono/billet/internal/regularfile$
             - github.com/junioryono/billet/internal/store/ceph$
             - github.com/junioryono/billet/internal/thinpool$
 
@@ -1436,6 +1450,23 @@ linters:
           allow:
             - $gostd
             - golang.org/x/sys/unix$
+
+        # AN APPLICATION'S GOLDEN BUILD IN ITS GUEST (#518) is the guest's alone: the
+        # standard library, the declaration's rules and its digest (goldenspec), the clone
+        # and the read of a commit (guestclone), the hold's closed reasons (guesthold), and
+        # durablefile's one ordering for the outcome it records. It opens no ledger and
+        # reaches nothing but through the steps it is handed.
+        guestgolden:
+          list-mode: strict
+          files:
+            - "${config-path}/internal/guestgolden/**"
+            - "!$test"
+          allow:
+            - $gostd
+            - github.com/junioryono/billet/internal/durablefile$
+            - github.com/junioryono/billet/internal/goldenspec$
+            - github.com/junioryono/billet/internal/guestclone$
+            - github.com/junioryono/billet/internal/guesthold$
 
         # AN APPLICATION'S GOLDEN AS ITS REPOSITORY DECLARES IT (#518) is words and rules the
         # plane, the node and the guest each hold a declaration to: the standard library, the

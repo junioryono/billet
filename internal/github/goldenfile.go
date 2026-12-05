@@ -133,7 +133,7 @@ func (w WorkspaceTokens) ReadGoldenFile(ctx context.Context, repository, ref, pa
 	}
 
 	if !there {
-		return file, nil
+		return answered(ctx, file)
 	}
 
 	switch {
@@ -205,6 +205,17 @@ func (w WorkspaceTokens) ReadGoldenFile(ctx context.Context, repository, ref, pa
 	}
 
 	file.Raw, file.Found = raw, true
+
+	return answered(ctx, file)
+}
+
+// answered is file as ReadGoldenFile's answer, or the caller's own error once it gave up: a
+// client may take GitHub's answer before it sees the cancellation, and a read its caller
+// abandoned answers nothing, as one that failed does.
+func answered(ctx context.Context, file GoldenFile) (GoldenFile, error) {
+	if err := ctx.Err(); err != nil {
+		return GoldenFile{}, err
+	}
 
 	return file, nil
 }

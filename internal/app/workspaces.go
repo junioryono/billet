@@ -177,5 +177,16 @@ func NodeWorkspaceCapability(ctx context.Context, p provider.Provider, log *slog
 		return nil
 	}
 
+	// WHETHER IT REFUSES ITS OWN PUBLIC ADDRESS (#1437), said only by a node that learns one:
+	// one that learns none omits it, so its registration reaches an older plane as before.
+	if refuser, ok := p.(provider.OwnAddressRefuser); ok && c.Runs {
+		switch learns, refuses := refuser.OwnAddress(); {
+		case refuses:
+			c.OwnAddress = nodeapi.OwnAddressRefused
+		case learns:
+			c.OwnAddress = nodeapi.OwnAddressUnlearned
+		}
+	}
+
 	return &c
 }

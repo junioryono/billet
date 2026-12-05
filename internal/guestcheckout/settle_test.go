@@ -256,6 +256,23 @@ func TestASettlesMarkerHoldsUntilItsDeadline(t *testing.T) {
 	if _, held, err := SettledUntil(loop, now); err == nil || held {
 		t.Fatalf("a marker that cannot be looked up held %t (%v), want an error", held, err)
 	}
+
+	// ONE LOOKED UP AND NOT READ is an error too, never a deadline from its writing (#1463): an
+	// old directory at its path would read as lapsed, and each start after it fail.
+	old = now.Add(-time.Hour)
+	unreadable := dir + "/a-directory"
+
+	if err := os.MkdirAll(unreadable+"/inside", 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := os.Chtimes(unreadable, old, old); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, held, err := SettledUntil(unreadable, now); err == nil || held {
+		t.Fatalf("a marker that could not be read held %t (%v), want an error", held, err)
+	}
 }
 
 // A START THAT STARTED NOTHING, since no settle ended the agent, is answered as no agent, so

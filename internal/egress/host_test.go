@@ -265,7 +265,8 @@ func aHost(t *testing.T, f *fakeNft, opts ...Option) *Host {
 
 	h := NewHost(stateDir, slog.Default(), append(opts, WithRunner(f.run),
 		WithGateway(func(string) (netip.Prefix, error) { return netip.MustParsePrefix("127.0.0.1/8"), nil }),
-		WithLocalAddresses(func() ([]netip.Addr, error) { return []netip.Addr{netip.MustParseAddr("10.9.0.5")}, nil }),
+		WithLocalAddresses(func() ([]netip.Prefix, error) { return []netip.Prefix{netip.MustParsePrefix("10.9.0.5/24")}, nil }),
+		WithLinkRoutes(func() ([]netip.Prefix, error) { return nil, nil }),
 		WithConnectionForget(func(mark uint32) error {
 			f.mu.Lock()
 			defer f.mu.Unlock()
@@ -490,8 +491,8 @@ func TestAListedGuestsRulesAreInTheOrderThePolicyNeeds(t *testing.T) {
 	s := attachScript(binding{
 		key: guestKey, iface: guestTap, kind: BridgePort, gateway: netip.MustParsePrefix("172.20.0.1/24"),
 		mark: 0xb1e70007, port: 42751, listed: true, prefixes: []netip.Prefix{netip.MustParsePrefix("203.0.113.0/24")},
-		local: []netip.Addr{
-			netip.MustParseAddr("172.20.0.1"), netip.MustParseAddr("172.20.1.1"), netip.MustParseAddr("10.0.0.5"),
+		local: []netip.Prefix{
+			netip.MustParsePrefix("172.20.0.1/24"), netip.MustParsePrefix("172.20.1.1/24"), netip.MustParsePrefix("10.0.0.5/24"),
 		},
 	})
 
@@ -579,7 +580,7 @@ func TestARoutedGuestIsTheSamePolicyOnAnotherHook(t *testing.T) {
 	s := attachScript(binding{
 		key: guestKey, iface: "veth7", kind: Routed, gateway: netip.MustParsePrefix("172.21.0.1/30"),
 		mark: 0xb1e70007, port: 42751, listed: true,
-		local: []netip.Addr{netip.MustParseAddr("172.21.0.1"), netip.MustParseAddr("10.0.0.5")},
+		local: []netip.Prefix{netip.MustParsePrefix("172.21.0.1/24"), netip.MustParsePrefix("10.0.0.5/24")},
 	})
 
 	for _, want := range []string{
@@ -1054,8 +1055,9 @@ func TestAGuestsConnectionsGoWhenItsResolverDoes(t *testing.T) {
 	h.Prepare(t.Context())
 	h.Reconcile(t.Context(), map[string]bool{guestKey: true})
 
-	if !slices.Equal(f.forgotten, []uint32{0xb1e70009}) {
-		t.Fatalf("forgot %v after a new resolver, want the adopted guest's", f.forgotten)
+	// BEFORE ITS RULES OPEN IT AND AGAIN ONCE THEY ARE IN (#1450), and no other guest's.
+	if !slices.Equal(f.forgotten, []uint32{0xb1e70009, 0xb1e70009}) {
+		t.Fatalf("forgot %v after a new resolver, want the adopted guest's, before and after", f.forgotten)
 	}
 }
 
@@ -1674,8 +1676,12 @@ func TestAGuestWhoseAdoptionFailedIsStillReported(t *testing.T) {
 
 	h.Reconcile(t.Context(), map[string]bool{guestKey: true})
 
-	// ITS REDIRECT NAMES A PORT NOTHING HOLDS, WHICH THE KERNEL CAN GIVE THE NEXT GUEST'S RESOLVER.
-	scriptWith(t, f, "add rule ip billet_egress_nat dns_"+guestKey+" drop")
+	// LOST, CLOSED WHOLE: nothing here can serve it (#1450).
+	if a := h.live[guestKey]; a == nil || !a.lost {
+		t.Fatalf("a list whose adoption failed is not lost: %+v", a)
+	}
+
+	scriptWith(t, f, "add rule bridge billet_egress job_"+guestKey+" drop")
 
 	h.Detach(t.Context(), guestKey)
 
@@ -1717,9 +1723,10 @@ func TestARemovalThatStoppedHalfwayKnowsWhatItWasRemoving(t *testing.T) {
 	}
 }
 
-// A RUNNING GUEST WHOSE FILE CANNOT BE READ AND WHOSE RULES HOLD A LIST SENDS ITS DNS NOWHERE: nothing
-// here can serve it, and the port it names can come to be another guest's resolver.
-func TestAListNobodyCanReadSendsItsDNSNowhere(t *testing.T) {
+// A RUNNING GUEST WHOSE FILE CANNOT BE READ AND WHOSE RULES HOLD A LIST IS CLOSED WHOLE (#1450):
+// nothing here can serve it, and its rules' DNS redirect names a port that can come to be another
+// guest's resolver, which its chain's drop keeps it from before any redirect.
+func TestAListNobodyCanReadIsClosedWhole(t *testing.T) {
 	t.Parallel()
 
 	f := newFakeNft()
@@ -1730,8 +1737,13 @@ func TestAListNobodyCanReadSendsItsDNSNowhere(t *testing.T) {
 	h.Prepare(t.Context())
 	h.Reconcile(t.Context(), map[string]bool{guestKey: true})
 
-	scriptWith(t, f, "flush chain ip billet_egress_nat dns_"+guestKey+"\nadd rule ip billet_egress_nat dns_"+guestKey+" drop")
+	script := scriptWith(t, f, "flush chain bridge billet_egress job_"+guestKey+"\nadd rule bridge billet_egress job_"+
+		guestKey+" drop")
+	if strings.Contains(script, "redirect") {
+		t.Fatalf("a guest nothing can serve was given a resolver:\n%s", script)
+	}
 
+	// ITS DNS CONNECTIONS GO WITH ITS RULES: their translation names a port another resolver can hold.
 	f.mu.Lock()
 	defer f.mu.Unlock()
 
@@ -1769,8 +1781,9 @@ func TestARestoreThatFailsIsTriedAgainAtTheNextRecovery(t *testing.T) {
 		t.Fatalf("a failed restore removed the only record of a running guest's list: %v", err)
 	}
 
-	if h.live[guestKey] != nil {
-		t.Fatal("rules that did not go in are on the books")
+	// LOST, AND OWNED THAT WAY, never served from rules that did not go in (#1450).
+	if a := h.live[guestKey]; a == nil || !a.lost || a.fwd != nil {
+		t.Fatalf("rules that did not go in are served, or the guest is not owned: %+v", a)
 	}
 
 	f.mu.Lock()
@@ -1789,7 +1802,7 @@ func TestARestoreThatFailsIsTriedAgainAtTheNextRecovery(t *testing.T) {
 
 	h.Reconcile(t.Context(), map[string]bool{guestKey: true})
 
-	if h.live[guestKey] == nil {
+	if a := h.live[guestKey]; a == nil || a.lost || a.fwd == nil {
 		t.Fatal("the next recovery did not try again")
 	}
 
@@ -1972,11 +1985,30 @@ func TestRulesThatCouldNotBeReadAreLeftAlone(t *testing.T) {
 	}
 }
 
+// baseChains is what nft lists of the base chains baseScript makes in the table call names: each on
+// its hook, of its type, which is what runs it.
+func baseChains(call string) []string {
+	base := func(name, kind, hook string) string {
+		return `{"chain":{"name":"` + name + `","type":"` + kind + `","hook":"` + hook + `"}}`
+	}
+
+	switch {
+	case strings.Contains(call, "inet billet_egress_routed"):
+		return []string{base("prerouting", "filter", "prerouting"), base("output", "filter", "output"),
+			base("port_l3", "filter", "prerouting")}
+	case strings.Contains(call, "ip billet_egress_nat"):
+		return []string{base("prerouting", "nat", "prerouting"), base("own", "filter", "prerouting")}
+	}
+
+	return []string{base("prerouting", "filter", "prerouting"), base("forward", "filter", "forward"),
+		base("output", "filter", "output")}
+}
+
 // guestRules is what a listed guest's rules are rendered from, on this file's fake host.
 func guestRules(mark uint32) binding {
 	return binding{
 		key: guestKey, iface: guestTap, kind: BridgePort, gateway: netip.MustParsePrefix("127.0.0.1/8"), mark: mark,
-		port: 1, listed: true, local: []netip.Addr{netip.MustParseAddr("10.9.0.5")},
+		port: 1, listed: true, local: []netip.Prefix{netip.MustParsePrefix("10.9.0.5/24")},
 	}
 }
 
@@ -2006,6 +2038,8 @@ func enforcingEntries(call string, mark uint32) []string {
 			verdict("replies", number, "reply_"+guestKey),
 		}
 	}
+
+	entries = append(entries, baseChains(call)...)
 
 	for chain, n := range workspacenet.ScriptRules(baseScript() + attachScript(guestRules(mark))) {
 		if name, ours := strings.CutPrefix(chain, table); ours {
@@ -2067,6 +2101,8 @@ func TestEveryPartOfAListsEnforcementIsLookedFor(t *testing.T) {
 		`"chain":"job_` + guestKey, `"chain":"deny_` + guestKey, `"chain":"fwd_` + guestKey, `"chain":"reply_` + guestKey,
 		`"chain":"dns_` + guestKey, `"chain":"own_` + guestKey, `"name":"guests"`, `"name":"ports"`, `"name":"replies"`,
 		`"name":"jobs"`, `"name":"owners"`, `"name":"bridge_ports"`,
+		// A BASE CHAIN OFF ITS HOOK, OR OF ANOTHER TYPE, RUNS NOTHING (#1450).
+		`"hook":"prerouting"`, `"hook":"forward"`, `"hook":"output"`, `"type":"nat"`,
 	} {
 		if holds(func(entries []string) []string {
 			return slices.DeleteFunc(entries, func(e string) bool { return strings.Contains(e, part) })
@@ -2230,26 +2266,39 @@ func TestAnAdoptionOnAHostThatIsNotReadyPutsBackTheBaseChains(t *testing.T) {
 	}
 }
 
-// A GUEST NOTHING CAN SERVE AND NO MARK CAN NAME IS CLOSED: its chain marks DNS with a mark no redirect
-// now names, and that would reach the host's resolver.
+// AN OPEN ROUTED GUEST NOTHING CAN SERVE AND NO MARK CAN NAME IS CLOSED: its chain marks DNS with a mark
+// no redirect now names, and that would reach the host's resolver.
 func TestAQuarantineWithNoMarkClosesTheGuestsChain(t *testing.T) {
 	t.Parallel()
 
+	const veth = "bw-3"
+
 	f := newFakeNft()
-	f.denyHeld = true
-	f.guests = `{"nftables":[{"map":{"elem":[["` + guestTap + `",{"jump":{"target":"job_` + guestKey + `"}}]]}}]}`
+	f.routedGuests = `{"nftables":[{"map":{"elem":[["` + veth + `",{"jump":{"target":"job_` + guestKey + `"}}]]}}]}`
 
 	h := aHost(t, f)
+
+	if err := os.MkdirAll(h.stateDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	// ITS UPSTREAM NAMES NO ADDRESS, so its adoption fails.
+	data := `{"schema":2,"key":"` + guestKey + `","interface":"` + veth + `","kind":"routed","network":"` + veth +
+		`","listed":false,"gateway":"10.236.0.1/30","upstream":"nonsense"}`
+	if err := os.WriteFile(filepath.Join(h.stateDir, guestKey+recordSuffix), []byte(data), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
 	h.Prepare(t.Context())
 	h.Reconcile(t.Context(), map[string]bool{guestKey: true})
 
-	script := scriptWith(t, f, "add rule ip billet_egress_nat dns_"+guestKey+" drop")
-	if !strings.Contains(script, "add rule bridge billet_egress job_"+guestKey+" drop") {
-		t.Fatalf("its chain goes on marking DNS with a mark nothing redirects:\n%s", script)
+	if a := h.foundOnStart[guestKey]; a == nil || a.lost {
+		t.Fatalf("an open routed guest whose adoption failed is not quarantined as found: %+v", a)
 	}
 
-	if strings.Contains(script, "{ 0x0 ") {
-		t.Fatalf("rules keyed on no mark:\n%s", script)
+	script := scriptWith(t, f, "add rule inet billet_egress_routed job_"+guestKey+" drop")
+	if !strings.Contains(script, "add rule ip billet_egress_nat dns_"+guestKey+" drop") || strings.Contains(script, "{ 0x0 ") {
+		t.Fatalf("its quarantine has no drop beside it, or keys rules on no mark:\n%s", script)
 	}
 }
 
@@ -2286,19 +2335,20 @@ func TestARestoreDoesNotForgetAnotherGuestsConnections(t *testing.T) {
 	}
 }
 
-// A QUARANTINE COVERS WHAT THE REDIRECT CANNOT: a connection the guest already holds skips the nat
-// chain, so the owner's chain, which sees every packet, is what stops it.
+// A QUARANTINE COVERS WHAT THE REDIRECT CANNOT: a connection an open routed guest already holds skips
+// the nat chain, so the owner's chain, which sees every packet, is what stops it.
 func TestAQuarantineHoldsWithoutTheTrackerDeleting(t *testing.T) {
 	t.Parallel()
 
 	f := newFakeNft()
-	f.denyHeld = true
-	aFoundGuest(f, 0xb1e70009)
 
 	h := aHost(t, f)
 	h.forget = func(uint32) error { return errors.New("the tracker refused") }
 	h.Prepare(t.Context())
-	h.Reconcile(t.Context(), map[string]bool{guestKey: true})
+
+	// AN OPEN ROUTED GUEST, A BROWSER SESSION, IS THE ONE QUARANTINED: a list nothing serves is lost.
+	h.quarantine(t.Context(), &attached{Attachment: Attachment{Key: guestKey, Interface: "bw-3", Kind: Routed},
+		mark: 0xb1e70009})
 
 	script := scriptWith(t, f, "add rule ip billet_egress_nat own_"+guestKey+" drop")
 	for _, want := range []string{
@@ -2328,56 +2378,27 @@ func TestAGuestWithAnUnreadableListIsClosedOffWhenItsRulesGo(t *testing.T) {
 	f.tableListing = func(string) string { return `{"nftables":[]}` }
 	f.mu.Unlock()
 
+	// THE SECOND SWEEP'S, after its rules went: the first wrote one when it was lost.
+	before := closesWritten(f, bridgeTable, guestTap)
+	secondSweep := len(f.allScripts())
+
 	h.Reconcile(t.Context(), map[string]bool{guestKey: true})
 
-	script := scriptWith(t, f, "add rule bridge billet_egress job_"+guestKey+" drop")
+	if closesWritten(f, bridgeTable, guestTap) <= before {
+		t.Fatal("a lost guest whose drop went was not closed again")
+	}
+
+	// THE DROP AND ITS CUT-OFF, EACH IN A TRANSACTION OF ITS OWN, BOTH OF THE SECOND SWEEP.
+	all := strings.Join(f.allScripts()[secondSweep:], "\n")
 	for _, want := range []string{
-		"add rule ip billet_egress_nat dns_" + guestKey + " drop", "add rule ip billet_egress_nat own_" + guestKey + " drop",
+		"add rule bridge billet_egress job_" + guestKey + " drop",
+		`add element bridge billet_egress guests { "` + guestTap + `" : jump job_` + guestKey + ` }`,
+		"add rule bridge billet_egress fwd_" + guestKey + " drop",
+		`add element bridge billet_egress ports { "` + guestTap + `" : jump fwd_` + guestKey + ` }`,
 		`add element inet billet_egress_routed bridge_ports { "` + guestTap + `" }`, "add table bridge billet_egress",
 	} {
-		if !strings.Contains(script, want) {
-			t.Errorf("closed off without %q:\n%s", want, script)
-		}
-	}
-}
-
-// A CHAIN THAT IS REACHED IS NOT A GUEST KEPT OFF: with the nat table gone its DNS reaches dnsmasq through
-// a job chain that is whole. RULES THAT HOLD ARE LEFT ALONE.
-func TestAGuestKeptOffIsCheckedInEveryPart(t *testing.T) {
-	t.Parallel()
-
-	const mark = uint32(0xb1e70009)
-
-	read := func(call, without string) ruleTable {
-		entries := slices.DeleteFunc(enforcingEntries(call, mark), func(e string) bool {
-			return without != "" && strings.Contains(e, without)
-		})
-
-		table, err := parseRuleTable([]byte(`{"nftables":[` + strings.Join(entries, ",") + `]}`))
-		if err != nil {
-			t.Fatal(err)
-		}
-
-		return table
-	}
-
-	holds := func(without string) bool {
-		held := heldRules{bridge: read("bridge billet_egress", without), routed: read("inet billet_egress_routed", without),
-			nat: read("ip billet_egress_nat", without)}
-
-		return held.keepsOff(guestKey, guestTap, BridgePort, mark)
-	}
-
-	if !holds("") {
-		t.Fatal("whole rules read as not keeping it off")
-	}
-
-	for _, part := range []string{
-		`"name":"jobs"`, `"name":"owners"`, `"chain":"dns_` + guestKey, `"chain":"own_` + guestKey, `"name":"bridge_ports"`,
-		`"chain":"port_l3"`, `"name":"guests"`, `"chain":"job_` + guestKey, `"chain":"deny_` + guestKey,
-	} {
-		if holds(part) {
-			t.Errorf("rules without %s read as keeping it off", part)
+		if !strings.Contains(all, want) {
+			t.Errorf("closed off without %q:\n%s", want, all)
 		}
 	}
 }
@@ -2411,8 +2432,12 @@ func TestAnUnreadableFileBehindNoDenyChainIsKept(t *testing.T) {
 		}
 	}
 
-	// ITS REDIRECT NAMES A PORT NOBODY HOLDS, WHICHEVER IT TURNS OUT TO BE.
-	scriptWith(t, f, "add rule ip billet_egress_nat dns_"+guestKey+" drop")
+	// CLOSED WHOLE, WHICHEVER IT TURNS OUT TO BE (#1450).
+	if a := h.live[guestKey]; a == nil || !a.lost || !a.unknown {
+		t.Fatalf("not lost as unknown: %+v", a)
+	}
+
+	scriptWith(t, f, "add rule bridge billet_egress job_"+guestKey+" drop")
 
 	// STILL ON THE BOOKS, SO ITS RULES COME OFF WHEN IT GOES: left, they refuse the next guest on its tap.
 	h.Detach(t.Context(), guestKey)
@@ -2578,14 +2603,14 @@ func TestADetachAskedAgainChangesNothing(t *testing.T) {
 	h.Prepare(t.Context())
 	h.Reconcile(t.Context(), map[string]bool{guestKey: true})
 
-	if _, held := h.unrestored[guestKey]; !held {
-		t.Fatal("no mark was held for it, so this proves nothing")
+	if a := h.live[guestKey]; a == nil || !a.lost {
+		t.Fatal("it is not lost, so this proves nothing")
 	}
 
 	gone.Store(true)
 	h.Detach(t.Context(), guestKey)
 
-	if _, held := h.unrestored[guestKey]; held {
+	if a := h.live[guestKey]; a != nil {
 		t.Fatal("what was held for it stayed")
 	}
 
@@ -2597,7 +2622,7 @@ func TestADetachAskedAgainChangesNothing(t *testing.T) {
 }
 
 // A REPLACEMENT MARK IS NOT THE GUEST'S UNTIL ITS RULES COMMIT: what is left of them marks DNS with
-// another, and a quarantine under the new one would stop nothing, while the log said it had.
+// another, so a guest whose adoption failed is closed by a drop that needs none (#1450).
 func TestAFailedAdoptionUnderANewMarkClosesTheGuest(t *testing.T) {
 	t.Parallel()
 
@@ -2608,12 +2633,12 @@ func TestAFailedAdoptionUnderANewMarkClosesTheGuest(t *testing.T) {
 	h := aHost(t, f)
 	keepFile(t, h, aGuest(), listed(t, "example.com"))
 	h.Prepare(t.Context())
-	h.locals = func() ([]netip.Addr, error) { return nil, errors.New("no addresses") }
+	h.locals = func() ([]netip.Prefix, error) { return nil, errors.New("no addresses") }
 	h.Reconcile(t.Context(), map[string]bool{guestKey: true})
 
-	script := scriptWith(t, f, "add rule ip billet_egress_nat dns_"+guestKey+" drop")
-	if !strings.Contains(script, "add rule bridge billet_egress job_"+guestKey+" drop") {
-		t.Fatalf("its chain goes on marking DNS with a mark nothing redirects:\n%s", script)
+	script := scriptWith(t, f, "add rule bridge billet_egress job_"+guestKey+" drop")
+	if strings.Contains(script, "add element ip billet_egress_nat") {
+		t.Fatalf("its drop was written under a mark its rules do not carry:\n%s", script)
 	}
 }
 
@@ -3014,7 +3039,7 @@ func TestARoutedGuestsStorageComesAheadOfItsRefusals(t *testing.T) {
 		key: guestKey, iface: "bw-7", kind: Routed, gateway: netip.MustParsePrefix("10.77.0.29/30"),
 		mark: 0xb1e70007, port: 42751, listed: true,
 		storage: []netip.Prefix{netip.MustParsePrefix("192.168.40.0/24")},
-		local:   []netip.Addr{netip.MustParseAddr("10.77.0.29"), netip.MustParseAddr("192.0.2.5")},
+		local:   []netip.Prefix{netip.MustParsePrefix("10.77.0.29/24"), netip.MustParsePrefix("192.0.2.5/24")},
 	}
 
 	s := attachScript(b)

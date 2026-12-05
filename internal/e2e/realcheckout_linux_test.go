@@ -156,7 +156,10 @@ func guestReport(t *testing.T, s *stack, compute string) (guestcheckout.Report, 
 // this branch's billet and agent (the checkout service's unit), and every image, volume,
 // jail and snapshot it makes is named for it and removed.
 func TestRealFirecrackerRemovalIsBoundToItsCheckout(t *testing.T) {
-	env := requireRealWorkspaceHost(t)
+	env, ok := requireRealWorkspaceHost(t)
+	if !ok {
+		return
+	}
 
 	var (
 		current         provider.Provider

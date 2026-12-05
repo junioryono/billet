@@ -54,11 +54,16 @@ const (
 	// Clock asks a fork that proved itself for its clock, and answers with it.
 	Clock = "clock"
 	// Claim asks a golden build's guest at its hold which application it built (#518):
-	// "claimed" and its commit and declaration's digest, or "unclaimed". A guest whose
-	// billet predates it answers nothing and ends the connection, which is unclaimed too.
+	// "claimed", its commit and declaration's digest, and "starts", or "unclaimed". A
+	// guest whose billet predates it answers nothing and ends the connection, which is
+	// unclaimed too; and one that claims without "starts" recorded no declaration its
+	// workspaces start their stack from, which is unclaimed as well.
 	Claim     = "claim"
 	Claimed   = "claimed"
 	Unclaimed = "unclaimed"
+	// Starts is a claim's word that every workspace restored from the guest starts the
+	// application's checkout services from the declaration its build recorded.
+	Starts = "starts"
 )
 
 // Why a guest is not unique, or cannot be a golden: a closed set, so a node names one
@@ -120,8 +125,21 @@ const ClockTolerance = time.Second
 // receiver mounting its owner's home (ReceivesHome); 5, its checkout service's hold, and
 // its agent's copy of a fork's view (ForksCheckout); 6, that receiver holding the
 // workspace's repository token, and git's helper reading it there (ReceivesToken); 7, its
-// start asking its coding agent a scheduled run's prompt (TakesAgentTask).
-const BarrierRevision = 7
+// start asking its coding agent a scheduled run's prompt (TakesAgentTask); 8, its barrier
+// carrying an application's warm stack across a fork (CarriesWarmStack).
+const BarrierRevision = 8
+
+// WarmStackRevision is the first revision whose barrier carries an application's golden's
+// warm stack across a fork (#518): its containers kept, each restarted through dockerd
+// unless its service keeps its process, the fork released only once each runs on it. No
+// node requires it: the barrier travels with the golden's guest, and every earlier one
+// refuses a guest running docker.service or a container's scope, so no application's
+// golden is captured or released under one (ADR-017).
+const WarmStackRevision = 8
+
+// CarriesWarmStack reports whether a fork whose barrier ran revision carried its golden's
+// warm stack.
+func CarriesWarmStack(revision int) bool { return revision >= WarmStackRevision }
 
 // TaskRevision is the first revision whose guest reads a scheduled run's prompt and
 // permission mode from its metadata and starts its coding agent asked it, through
@@ -396,11 +414,17 @@ func AskClaim(stream io.ReadWriter) (string, string, bool, error) {
 	}
 
 	word, rest, _ := strings.Cut(answer, " ")
-	commit, digest, _ := strings.Cut(rest, " ")
+	commit, rest, _ := strings.Cut(rest, " ")
+	digest, starts, said := strings.Cut(rest, " ")
 
-	if word != Claimed || !isCommit(commit) || !isFileDigest(digest) {
+	switch {
+	case word != Claimed || !isCommit(commit) || !isFileDigest(digest) || (said && starts != Starts):
 		// NEVER QUOTED: the line is the guest's.
 		return "", "", false, fmt.Errorf("%w: the claim is not one", ErrNotHeld)
+	case !said:
+		// A GUEST THAT BUILDS BUT STARTS NOTHING, older than the workspace's start: every
+		// workspace restored from it would run its warm services alone, so it built none.
+		return "", "", false, nil
 	}
 
 	return commit, digest, true, nil
@@ -796,7 +820,7 @@ func Answer(stream io.ReadWriter, fork *Fork) (bool, error) {
 
 		if fork.Claim != nil && !fork.proven() {
 			if commit, digest := fork.Claim(); isCommit(commit) && isFileDigest(digest) {
-				answer = Claimed + " " + commit + " " + digest
+				answer = Claimed + " " + commit + " " + digest + " " + Starts
 			}
 		}
 

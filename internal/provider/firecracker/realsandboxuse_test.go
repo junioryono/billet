@@ -2,6 +2,7 @@ package firecracker
 
 import (
 	"slices"
+	"strings"
 	"testing"
 
 	"github.com/junioryono/billet/internal/realsandbox"
@@ -16,8 +17,6 @@ func TestEveryRealTestRunsInASandbox(t *testing.T) {
 
 	// Each makes no Firecracker guest on a node's bridge, and says why here.
 	apart := []string{
-		// A namespace of its own, made and thrown away, and no guest.
-		"TestRealWorkspaceNetworks",
 		// Instances as transient services or containers with set CPUs, no microVM.
 		"TestRealVirtualizationCost",
 	}
@@ -27,8 +26,12 @@ func TestEveryRealTestRunsInASandbox(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	missing = slices.DeleteFunc(missing, func(name string) bool { return slices.Contains(apart, name) })
+	missing = slices.DeleteFunc(missing, func(finding string) bool {
+		name, _, _ := strings.Cut(finding, ":")
+
+		return slices.Contains(apart, name)
+	})
 	if len(missing) > 0 {
-		t.Fatalf("these real tests reach no realsandbox.Enter, so would run beside a production node: %v", missing)
+		t.Fatalf("these real tests could run beside a production node:\n%s", strings.Join(missing, "\n"))
 	}
 }

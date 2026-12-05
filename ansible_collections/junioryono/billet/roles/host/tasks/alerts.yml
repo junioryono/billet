@@ -178,6 +178,26 @@
       become: "{{ _billet_alert_become | default(true) }}"
       notify: billet unit files changed
 
+    # ONE MAILER OF A WORN DRIVE, WHERE THIS ALERT MAILS ONE (junioryono/billet#707):
+    # the package enables smartd, which would mail root about the same drives, a
+    # second path nobody owns. Only while the wear alert is on, so a host billet never
+    # mailed a drive's wear from keeps an operator's smartd. ONCE OFF IT STAYS OFF:
+    # turning the alert off later does not start smartd again, since nothing records
+    # what it was before; an operator who wants it back enables it. Measured on Ubuntu
+    # 26.04 with smartmontools 7.5 (2026-12-04): the unit is smartmontools.service,
+    # and smartd.service an alias its disable removes.
+    - name: Keep smartd off, so the health alert is the one mailer of a worn drive
+      ansible.builtin.systemd_service:
+        name: smartmontools.service
+        enabled: false
+        state: stopped
+      when:
+        - (billet_ceph_wear_alert_percent | int) > 0
+        - not ansible_check_mode
+        - not (_billet_alert_skip_service_control | default(false))
+      become: "{{ _billet_alert_become | default(true) }}"
+      notify: billet unit files changed
+
 - name: Remove disabled Ceph email health alerts
   when: not billet_ceph_enabled or billet_alert_email | length == 0
   block:

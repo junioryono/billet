@@ -342,7 +342,21 @@ server:
   #   max_memory: 16GiB
   #   network:
   #     egress:
+  #       # HOW FAR A WORKSPACE REACHES (#1320): none (GitHub's endpoints and its
+  #       # agents' hosts), limited (that, this list and, unless package_managers is
+  #       # false, the package managers' hosts) or full (every public destination; an
+  #       # internal range, the host's own networks, its other guests and IPv6 stay
+  #       # refused). No level with a list is limited with no package managers' hosts.
+  #       level: limited
   #       allow: [registry.npmjs.org, "*.pypi.org"]
+  #       # package_managers: false
+  #       # NETWORKS EVERY WORKSPACE IS REFUSED, at every level, beside the internal
+  #       # ranges and the host's own networks: a node behind a home router lists its
+  #       # public address, which NAT hairpinning would otherwise hand a guest.
+  #       # deny: [203.0.113.7/32]
+  #       # A NODE ON A DYNAMIC ADDRESS learns it instead (node.egress.own_address,
+  #       # #1437); this places a workspace only on a node that said it refuses its own.
+  #       # require_own_address: true
   #     preview_ports: [3000]
   #     # THE CODING AGENTS' VENDOR HOSTS (#1230): billet adds the hosts of every coding
   #     # agent a workspace's golden carries (claude-code, codex) to its egress, outside
@@ -889,6 +903,18 @@ node:
   #   disable_boost: true
   #   idle_max_freq_khz: 1500000
 
+  # THIS NODE'S OWN PUBLIC ADDRESS, REFUSED TO EVERY WORKSPACE (#1437). A node behind a
+  # router that hairpins NAT asks this https URL for the address its connections leave
+  # from, when it starts and at each sweep, and refuses every address it answered within
+  # a week to every workspace beside the host's own networks; while it has learned none
+  # it starts no full workspace. The answer can only add an address to refuse, so a
+  # public service serves. Firecracker only; the address is never logged above debug,
+  # and `billet check --show-address` prints it.
+  #
+  # egress:
+  #   own_address:
+  #     probe: https://api.ipify.org
+
   firecracker:
     # The guest kernel must include everything Docker needs, or service
     # containers fail in ways that are hard to read. Validate with moby's
@@ -955,13 +981,15 @@ node:
     # ROOT DISKS ON A DRIVE OF THEIR OWN (ADR-033). Absent, each guest's root disk
     # is an RBD clone in the cache pool, as before. Present, it is a thin volume on
     # this node's dm-thin pool over a read-only clone of its generation, so a
-    # job's writes to its root stay on local NVMe and never reach Ceph. The drive
+    # job's writes to its root stay on local NVMe rather than Ceph. The drive
     # must be DEDICATED: never an OSD and never the disks the host boots from,
     # which the node proves at its start and `billet check` reports, never this
     # file. Make the pool once with `billet node thin-pool init`, which erases
     # the drive and refuses one that holds anything; a start only activates it.
-    # New launches are refused while the pool's data or metadata is past
-    # fill_limit_percent (default 85), so running guests keep room to write.
+    # A launch the pool cannot take (past fill_limit_percent, default 85, out of
+    # space, failed, unreadable, or a pool the start could not prove) is made as
+    # an RBD clone in the cache pool instead, and counted; running guests keep
+    # room to write (docs/operating/root-pool.md).
     #
     # root_pool:
     #   metadata: /dev/disk/by-partlabel/billet-thin-metadata

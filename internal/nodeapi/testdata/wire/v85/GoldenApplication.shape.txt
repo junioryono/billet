@@ -1,0 +1,5 @@
+GoldenApplication.declaration string
+GoldenApplication.commit string
+GoldenApplication.digest string
+GoldenApplication.repository string
+GoldenApplication.repository_id int64

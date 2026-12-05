@@ -55,7 +55,10 @@ import (
 // fifty minutes beside it (the golden's build and capture, the restore and its proof, the
 // drive and the teardown, each at its own bound), so no timeout's panic skips its cleanup.
 func TestRealFirecrackerBrowserSessionThroughTheEdge(t *testing.T) {
-	env, pool := requireRealBrowserHost(t)
+	env, pool, ok := requireRealBrowserHost(t)
+	if !ok {
+		return
+	}
 
 	modules := os.Getenv("BILLET_TEST_PLAYWRIGHT")
 	if modules == "" {

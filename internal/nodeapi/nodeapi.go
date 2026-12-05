@@ -188,7 +188,7 @@ const (
 	MinVersion = 12
 
 	// Version is the newest wire this build speaks, and the one it prefers.
-	Version = 83
+	Version = 86
 
 	// VersionNodeRelease is the version from which a registration names the
 	// node's release.
@@ -1048,8 +1048,8 @@ const (
 	// token to its guest's root receiver and never to its metadata (#1191, ADR-043), so the
 	// plane sends a command carrying a token only to a process at it: an older one would
 	// merge it into the guest's metadata, which every process in the guest reads. A
-	// workspace is placed only on a host registered at it (alloc.WorkspaceWireVersion,
-	// which a test holds equal).
+	// workspace is placed only on a host registered at or above it (alloc.WorkspaceWireVersion,
+	// which a test holds no lower).
 	//
 	// REFUSED, NEVER REPORTED: a running workspace on a node a version behind goes without
 	// its renewal until that node is upgraded, and every workspace start waits for one at
@@ -1111,6 +1111,48 @@ const (
 	// REFUSED, NEVER REPORTED: a suspend or a resume is placed only on a host registered at
 	// it (alloc.SuspendsWireVersion, which a test holds equal). MinVersion does not move.
 	VersionSealedSuspends = 83
+
+	// VersionWorkspacePublic is the version from which a node refuses every workspace,
+	// whatever its level, the networks its host's interfaces and link routes are on and the
+	// operator's deny list (WorkspaceNetwork.Deny), and applies a full one's egress
+	// (WorkspaceNetwork.Public, #1320): every public destination, as a listed policy whose
+	// list is every public IPv4 range but the internal ones, IANA's special-purpose ones and
+	// the host's own networks.
+	//
+	// EVERY WORKSPACE IS HELD TO IT: an older node would start one reaching its host's LAN
+	// where the LAN's addresses are public, drop a deny list, and start a full one reaching
+	// only GitHub. So a workspace is placed, forked, suspended and resumed only on a host
+	// registered at it (alloc.WorkspaceWireVersion, which a test holds equal). A start that
+	// carries a full level or a deny list waits on a process gone below it since, and is
+	// dispatched at it; any other goes to that process as an older start does, which a
+	// rollback of the node chose. A node at it refuses a public network naming a list.
+	// MinVersion does not move.
+	VersionWorkspacePublic = 84
+
+	// VersionOwnAddress is the version from which a registration says whether its node
+	// refuses its own public address to every workspace (WorkspaceCapability.OwnAddress,
+	// #1437): it learned one through node.egress.own_address and refuses it, it learns
+	// none, or it learns one and has learned none yet. The answer alone: no address and no
+	// probe URL crosses the wire.
+	//
+	// REPORTED, NEVER REFUSED: below it the plane records the answer unknown, which a
+	// deployment with server.workspaces.network.egress.require_own_address places no
+	// workspace on, and every other deployment places as before. A node that learns its
+	// address sends the field before any version is negotiated, which an older plane's
+	// strict decoder refuses, so such a node is upgraded after its plane; one that learns
+	// none omits it. MinVersion does not move.
+	VersionOwnAddress = 85
+
+	// VersionApplicationStarts is the version from which an application's golden is built,
+	// held and captured only on a node that reads its guest's claim as one only when it
+	// ends in "starts" (guesthold.Starts, #518): its guest recorded the declaration every
+	// workspace restored from it starts its checkout services from. A guest older than
+	// that start claims its build without it, and an older node would take that claim, so
+	// a golden every workspace of which runs its warm services alone could be published.
+	//
+	// REFUSED: the plane places, launches, polls and captures an application's build only on
+	// a node at it, as it did at VersionApplicationGolden. MinVersion does not move.
+	VersionApplicationStarts = 86
 )
 
 // UpgradeClaimEvery is how often a node reports its host's upgrade claim: often

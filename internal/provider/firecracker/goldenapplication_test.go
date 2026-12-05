@@ -31,7 +31,8 @@ var buildTokenExpiry = time.Date(2026, 12, 3, 18, 0, 0, 0, time.UTC)
 func anApplicationBuild() provider.Spec {
 	spec := aGoldenBuild()
 	spec.Application = &provider.GoldenApplication{Declaration: `{"version":1,"marker":"DECLARATION-MARKER"}`,
-		Commit: appCommit, Digest: appDigest, Repository: "acme/widgets", RepositoryID: appRepoID}
+		Commit: appCommit, Digest: appDigest, Repository: "acme/widgets", RepositoryID: appRepoID,
+		BuildTimeout: 20 * time.Minute}
 
 	// ITS BUILD'S NETWORK, listed: GitHub's runner endpoints and what its declaration names.
 	policy, err := egress.Compile([]string{"registry.npmjs.org"})
@@ -68,6 +69,9 @@ func TestAnApplicationsBuildRunsOnlyListed(t *testing.T) {
 	plain := aGoldenBuild()
 	plain.Egress = anApplicationBuild().Egress
 
+	untimed := anApplicationBuild()
+	untimed.Application.BuildTimeout = 0
+
 	for name, c := range map[string]struct {
 		spec provider.Spec
 		says string
@@ -75,6 +79,7 @@ func TestAnApplicationsBuildRunsOnlyListed(t *testing.T) {
 		"an application's build with no network": {unlisted, "runs only on a listed network"},
 		"an application's build on an open one":  {open, "runs only on a listed network"},
 		"a golden of its image alone, listed":    {plain, "a network policy"},
+		"an application's build with no timeout": {untimed, "no build.timeout"},
 	} {
 		if err := checkGoldenBuild(c.spec); err == nil || !strings.Contains(err.Error(), c.says) {
 			t.Errorf("%s: checkGoldenBuild = %v, want it refused saying %q", name, err, c.says)
@@ -165,7 +170,7 @@ func TestAnApplicationsBuildIsToldWhatNamesIt(t *testing.T) {
 
 	wantKeys := map[string]any{"contract": GuestContract, "runner-name": anApplicationBuild().Name,
 		"hold-for-capture": "1", "golden-application": "1", "golden-repository": "acme/widgets",
-		"golden-commit": appCommit, "golden-digest": appDigest}
+		"golden-commit": appCommit, "golden-digest": appDigest, "golden-build-timeout": "1200"}
 
 	if len(named) != 1 || !maps.Equal(named[0], wantKeys) {
 		t.Errorf("the build's metadata is %v, want exactly %v", named, wantKeys)
@@ -388,6 +393,8 @@ func TestABuildsHoldIsAnsweredAsItsGuestSays(t *testing.T) {
 		"held, its claim cut once": {func(f *fakeHold) { f.claim, f.dropClaims = appCommit+" "+appDigest, 1 },
 			provider.GoldenHold{State: provider.HoldHeld, Commit: appCommit, Digest: appDigest}, 2},
 		"held, claiming none": {func(*fakeHold) {}, provider.GoldenHold{State: provider.HoldHeld}, 2},
+		"held, a guest that starts no stack": {func(f *fakeHold) { f.claim, f.noStarts = appCommit+" "+appDigest, true },
+			provider.GoldenHold{State: provider.HoldHeld}, 1},
 		"unfit for its build": {func(f *fakeHold) { f.unfit = guesthold.RefusedBuild },
 			provider.GoldenHold{State: provider.HoldUnfit, Reason: guesthold.RefusedBuild}, 0},
 		"unfit for its token": {func(f *fakeHold) { f.unfit = guesthold.RefusedToken },
@@ -579,6 +586,52 @@ func TestAnApplicationsBuildIsCapturedOnlyClearingItsTokens(t *testing.T) {
 	h.hold.claim = appCommit + " " + appDigest
 	h.hold.mu.Unlock()
 
+	// ASKED AGAIN IMMEDIATELY BEFORE THE PAUSE, once the store is held and the generation
+	// recorded: a guest that claims the build at the first recheck and another by the last is
+	// never paused, so what its hold recorded as it answered is what a snapshot would hold.
+	var recorded []int
+
+	h.hold.mu.Lock()
+	h.hold.nextClaims = []string{appCommit + " " + appDigest, strings.Repeat("f", 40) + " " + appDigest}
+	h.hold.onClaim = func(string) {
+		// WHAT THE JAIL RECORDS OF THE CAPTURE'S GENERATION AS EACH ASK IS ANSWERED.
+		r, err := resourcesOf(h.p.jailFor(theInstance))
+		if err != nil {
+			t.Error(err)
+		}
+
+		recorded = append(recorded, len(r.Captures))
+	}
+	h.hold.mu.Unlock()
+
+	before = asks()
+	beforeCaptures := len(buildRecord(t, h).Captures)
+
+	if _, err := h.p.CaptureApplication(t.Context(), theInstance, "gold-1", theScope, theApplication(),
+		revoked); !errors.Is(err, errClaimMismatch) || paused(vmm) {
+		t.Fatalf("a guest claiming another build by the last ask: %v, paused %t", err, paused(vmm))
+	}
+
+	h.hold.mu.Lock()
+	h.hold.onClaim = nil
+	h.hold.mu.Unlock()
+
+	if n := asks() - before; n != 2 {
+		t.Errorf("a capture asked the claim %d times, want twice, the last before its pause", n)
+	}
+
+	// THE LAST ASK AFTER THE GENERATION WAS RECORDED, and that generation forgotten once the
+	// guest no longer claimed the build.
+	if !slices.Equal(recorded, []int{beforeCaptures, beforeCaptures + 1}) {
+		t.Errorf("the jail recorded %v generations as each claim was asked, want %v", recorded,
+			[]int{beforeCaptures, beforeCaptures + 1})
+	}
+
+	if after := len(buildRecord(t, h).Captures); after != beforeCaptures {
+		t.Errorf("the jail records %d generations after the refused capture, want the %d before it", after,
+			beforeCaptures)
+	}
+
 	// PAST ITS EXPIRY BUT WITHIN THE SKEW HERE, a token cleared as expired is still live.
 	now = buildTokenExpiry.Add(time.Minute)
 
@@ -638,4 +691,28 @@ func paused(v *fakeVMM) bool {
 	}
 
 	return false
+}
+
+// A BUILD'S TIMEOUT REACHES ITS GUEST IN WHOLE SECONDS, ROUNDED UP (#518): a guest told less
+// than its declaration says would give up early.
+func TestABuildsTimeoutIsRoundedUpForItsGuest(t *testing.T) {
+	t.Parallel()
+
+	for timeout, want := range map[time.Duration]string{
+		20 * time.Minute:                   "1200",
+		time.Minute + 500*time.Millisecond: "61",
+		time.Minute + time.Nanosecond:      "61",
+	} {
+		spec := anApplicationBuild()
+		spec.Application.BuildTimeout = timeout
+
+		doc, err := metadata(spec)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		if got := billetMetadata(t, doc)["golden-build-timeout"]; got != want {
+			t.Errorf("a build.timeout of %s reaches the guest as %v, want %s", timeout, got, want)
+		}
+	}
 }

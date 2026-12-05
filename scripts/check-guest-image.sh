@@ -1584,11 +1584,114 @@ else
         a workspace's host could never be told what became of its clone"
 fi
 
+# BILLET_GUEST_AGENT_UNIT_READER_BEGIN
+# THE CODING AGENT'S UNITS ARE READ AS SYSTEMD READS THEM (#1463): a unit says exactly the
+# settings the build writes, each in its section, once, and nothing else, so a setting moved
+# into another section, cleared by a later empty one, or joined by one that changes what runs
+# or as whom (an ExecStartPre, a User) fails; comments are skipped, a key is read with space
+# about its =, and a line continued onto the next fails, since this reading does not join it;
+# so does a CR or a NUL, either of which ends a line for systemd and not for this reading, and
+# a section but [Unit] and [Service], whole. Each wanted setting is "[Section]/Key=Value",
+# "=*" taking any value; the verdict is the function's status, and a unit that cannot be read
+# fails.
+guest_agent_unit_says() {
+	local unit=$1 verdict size bare
+	shift
+	if ! size=$(wc -c <"$unit") || ! bare=$(tr -d '\r\000' <"$unit" | wc -c) || [ "$size" != "$bare" ]; then
+		return 1
+	fi
+	if ! verdict=$(GUEST_UNIT_WANTED=$(printf '%s\n' "$@") awk '
+		BEGIN { n = split(ENVIRON["GUEST_UNIT_WANTED"], list, "\n"); for (i = 1; i <= n; i++) if (list[i] != "") want[list[i]] = 1 }
+		/^[[:space:]]*([#;]|$)/ { next }
+		/\\[[:space:]]*$/ { bad = "a continued line"; next }
+		/^[[:space:]]*\[/ {
+			section = $0
+			sub(/^[[:space:]]+/, "", section)
+			sub(/[[:space:]]+$/, "", section)
+			if (section != "[Unit]" && section != "[Service]") bad = "a section " section
+			next
+		}
+		!/=/ { bad = "a line that sets nothing"; next }
+		{
+			key = $0
+			sub(/^[[:space:]]+/, "", key)
+			sub(/[[:space:]]*=.*$/, "", key)
+			value = $0
+			sub(/^[^=]*=[[:space:]]*/, "", value)
+			sub(/[[:space:]]+$/, "", value)
+			setting = section "/" key "=" value
+			if ((section "/" key "=*") in want) setting = section "/" key "=*"
+			if (!(setting in want)) { bad = section "/" key; next }
+			if (++seen[setting] > 1) bad = section "/" key " twice"
+		}
+		END {
+			if (bad != "") { print bad; exit }
+			for (s in want) if (!(s in seen)) { print "no " s; exit }
+			print "ok"
+		}' "$unit"); then
+		return 1
+	fi
+	[ "$verdict" = ok ]
+}
+
+# guest_unit_dropins prints everything in the image at $MNT that could change the unit named
+# $1 beside its own file, in every directory systemd loads a unit from (the administrator's,
+# its control and attached ones, the runtime's and its generators', the local and the
+# vendor's): a drop-in directory of its own, of each of its name's prefixes at a dash
+# (billet-.service.d and on), or of every service (service.d), any link to it, an alias whose own
+# drop-ins would apply to it, and a unit of its name anywhere but /etc/systemd/system, which the
+# gate reads, and which one of a higher priority would shadow. One that is there is printed, and so is a directory
+# that could not be searched; nothing printed is none there.
+guest_unit_dropins() {
+	local name=$1 prefix="" dir d i links
+	local -a names=(service.d "$1.d") parts
+	IFS=- read -ra parts <<<"${name%.service}"
+	for ((i = 0; i < ${#parts[@]} - 1; i++)); do
+		prefix+="${parts[i]}-"
+		names+=("$prefix.service.d")
+	done
+	for dir in etc/systemd/system.control run/systemd/system.control run/systemd/transient \
+		run/systemd/generator.early etc/systemd/system etc/systemd/system.attached run/systemd/system \
+		run/systemd/system.attached run/systemd/generator usr/local/lib/systemd/system usr/lib/systemd/system \
+		lib/systemd/system run/systemd/generator.late; do
+		# THE IMAGE'S OWN LIB, never a link it holds to where the host would resolve it: usr/lib,
+		# where such a link leads in the image, is searched itself.
+		if [ "${dir%%/*}" = lib ] && [ -L "$MNT/lib" ]; then
+			continue
+		fi
+		# A DIRECTORY THAT CANNOT BE SEARCHED is no proof that nothing is in it.
+		if [ -e "$MNT/$dir" ] && { [ ! -d "$MNT/$dir" ] || [ ! -r "$MNT/$dir" ] || [ ! -x "$MNT/$dir" ]; }; then
+			echo "/$dir (not searched)"
+			continue
+		fi
+		for d in "${names[@]}"; do
+			if [ -e "$MNT/$dir/$d" ] || [ -L "$MNT/$dir/$d" ]; then
+				echo "/$dir/$d"
+			fi
+		done
+		# A UNIT OF THE SAME NAME ANYWHERE BUT THE ONE READ, which one of a higher priority would
+		# shadow.
+		if [ "$dir" != etc/systemd/system ] && { [ -e "$MNT/$dir/$name" ] || [ -L "$MNT/$dir/$name" ]; }; then
+			echo "/$dir/$name"
+		fi
+		if [ -d "$MNT/$dir" ]; then
+			if ! links=$(find "$MNT/$dir" -type l -lname "*$name" -print); then
+				echo "/$dir (not searched)"
+			elif [ -n "$links" ]; then
+				echo "$links"
+			fi
+		fi
+	done
+}
+# BILLET_GUEST_AGENT_UNIT_READER_END
+
 # BILLET_GUEST_AGENT_STATE_GATE_BEGIN
 # THE CODING AGENT'S STATE SERVICE (#1324): a unit of its own, root's, which only a
 # workspace's agent starts, so no target wants or requires it; a guest without it answers
 # its host nothing of what its agent is doing, which the host shows as unknown. A search
-# for what enables it that fails is no proof that nothing does.
+# for what enables it that fails is no proof that nothing does. It says exactly what the
+# build writes, read as systemd reads it, and no drop-in changes it (#1463): no account of
+# its own, and always started again.
 GUEST_AGENT_STATE_UNIT="$MNT/etc/systemd/system/billet-guest-agent-state.service"
 guest_agent_state_searched=0
 if guest_agent_state_enabled=$(find "$MNT/etc/systemd" "$MNT/usr/lib/systemd" \( -path '*.wants/*' -o \
@@ -1596,9 +1699,11 @@ if guest_agent_state_enabled=$(find "$MNT/etc/systemd" "$MNT/usr/lib/systemd" \(
 	guest_agent_state_searched=1
 fi
 if [ -f "$GUEST_AGENT_STATE_UNIT" ] && [ ! -L "$GUEST_AGENT_STATE_UNIT" ] &&
-	grep -Fxq 'ExecStart=/usr/libexec/billet/billet guest agent serve' "$GUEST_AGENT_STATE_UNIT" &&
-	grep -Fxq 'Restart=always' "$GUEST_AGENT_STATE_UNIT" &&
-	! grep -q '^\[Install\]' "$GUEST_AGENT_STATE_UNIT" && ! grep -q '^User=' "$GUEST_AGENT_STATE_UNIT" &&
+	guest_agent_unit_says "$GUEST_AGENT_STATE_UNIT" '[Unit]/Description=*' '[Unit]/StartLimitIntervalSec=0' \
+		'[Service]/Type=exec' '[Service]/ExecStart=/usr/libexec/billet/billet guest agent serve' \
+		'[Service]/Restart=always' '[Service]/RestartSec=1' '[Service]/StandardOutput=journal' \
+		'[Service]/StandardError=journal' &&
+	[ -z "$(guest_unit_dropins billet-guest-agent-state.service)" ] &&
 	[ "$guest_agent_state_searched" = 1 ] && [ -z "$guest_agent_state_enabled" ]; then
 	pass "a workspace's coding agent has a state service of its own, root's, which only its agent starts"
 else
@@ -1606,6 +1711,44 @@ else
         a workspace's host could never be told what its coding agent is doing"
 fi
 # BILLET_GUEST_AGENT_STATE_GATE_END
+
+# BILLET_GUEST_AGENT_SUPERVISE_GATE_BEGIN
+# THE CODING AGENT'S SUPERVISOR (#1391): a unit of its own, root's, which only a workspace's
+# agent starts, so no target wants or requires it; a guest without it leaves an agent that
+# crashes ended, as before it. A search for what enables it that fails is no proof that
+# nothing does. Root's alone, so no account of its own: one could neither keep the
+# supervisor's record nor restart the agent's unit; and always started again. The coding
+# agent's unit's reload is the restart it asks, of the attempt it names. Each unit says exactly
+# what the build writes, read as systemd reads it, and no drop-in changes either (#1463): a
+# reload moved out of [Service], or cleared, is none.
+GUEST_AGENT_SUPERVISE_UNIT="$MNT/etc/systemd/system/billet-guest-agent-supervise.service"
+GUEST_CODING_AGENT_UNIT="$MNT/etc/systemd/system/billet-guest-coding-agent.service"
+guest_agent_supervise_searched=0
+if guest_agent_supervise_enabled=$(find "$MNT/etc/systemd" "$MNT/usr/lib/systemd" \( -path '*.wants/*' -o \
+	-path '*.requires/*' \) -name 'billet-guest-agent-supervise.service'); then
+	guest_agent_supervise_searched=1
+fi
+if [ -f "$GUEST_AGENT_SUPERVISE_UNIT" ] && [ ! -L "$GUEST_AGENT_SUPERVISE_UNIT" ] &&
+	[ -f "$GUEST_CODING_AGENT_UNIT" ] && [ ! -L "$GUEST_CODING_AGENT_UNIT" ] &&
+	guest_agent_unit_says "$GUEST_AGENT_SUPERVISE_UNIT" '[Unit]/Description=*' '[Unit]/StartLimitIntervalSec=0' \
+		'[Service]/Type=exec' '[Service]/ExecStart=/usr/libexec/billet/billet guest agent supervise' \
+		'[Service]/Restart=always' '[Service]/RestartSec=1' '[Service]/StandardOutput=journal' \
+		'[Service]/StandardError=journal' &&
+	guest_agent_unit_says "$GUEST_CODING_AGENT_UNIT" '[Unit]/Description=*' '[Service]/Type=oneshot' \
+		'[Service]/RemainAfterExit=yes' '[Service]/TimeoutStopSec=5' \
+		'[Service]/ExecStart=/usr/libexec/billet/billet guest agent start --request /run/billet/agent-start.json' \
+		'[Service]/ExecReload=/usr/libexec/billet/billet guest agent start --request /run/billet/agent-start.json --restart /run/billet/agent-restart' \
+		'[Service]/StandardOutput=journal' '[Service]/StandardError=journal' &&
+	[ -z "$(guest_unit_dropins billet-guest-agent-supervise.service)" ] &&
+	[ -z "$(guest_unit_dropins billet-guest-coding-agent.service)" ] &&
+	[ "$guest_agent_supervise_searched" = 1 ] && [ -z "$guest_agent_supervise_enabled" ]; then
+	pass "a workspace's coding agent has a supervisor of its own, root's, which only its agent starts"
+else
+	fail "no billet-guest-agent-supervise.service of its own running billet guest agent supervise, enabled
+        nowhere, beside a coding agent's unit whose reload is its restart; a workspace's coding agent that
+        crashes would never be started again"
+fi
+# BILLET_GUEST_AGENT_SUPERVISE_GATE_END
 
 # THE SECRETS' RECEIVER (#1008, ADR-043): a unit of its own, root's, which only a fork's
 # hold starts and waits for, so it is wanted by no target; a guest without it proves a

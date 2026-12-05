@@ -93,9 +93,60 @@ func TestEachWorkspaceCapabilityIsAGainOnItsOwn(t *testing.T) {
 		"runs alone":    {&nodeapi.WorkspaceCapability{Runs: true}, true},
 		"browsers only": {&nodeapi.WorkspaceCapability{Browsers: true}, true},
 		"both":          {&nodeapi.WorkspaceCapability{Runs: true, Browsers: true}, false},
+		"both, its own address unlearned": {&nodeapi.WorkspaceCapability{Runs: true, Browsers: true,
+			OwnAddress: nodeapi.OwnAddressUnlearned}, true},
+		"both, its own address refused": {&nodeapi.WorkspaceCapability{Runs: true, Browsers: true,
+			OwnAddress: nodeapi.OwnAddressRefused}, false},
 	} {
 		if got := newWorkspaceCapability(c.published).awaiting(); got != c.awaiting {
 			t.Errorf("a node that published %s awaits %t, want %t", name, got, c.awaiting)
+		}
+	}
+}
+
+// AN OWN ADDRESS LEARNED IS A GAIN, AND ONE ONCE PUBLISHED STAYS (#1437): a node that said it
+// had learned none says it refuses one once it does, and a later reading that has learned none
+// says less than is true.
+func TestAnOwnAddressLearnedIsAGainThatStays(t *testing.T) {
+	t.Parallel()
+
+	w := newWorkspaceCapability(&nodeapi.WorkspaceCapability{Store: "ceph:s/p", Runs: true,
+		OwnAddress: nodeapi.OwnAddressUnlearned})
+
+	if w.gain(&nodeapi.WorkspaceCapability{Store: "ceph:s/p", Runs: true, OwnAddress: nodeapi.OwnAddressUnlearned}) {
+		t.Fatal("a reading that still learned none was taken as a gain")
+	}
+
+	if !w.gain(&nodeapi.WorkspaceCapability{Store: "ceph:s/p", Runs: true, OwnAddress: nodeapi.OwnAddressRefused}) {
+		t.Fatal("a reading that learned its own address was not taken as a gain")
+	}
+
+	if got := w.get(); got.OwnAddress != nodeapi.OwnAddressRefused {
+		t.Fatalf("the published own address = %q, want refused", got.OwnAddress)
+	}
+
+	// A NODE THAT SAID NOTHING BECAUSE IT RAN NO WORKSPACE YET SAYS WHAT IT CAN NOW, and goes on
+	// asking until it has learned an address: its readiness and its probe come apart.
+	late := newWorkspaceCapability(&nodeapi.WorkspaceCapability{Store: "ceph:s/p", Builds: true})
+	if !late.gain(&nodeapi.WorkspaceCapability{Store: "ceph:s/p", Runs: true, Browsers: true,
+		OwnAddress: nodeapi.OwnAddressUnlearned}) || late.get().OwnAddress != nodeapi.OwnAddressUnlearned ||
+		!late.awaiting() {
+		t.Fatalf("a node that came to run workspaces with no address learned published %+v, awaiting %v",
+			late.get(), late.awaiting())
+	}
+
+	if !late.gain(&nodeapi.WorkspaceCapability{Store: "ceph:s/p", Runs: true, Browsers: true,
+		OwnAddress: nodeapi.OwnAddressRefused}) || late.get().OwnAddress != nodeapi.OwnAddressRefused || late.awaiting() {
+		t.Fatalf("after it learned one it published %+v, awaiting %v", late.get(), late.awaiting())
+	}
+
+	for _, reading := range []string{nodeapi.OwnAddressUnlearned, ""} {
+		if w.gain(&nodeapi.WorkspaceCapability{Store: "ceph:s/p", Runs: true, OwnAddress: reading}) {
+			t.Errorf("a reading saying %q was taken as a gain", reading)
+		}
+
+		if got := w.get(); got.OwnAddress != nodeapi.OwnAddressRefused {
+			t.Fatalf("after a reading saying %q the published own address = %q", reading, got.OwnAddress)
 		}
 	}
 }

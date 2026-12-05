@@ -147,6 +147,7 @@ func show(ctx context.Context, env cli.Env, args []string) error {
 
 	printWorkspace(env.Stdout, ws, computes, gens)
 	printAgentHosts(env.Stdout, agentHostsOf(ctx, a, ws, workspacesNetworkOf(cfg)))
+	printDenied(env.Stdout, workspacesNetworkOf(cfg))
 	printShares(env.Stdout, shares, events)
 
 	return nil
@@ -438,8 +439,8 @@ func buildGolden(ctx context.Context, env cli.Env, args []string) error {
 	memory := fs.String("memory", "", "the golden's memory, such as 8GiB (required)")
 	by := fs.String("by", "", "who is asking, recorded with the build")
 	ref := fs.String("ref", "", "the branch or tag whose .billet/golden.yaml is read and held to every rule (#518); "+
-		"empty is the default branch, where a repository without one builds a golden of its image alone. No node of "+
-		"this release builds an application's stack, so a declaration that reads is refused once it is checked")
+		"empty is the default branch, where a repository without one builds a golden of its image alone; a "+
+		"declaration that reads is built with its application's stack, on a node at wire 86 or newer")
 	plain := fs.Bool("plain", false, "build the golden of its image alone: the repository's .billet/golden.yaml is "+
 		"not read, and the golden records no application and no default network but --egress's, "+
 		"--preview-port's or --empty-network's; not with --ref")
@@ -456,8 +457,17 @@ func buildGolden(ctx context.Context, env cli.Env, args []string) error {
 	empty := fs.Bool("empty-network", false, "the golden's default network is no destination beyond GitHub's "+
 		"runner endpoints and no preview port, rather than server.workspaces.network; not with --egress or "+
 		"--preview-port")
+	level := fs.String("egress-level", "", "the golden's default network's egress level (#1320): none, limited "+
+		"(its --egress list) or full (every public destination), within server.workspaces.network's")
+	packages := fs.String("package-managers", "", "true or false: under --egress-level limited, whether the "+
+		"package managers' hosts are added at each start (on by default when the level is named)")
 
 	if err := cli.Parse(fs, args); err != nil {
+		return err
+	}
+
+	shape, err := egressShape(*level, *packages)
+	if err != nil {
 		return err
 	}
 
@@ -496,9 +506,14 @@ func buildGolden(ctx context.Context, env cli.Env, args []string) error {
 			"repository's")
 	}
 
-	if *browser && (egress.set || ports.set) {
-		return errors.New("--egress and --preview-port name a workspace's network, and a browser golden's " +
-			"sessions take none")
+	if *browser && (egress.set || ports.set || shape.set) {
+		return errors.New("--egress, --preview-port, --egress-level and --package-managers name a workspace's " +
+			"network, and a browser golden's sessions take none")
+	}
+
+	if *empty && shape.set {
+		return errors.New("--empty-network names a network of nothing, and --egress-level or --package-managers " +
+			"names how far it reaches")
 	}
 
 	cfg, err := config.Load(*cfgPath)
@@ -522,7 +537,7 @@ func buildGolden(ctx context.Context, env cli.Env, args []string) error {
 	// holds none.
 	admitted, err := workspacectl.AdmitGoldenBuild(ctx, block, app.NewWorkspaceAccess(cfg), alloc.GoldenBuildRequest{
 		Scope: *scope, Image: *image, VCPU: *vcpu, Memory: mem, RequestedBy: operatorName(*by),
-		Network: buildNetwork(egress, ports, *empty),
+		Network: buildNetwork(egress, ports, *empty, shape),
 	}, workspacectl.DeclarationRead{Ref: *ref, Plain: *plain})
 	if err != nil {
 		return err
@@ -622,12 +637,34 @@ func describeNetwork(raw string) string {
 		return "unreadable: " + err.Error()
 	}
 
-	egress := "only GitHub's runner endpoints, and its golden's coding agents' hosts"
-	if len(n.Allow) > 0 {
-		egress = strings.Join(n.Allow, ", ")
+	return "egress " + describeEgress(n) + "; preview ports " + portList(n.PreviewPorts)
+}
+
+// describeEgress is a network's egress in words, by its level (#1320): what it reaches, and
+// for full what stays refused, since that is the claim full makes.
+func describeEgress(n workspace.Network) string {
+	switch n.Level.Effective() {
+	case config.EgressFull:
+		return "full: every public destination; internal, link-local and metadata ranges, the host's own " +
+			"networks, other guests, outside resolvers and IPv6 refused"
+	case config.EgressNone:
+		return "none: only GitHub's runner endpoints, and its golden's coding agents' hosts"
 	}
 
-	return "egress " + egress + "; preview ports " + portList(n.PreviewPorts)
+	list := "only GitHub's runner endpoints, and its golden's coding agents' hosts"
+	if len(n.Allow) > 0 {
+		list = strings.Join(n.Allow, ", ")
+	}
+
+	if n.PackageManagers {
+		list += ", and the package managers' hosts"
+	}
+
+	if n.Level == "" {
+		return list
+	}
+
+	return "limited: " + list
 }
 
 // goldenPreviews is a golden's default preview ports for a listing, "-" when it declares
@@ -660,12 +697,44 @@ func portList(ports []uint16) string {
 
 // buildNetwork is the default network the build's flags name: nil when none was given,
 // either alone the other half empty, and empty a network of nothing, never none.
-func buildNetwork(egress egressFlag, ports portsFlag, empty bool) *workspace.Network {
-	if !egress.set && !ports.set && !empty {
+func buildNetwork(egress egressFlag, ports portsFlag, empty bool, shape levelShape) *workspace.Network {
+	if !egress.set && !ports.set && !empty && !shape.set {
 		return nil
 	}
 
-	return &workspace.Network{Allow: egress.values, PreviewPorts: ports.values}
+	return &workspace.Network{Allow: egress.values, PreviewPorts: ports.values, Level: shape.level,
+		PackageManagers: shape.packages}
+}
+
+// levelShape is --egress-level and --package-managers as a network records them.
+type levelShape struct {
+	level    config.EgressLevel
+	packages bool
+	set      bool
+}
+
+// egressShape reads --egress-level and --package-managers: a level of limited named alone adds
+// the package managers' hosts, as the configuration's does; whether either is allowed under
+// the level the admission says.
+func egressShape(level, packages string) (levelShape, error) {
+	shape := levelShape{level: config.EgressLevel(level), set: level != "" || packages != ""}
+
+	if level != "" && !shape.level.Valid() {
+		return levelShape{}, fmt.Errorf("--egress-level is %q, and is none, limited or full", level)
+	}
+
+	shape.packages = shape.level == config.EgressLimited
+
+	if packages != "" {
+		on, err := strconv.ParseBool(packages)
+		if err != nil {
+			return levelShape{}, fmt.Errorf("--package-managers is %q, and is true or false", packages)
+		}
+
+		shape.packages = on
+	}
+
+	return shape, nil
 }
 
 // egressFlag is a repeatable --egress, which says whether it was given at all.
@@ -870,6 +939,16 @@ func goldenComponents(c workspace.GoldenComponents) string {
 	return strings.Join(names, ",")
 }
 
+// printDenied says the operator's deny list every workspace's start refuses (#1320), by the
+// configuration file read.
+func printDenied(out io.Writer, configured *config.WorkspaceNetwork) {
+	if configured == nil || len(configured.Deny) == 0 {
+		return
+	}
+
+	fmt.Fprintf(out, "  denied (by this configuration file, at every level): %s\n", strings.Join(configured.Deny, ", "))
+}
+
 // workspacesNetworkOf is cfg's server.workspaces.network, nil where it configures none.
 func workspacesNetworkOf(cfg *config.Config) *config.WorkspaceNetwork {
 	if cfg.Server == nil || cfg.Server.Workspaces == nil {
@@ -903,8 +982,7 @@ func agentHostsOf(ctx context.Context, a *alloc.Allocator, ws workspace.Workspac
 		return []string{"refused: its next start would be refused: server.workspaces.network names no egress list"}
 	}
 
-	ceiling := workspace.Network{Allow: configured.Egress.Allow, PreviewPorts: configured.PreviewPorts}
-	if err := network.Within(ceiling); err != nil {
+	if err := network.Within(workspace.Configured(configured)); err != nil {
 		return []string{fmt.Sprintf("refused: its next start would be refused: its recorded network is wider than "+
 			"server.workspaces.network now: %v", err)}
 	}
@@ -940,9 +1018,20 @@ func agentHostLines(g workspace.Golden, network workspace.Network, omit []config
 	}
 
 	lines := make([]string, 0, len(allowances))
+	full := network.Level.Effective() == config.EgressFull
 
 	for _, al := range allowances {
-		if al.Omitted {
+		switch {
+		case full && al.Omitted:
+			lines = append(lines, fmt.Sprintf("%s: omitted by server.workspaces.network.omit_agent_hosts, and "+
+				"reached anyway through its full egress", al.Component))
+
+			continue
+		case full:
+			lines = append(lines, fmt.Sprintf("%s: reached through its full egress", al.Component))
+
+			continue
+		case al.Omitted:
 			lines = append(lines, fmt.Sprintf("%s: omitted by server.workspaces.network.omit_agent_hosts", al.Component))
 
 			continue

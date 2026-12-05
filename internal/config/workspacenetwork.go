@@ -29,6 +29,31 @@ type WorkspaceNetwork struct {
 	// the egress of a workspace whose golden carries them (#1230): the operator's control
 	// over what billet adds outside Egress's ceiling. Empty adds every carried agent's.
 	OmitAgentHosts []ImageComponent `yaml:"omit_agent_hosts,omitempty"`
+	// Level and PackageManagers are egress.level and egress.package_managers (#1320), as
+	// written; EgressShape says what they mean. Empty, the level is limited, with no
+	// package manager's hosts: a block written before levels were means what it meant.
+	Level           EgressLevel `yaml:"-"`
+	PackageManagers *bool       `yaml:"-"`
+	// Deny is egress.deny (#1320): IPv4 networks no workspace reaches whatever its level or
+	// list, at most MaxEgressDeny, never a request's or a golden's to change. A node behind
+	// NAT lists its own public address and its router's here.
+	Deny []string `yaml:"-"`
+	// RequireOwnAddress is egress.require_own_address (#1437): a workspace is placed only on
+	// a node whose registration says it learned its own public address and refuses it
+	// (node.egress.own_address). A node that says no or could not tell, or is too old to say,
+	// is placed none.
+	RequireOwnAddress bool `yaml:"-"`
+}
+
+// EgressShape is the egress's level and whether the package managers' hosts are added: as
+// written, and a level of limited given alone adds them, while a list given with no level
+// reads as it always has, limited with none of them.
+func (n *WorkspaceNetwork) EgressShape() (EgressLevel, bool) {
+	if n.PackageManagers != nil {
+		return n.Level, *n.PackageManagers
+	}
+
+	return n.Level, n.Level == EgressLimited
 }
 
 // UnmarshalYAML reads the block by hand, for a tier's reasons: `egress:` with nothing
@@ -61,17 +86,14 @@ func (n *WorkspaceNetwork) UnmarshalYAML(value *yaml.Node) error {
 		switch key.Value {
 		case "egress":
 			if val.Kind != yaml.MappingNode {
-				return fmt.Errorf("line %d: server.workspaces.network.egress must be a mapping with an allow "+
-					"list; a workspace's egress is always a list, and `allow: []` reaches only GitHub's runner "+
-					"endpoints", key.Line)
+				return fmt.Errorf("line %d: server.workspaces.network.egress must be a mapping: a workspace's "+
+					"egress is always a list or a level (none, limited or full), and `allow: []` reaches only "+
+					"GitHub's runner endpoints and the hosts billet adds", key.Line)
 			}
 
-			egress := &TierEgress{}
-			if err := egress.decode(val); err != nil {
+			if err := n.decodeEgress(val); err != nil {
 				return err
 			}
-
-			n.Egress = egress
 		case "preview_ports":
 			if err := val.Decode(&n.PreviewPorts); err != nil {
 				return fmt.Errorf("line %d: server.workspaces.network.preview_ports must be a list of TCP "+
@@ -88,14 +110,6 @@ func (n *WorkspaceNetwork) UnmarshalYAML(value *yaml.Node) error {
 	}
 
 	return nil
-}
-
-// CheckWorkspaceNetwork refuses an allowlist or preview ports admitted now as a
-// workspace's (the configuration's, a request's, a golden's declared default) that its
-// node could not apply with its coding agents' hosts: CheckWorkspaceNetworkWithin at
-// MaxWorkspaceEgressEntries, the rest of a node's MaxEgressEntries kept for those hosts.
-func CheckWorkspaceNetwork(where string, allow []string, ports []uint16) []error {
-	return CheckWorkspaceNetworkWithin(where, allow, ports, MaxWorkspaceEgressEntries)
 }
 
 // CheckWorkspaceNetworkWithin refuses an allowlist or preview ports a workspace's node
@@ -191,4 +205,70 @@ func agentComponentNames() string {
 	}
 
 	return strings.Join(names, ", ")
+}
+
+// decodeEgress reads server.workspaces.network.egress: allow, level, package_managers, deny and
+// require_own_address, each once, and no other key. Egress is always made, so a block naming a level alone is a list of
+// nothing under it.
+func (n *WorkspaceNetwork) decodeEgress(value *yaml.Node) error {
+	egress := &TierEgress{}
+
+	var seen []string
+
+	for i := 0; i+1 < len(value.Content); i += 2 {
+		key, val := value.Content[i], value.Content[i+1]
+
+		if slices.Contains(seen, key.Value) {
+			return fmt.Errorf("line %d: server.workspaces.network.egress names %q twice", key.Line, key.Value)
+		}
+
+		seen = append(seen, key.Value)
+
+		switch key.Value {
+		case "allow":
+			if err := val.Decode(&egress.Allow); err != nil {
+				return fmt.Errorf("line %d: server.workspaces.network.egress.allow must be a list of names and "+
+					"prefixes: %w", key.Line, err)
+			}
+		case "level":
+			var level string
+			if val.Kind != yaml.ScalarNode || val.Decode(&level) != nil {
+				return fmt.Errorf("line %d: server.workspaces.%w", key.Line, errNoEgressLevel)
+			}
+
+			n.Level = EgressLevel(level)
+		case "deny":
+			if err := val.Decode(&n.Deny); err != nil {
+				return fmt.Errorf("line %d: server.workspaces.network.egress.deny must be a list of IPv4 networks: "+
+					"%w", key.Line, err)
+			}
+		case "require_own_address":
+			// A BLANK OR NULL VALUE IS REFUSED, never read as false: the YAML decoder leaves a bool
+			// as it was for one, and a template that rendered nothing would place freely.
+			if val.Kind != yaml.ScalarNode || val.Tag == "!!null" {
+				return fmt.Errorf("line %d: server.workspaces.network.egress.require_own_address must be true or "+
+					"false", key.Line)
+			}
+
+			if err := val.Decode(&n.RequireOwnAddress); err != nil {
+				return fmt.Errorf("line %d: server.workspaces.network.egress.require_own_address must be true or "+
+					"false: %w", key.Line, err)
+			}
+		case "package_managers":
+			var on bool
+			if err := val.Decode(&on); err != nil {
+				return fmt.Errorf("line %d: server.workspaces.network.egress.package_managers must be true or "+
+					"false: %w", key.Line, err)
+			}
+
+			n.PackageManagers = &on
+		default:
+			return fmt.Errorf("line %d: server.workspaces.network.egress has no key %q (allow, level, "+
+				"package_managers, deny, require_own_address)", key.Line, key.Value)
+		}
+	}
+
+	n.Egress = egress
+
+	return nil
 }

@@ -85,15 +85,15 @@ func (c *Controller) launchApplicationBuild(ctx context.Context, g workspace.Gol
 		return c.alloc.FailGolden(ctx, g.ID, workspace.GoldenBuilding, err.Error())
 	}
 
-	if target, ok := c.wire.WorkspaceTargetOf(b.Node); ok && target.Wire < nodeapi.VersionApplicationGolden {
+	if target, ok := c.wire.WorkspaceTargetOf(b.Node); ok && target.Wire < nodeapi.VersionApplicationStarts {
 		return c.alloc.FailGolden(ctx, g.ID, workspace.GoldenBuilding, fmt.Sprintf("its host's node process "+
 			"speaks wire %d, below the %d an application's build needs", target.Wire,
-			nodeapi.VersionApplicationGolden))
+			nodeapi.VersionApplicationStarts))
 	}
 
 	_, _, err := c.StartAt(ctx, b, nodeapi.CommandGoldenBuild, nodeapi.WorkspaceCommand{
 		Image: g.Image, VCPU: g.VCPU, Memory: g.Memory, Application: applicationOf(g),
-	}, nodeapi.VersionApplicationGolden)
+	}, nodeapi.VersionApplicationStarts)
 
 	return err
 }
@@ -220,7 +220,7 @@ func (c *Controller) askHeld(ctx context.Context, g workspace.Golden, b workspac
 	res, _, err := c.Ask(askCtx, b.Node, nodeapi.CommandGoldenHeld, nodeapi.WorkspaceCommand{
 		Compute: b.ID, Provider: b.Provider, Application: applicationOf(g), Deliveries: deliveries,
 	}, nodeplane.WorkspaceDispatch{Incarnation: b.HolderIncarnation, Provider: b.Provider,
-		MinWire: nodeapi.VersionApplicationGolden})
+		MinWire: nodeapi.VersionApplicationStarts})
 	if err != nil {
 		return nodeapi.GoldenHold{}, err
 	}

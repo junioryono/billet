@@ -7,6 +7,7 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -37,7 +38,10 @@ func TestRealProbeSuspendScratch(t *testing.T) {
 		t.Skip("set BILLET_TEST_SUSPEND_PROBE=1 to probe #514's scratch on a prepared host")
 	}
 
-	env := requireRealHost(t)
+	env, ok := requireRealHost(t)
+	if !ok {
+		return
+	}
 
 	tag := os.Getenv("BILLET_TEST_SANDBOX_TAG")
 	if len(tag) != 6 {
@@ -129,7 +133,9 @@ func TestRealProbeSuspendScratch(t *testing.T) {
 
 	t.Cleanup(func() {
 		if mounted {
-			if out, err := exec.Command("umount", hostMount).CombinedOutput(); err != nil {
+			// A CLEANUP RUNS ONCE THE TEST'S CONTEXT IS CANCELLED, so it asks with one that is not.
+			if out, err := exec.CommandContext(context.WithoutCancel(t.Context()), "umount",
+				hostMount).CombinedOutput(); err != nil {
 				t.Errorf("unmount the scratch: %v: %s", err, out)
 			}
 		}
@@ -151,7 +157,7 @@ func TestRealProbeSuspendScratch(t *testing.T) {
 	if captureErr != nil {
 		// VARIANT 2, THE MOUNT MADE INSIDE THE VMM'S OWN MOUNT NAMESPACE, of a device node
 		// placed in the jail as the root disk's is.
-		if out, err := exec.Command("umount", hostMount).CombinedOutput(); err != nil {
+		if out, err := exec.CommandContext(t.Context(), "umount", hostMount).CombinedOutput(); err != nil {
 			t.Fatalf("unmount variant 1's scratch: %v: %s", err, out)
 		}
 
@@ -233,7 +239,8 @@ func TestRealProbeSuspendScratch(t *testing.T) {
 		deadline := time.Now().Add(20 * time.Second)
 
 		for {
-			out, err := exec.Command("mount", "-o", "nosuid,nodev,noexec", dm, hostMount).CombinedOutput()
+			out, err := exec.CommandContext(t.Context(), "mount", "-o", "nosuid,nodev,noexec", dm,
+				hostMount).CombinedOutput()
 			if err == nil {
 				mounted = true
 
@@ -278,7 +285,7 @@ func makeScratch(t *testing.T, dir, name string, size int64) (string, string, st
 		}
 	})
 
-	out, err := exec.Command("losetup", "--find", "--show", file).Output()
+	out, err := exec.CommandContext(t.Context(), "losetup", "--find", "--show", file).Output()
 	if err != nil {
 		t.Fatalf("losetup: %v", err)
 	}
@@ -286,7 +293,8 @@ func makeScratch(t *testing.T, dir, name string, size int64) (string, string, st
 	loop := strings.TrimSpace(string(out))
 
 	t.Cleanup(func() {
-		if out, err := exec.Command("losetup", "-d", loop).CombinedOutput(); err != nil {
+		if out, err := exec.CommandContext(context.WithoutCancel(t.Context()), "losetup", "-d",
+			loop).CombinedOutput(); err != nil {
 			t.Errorf("detach %s: %v: %s", loop, err, out)
 		}
 	})
@@ -299,7 +307,7 @@ func makeScratch(t *testing.T, dir, name string, size int64) (string, string, st
 	table := fmt.Sprintf("0 %d crypt aes-xts-plain64 %s 0 %s 0\n", size/512, hex.EncodeToString(key), loop)
 	clear(key)
 
-	create := exec.Command("dmsetup", "create", name)
+	create := exec.CommandContext(t.Context(), "dmsetup", "create", name)
 	create.Stdin = strings.NewReader(table)
 
 	if out, err := create.CombinedOutput(); err != nil {
@@ -307,7 +315,8 @@ func makeScratch(t *testing.T, dir, name string, size int64) (string, string, st
 	}
 
 	t.Cleanup(func() {
-		if out, err := exec.Command("dmsetup", "remove", name).CombinedOutput(); err != nil {
+		if out, err := exec.CommandContext(context.WithoutCancel(t.Context()), "dmsetup", "remove",
+			name).CombinedOutput(); err != nil {
 			t.Errorf("dmsetup remove %s: %v: %s", name, err, out)
 		}
 	})
@@ -318,7 +327,7 @@ func makeScratch(t *testing.T, dir, name string, size int64) (string, string, st
 func s514run(t *testing.T, name string, args ...string) {
 	t.Helper()
 
-	if out, err := exec.Command(name, args...).CombinedOutput(); err != nil {
+	if out, err := exec.CommandContext(t.Context(), name, args...).CombinedOutput(); err != nil {
 		t.Fatalf("%s %s: %v: %s", name, strings.Join(args, " "), err, out)
 	}
 }
@@ -455,7 +464,7 @@ func killProved(t *testing.T, p *Provider, j jail, pid int) {
 
 	deadline := time.Now().Add(10 * time.Second)
 	for time.Now().Before(deadline) {
-		if err := unix.Kill(pid, 0); err == syscall.ESRCH {
+		if err := unix.Kill(pid, 0); errors.Is(err, syscall.ESRCH) {
 			return
 		}
 
@@ -471,7 +480,9 @@ func restoreFrom(t *testing.T, p *Provider, j jail, files snapshotFiles, memGiB 
 	t.Helper()
 
 	sock := "/s514.sock"
-	cmd := exec.Command("chroot", j.root(), "/"+j.execName, "--api-sock", sock)
+	// ITS OWN CLEANUP ENDS IT, which runs once the test's context is cancelled.
+	cmd := exec.CommandContext(context.WithoutCancel(t.Context()), "chroot", j.root(), "/"+j.execName, "--api-sock",
+		sock)
 	cmd.SysProcAttr = &syscall.SysProcAttr{Pdeathsig: syscall.SIGKILL}
 
 	if err := cmd.Start(); err != nil {
@@ -482,7 +493,10 @@ func restoreFrom(t *testing.T, p *Provider, j jail, files snapshotFiles, memGiB 
 	go func() { done <- cmd.Wait() }()
 
 	t.Cleanup(func() {
-		_ = cmd.Process.Kill()
+		if err := cmd.Process.Kill(); err != nil && !errors.Is(err, os.ErrProcessDone) {
+			t.Errorf("kill the restoring firecracker: %v", err)
+		}
+
 		<-done
 		_ = os.Remove(filepath.Join(j.root(), strings.TrimPrefix(sock, "/")))
 	})

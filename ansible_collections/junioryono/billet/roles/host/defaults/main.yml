@@ -393,8 +393,11 @@ billet_ceph_keyring_path: /etc/ceph/ceph.client.billet.keyring
 billet_ceph_homes_pool_quota_gib: 0
 
 billet_alert_email: ""
-# The wear, as a percentage of an OSD drive's rated endurance, at which the Ceph
-# health alert mails DEVICE_WEAR once (junioryono/billet#949); 0 turns it off.
+# The wear, as a percentage of a drive's rated endurance, at which the Ceph health
+# alert mails it once (junioryono/billet#949): each OSD drive Ceph lists, and each
+# NVMe drive of the host smartctl reads, whether or not Ceph answers or the drive is
+# an OSD, a node's root pool included (#707); 0 turns it off. While it mails, the
+# role keeps smartd off, and turning it off does not start smartd again.
 billet_ceph_wear_alert_percent: 80
 billet_alert_from: ""
 billet_smtp_host: email-smtp.us-west-2.amazonaws.com

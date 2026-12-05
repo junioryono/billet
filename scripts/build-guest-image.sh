@@ -1695,8 +1695,43 @@ if [ "$hold_read" -ne 0 ] && [ "$hold_read" -ne 3 ]; then
 	exit 1
 fi
 if [ "$hold_read" -eq 0 ] && [ "$hold" = 1 ]; then
+	# AN APPLICATION'S BUILD BUILDS BEFORE IT HOLDS (#518), and holds whatever became of it:
+	# `billet guest golden build` removes any earlier record and records this attempt's
+	# outcome, which the hold answers from, so a build that failed, or recorded nothing, is
+	# answered unfit and never captured. Only an absent key is a plain build: one that could
+	# not be read, or reads anything but 1, is run with nothing to build, which records it
+	# unfit, and the guest holds as an application's rather than claiming the image alone.
+	hold_args=()
+	app_read=0
+	app=$(fetch golden-application) || app_read=$?
+	if [ "$app_read" -ne 3 ]; then
+		hold_args=(--application)
+		golden_read=0
+		golden_repository='' golden_commit='' golden_digest='' golden_timeout=''
+		if [ "$app_read" -ne 0 ] || [ "$app" != 1 ]; then
+			golden_read=1
+			log "could not read whether this golden build brings an application up, so it records itself unfit"
+		else
+			golden_repository=$(fetch golden-repository) || golden_read=$?
+			golden_commit=$(fetch golden-commit) || golden_read=$?
+			golden_digest=$(fetch golden-digest) || golden_read=$?
+			golden_timeout=$(fetch golden-build-timeout) || golden_read=$?
+		fi
+		if [ "$golden_read" -ne 0 ]; then
+			golden_repository='' golden_commit='' golden_digest='' golden_timeout=''
+			log "could not read what this application's build is of, so it builds nothing"
+		else
+			log "building this application's golden before its hold"
+		fi
+		if ! "${GUEST_BILLET:-/usr/libexec/billet/billet}" guest golden build \
+			--repository "$golden_repository" --commit "$golden_commit" \
+			--digest "$golden_digest" --timeout "$golden_timeout"; then
+			log "the application's build recorded nothing, so its hold answers it unfit"
+			hold_args+=(--unrecorded)
+		fi
+	fi
 	log "holding for a capture; nothing of a lease is read until this guest is released"
-	if ! "${GUEST_BILLET:-/usr/libexec/billet/billet}" guest hold; then
+	if ! "${GUEST_BILLET:-/usr/libexec/billet/billet}" guest hold ${hold_args[@]+"${hold_args[@]}"}; then
 		log "the hold ended without a release, so this guest runs nothing"
 		exit 1
 	fi
@@ -2660,22 +2695,45 @@ if [ "$workload_read" -eq 0 ] && [ "$workload" = workspace ]; then
 		fi
 	fi
 	# BILLET_GUEST_WORKSPACE_PREVIEWS_END
+	# BILLET_GUEST_WORKSPACE_STACK_START_BEGIN
+	# THE APPLICATION'S STACK (#518): a workspace restored from an application's golden, whose
+	# build recorded the declaration it was built from, starts its checkout services once its
+	# checkout, its secrets and its previews' URLs are in place, as a unit of its own and
+	# --no-block, so nothing here, the terminal and the agent included, waits on it. What
+	# became of the stack is the guest's word in /run/billet/stack.json, which decides
+	# nothing; one that does not start leaves the workspace as it is. The unit names the
+	# fixed checkout link, so nothing the metadata says is written into it.
+	if [ -x "${GUEST_BILLET:-/usr/libexec/billet/billet}" ] && [ -n "$workspace_checkout" ] &&
+		[ -f "${BILLET_GOLDEN_SPEC:-/var/lib/billet/golden-application.json}" ]; then
+		if systemd-run --unit=billet-golden-start.service --collect --quiet --no-block \
+			"${GUEST_BILLET:-/usr/libexec/billet/billet}" guest golden start 2>/dev/null; then
+			log "started the application's stack"
+		else
+			log "the application's stack was not started"
+		fi
+	fi
+	# BILLET_GUEST_WORKSPACE_STACK_START_END
 	# BILLET_GUEST_WORKSPACE_AGENT_STATE_START_BEGIN
 	# WHAT THE CODING AGENT IS DOING (#1324): the service that answers the host whether the
 	# agent's session is up and what its hooks last recorded, the guest's word. Root, read
 	# only, started in every workspace before the agent's own start, whether or not an agent
 	# starts, so its host is told none started rather than nothing; --no-block, and one that
 	# does not start leaves the host's read unknown, never the workspace's start.
-	# NO ATTEMPT AND NO RECORD BUT THIS WORKSPACE'S: a fork's /run is its snapshot's, whose
-	# source's attempt and its records would be answered as this workspace's agent, started
-	# or not. The attempt goes first, so a record left behind is no attempt's. rm names each
-	# link, never its target; anything that cannot be removed starts no service to answer it.
+	# AND ITS SUPERVISOR (#1391), which starts the agent again after a crash and says what it
+	# decided: started after the service, under the same conditions, outside the agent's unit.
+	# NO ATTEMPT, NO SUPERVISION, NO RESTART AND NO RECORD BUT THIS WORKSPACE'S: a fork's /run is
+	# its snapshot's, whose source's attempt, what its supervisor decided or was waiting on and
+	# its records would be answered as this workspace's agent, started or not. The attempt goes first, so a record
+	# left behind is no attempt's. rm names each link, never its target; anything that cannot
+	# be removed starts no service to answer it, and no supervisor.
 	agent_dir=${BILLET_AGENT_DIR:-/run/billet/agent}
 	agent_attempt=${BILLET_AGENT_ATTEMPT_FILE:-/run/billet/agent-attempt}
-	# EACH RECORD BY ITS OWN rm, AND ONLY A RECORD'S NAME (state.json or state.<32 hex>.json, as
-	# the agent's start judges one): no argument list a full directory could overflow, and no
-	# file of the account's that is not a record. Each rm's own status is the verdict: find's
-	# -delete answers 0 on macOS for what it could not remove.
+	agent_supervision=${BILLET_AGENT_SUPERVISION_FILE:-/run/billet/agent-supervision}
+	agent_restart=${BILLET_AGENT_RESTART_FILE:-/run/billet/agent-restart}
+	# EACH RECORD BY ITS OWN rm, AND ONLY A RECORD'S NAME (state.json, state.<32 hex>.json or
+	# exit.<32 hex>.json, as the agent's start judges one): no argument list a full directory
+	# could overflow, and no file of the account's that is not a record. Each rm's own status
+	# is the verdict: find's -delete answers 0 on macOS for what it could not remove.
 	# A DIRECTORY THAT CANNOT BE LISTED IS NOT AN EMPTY ONE: a glob says neither, so ls is
 	# asked first. The digits spelled out, in the C locale, so a range takes nothing Go's
 	# rule would not.
@@ -2684,18 +2742,25 @@ if [ "$workload_read" -eq 0 ] && [ "$workload" = workspace ]; then
 		if [ -e "$agent_dir" ] && ! ls -A -- "$agent_dir" >/dev/null 2>&1; then
 			return 1
 		fi
-		for record in "$agent_dir"/state.json "$agent_dir"/state.*.json; do
-			[[ ${record##*/} =~ ^state(\.[0123456789abcdef]{32})?\.json$ ]] || continue
+		for record in "$agent_dir"/state.json "$agent_dir"/state.*.json "$agent_dir"/exit.*.json; do
+			[[ ${record##*/} =~ ^(state(\.[0123456789abcdef]{32})?|exit\.[0123456789abcdef]{32})\.json$ ]] || continue
 			rm -f -- "$record" || return 1
 		done
 	}
 	if [ -x "${GUEST_BILLET:-/usr/libexec/billet/billet}" ]; then
-		if ! rm -f -- "$agent_attempt" || ! clear_agent_records; then
-			log "an earlier attempt or record of the coding agent's state could not be removed, so its state service does not start"
-		elif systemctl start --no-block billet-guest-agent-state.service 2>/dev/null; then
-			log "started the coding agent's state service"
+		if ! rm -f -- "$agent_attempt" || ! rm -f -- "$agent_supervision" "$agent_restart" || ! clear_agent_records; then
+			log "an earlier attempt or record of the coding agent's state could not be removed, so its state service and its supervisor do not start"
 		else
-			log "the coding agent's state service did not start, so its host cannot tell what it is doing"
+			if systemctl start --no-block billet-guest-agent-state.service 2>/dev/null; then
+				log "started the coding agent's state service"
+			else
+				log "the coding agent's state service did not start, so its host cannot tell what it is doing"
+			fi
+			if systemctl start --no-block billet-guest-agent-supervise.service 2>/dev/null; then
+				log "started the coding agent's supervisor"
+			else
+				log "the coding agent's supervisor did not start, so an agent that crashes is not started again"
+			fi
 		fi
 	fi
 	# BILLET_GUEST_WORKSPACE_AGENT_STATE_START_END
@@ -3930,7 +3995,12 @@ UNIT
 	# A WORKSPACE'S CODING AGENT (#1151), NOT ENABLED EITHER: its agent starts it, last in a
 	# workspace's start, with the request it writes. A oneshot that remains, so the tmux server
 	# the start leaves running stays in this unit's cgroup when the start returns, rather than
-	# the agent's, which systemd ends when the agent exits.
+	# the agent's, which systemd ends when the agent exits. NOTHING ELSE RUNS IN ITS CGROUP: its
+	# session's state, a settle's end and the settle's idle marker each take that cgroup holding
+	# a process to mean the agent is there, so the agent's supervisor is a unit of its own. ITS
+	# RELOAD IS THE SUPERVISOR'S RESTART (#1391): systemd refuses to reload a unit that is not
+	# active, so a stop stays a stop, and runs the reload in this cgroup; the start it runs acts
+	# only on the attempt the supervisor's restart names, under the start's own lock.
 	install -m 0644 /dev/stdin "$rootfs/etc/systemd/system/billet-guest-coding-agent.service" <<'UNIT'
 [Unit]
 Description=billet: start this workspace's coding agent in tmux
@@ -3940,6 +4010,7 @@ Type=oneshot
 RemainAfterExit=yes
 TimeoutStopSec=5
 ExecStart=/usr/libexec/billet/billet guest agent start --request /run/billet/agent-start.json
+ExecReload=/usr/libexec/billet/billet guest agent start --request /run/billet/agent-start.json --restart /run/billet/agent-restart
 StandardOutput=journal
 StandardError=journal
 UNIT
@@ -3957,6 +4028,25 @@ StartLimitIntervalSec=0
 [Service]
 Type=exec
 ExecStart=/usr/libexec/billet/billet guest agent serve
+Restart=always
+RestartSec=1
+StandardOutput=journal
+StandardError=journal
+UNIT
+
+	# THE CODING AGENT'S SUPERVISOR (#1391), NOT ENABLED EITHER: a workspace's agent starts it
+	# beside the state service. Root, OUTSIDE THE AGENT'S UNIT'S CGROUP, which it watches with
+	# the agent's attempt; when the agent ends unexpectedly, it restarts the agent's unit on a
+	# resume of its conversation, backed off, at most five times in a row, and records what it
+	# decided for the state service. Restarted whenever it ends; its count is in its record.
+	install -m 0644 /dev/stdin "$rootfs/etc/systemd/system/billet-guest-agent-supervise.service" <<'UNIT'
+[Unit]
+Description=billet: start this workspace's coding agent again after it crashes
+StartLimitIntervalSec=0
+
+[Service]
+Type=exec
+ExecStart=/usr/libexec/billet/billet guest agent supervise
 Restart=always
 RestartSec=1
 StandardOutput=journal

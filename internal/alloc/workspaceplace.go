@@ -15,20 +15,23 @@ import (
 // because nodeapi imports this package. A test holds the two equal.
 const WorkspacesWireVersion = 52
 
-// WorkspaceWireVersion is the oldest wire a workspace's VMM is placed on: the first
-// whose node hands its repository token to the guest's root receiver, never its
-// metadata (nodeapi.VersionTokenReceiver, #1191, mirrored for the same reason and held
-// equal by the same test), above the first that takes the workspace's secrets (67,
-// #1008), the first that takes its repository token, at its start and renewed (65), the
-// first that never answers a start refused for its store as one that started nothing
-// (64), claims its checkout only in the store it names (62), holds a fork's network
-// (61), proves it (59) and carries its network (58). An older node would start a
-// workspace whose token would reach its guest's metadata, or that could never be given
-// its secrets or a token, fail a create whose checkout an earlier attempt attached, claim
-// a checkout in a store the ledger does not name, let a fork reach the network before its
-// proof, or release it unproved. A golden build boots, and is placed from
-// WorkspacesWireVersion.
-const WorkspaceWireVersion = 79
+// WorkspaceWireVersion is the oldest wire a workspace's VMM is placed on, forked, suspended
+// and resumed: the first whose node refuses every workspace, whatever its level, the
+// networks its host is on and the operator's deny list, and applies a full one's every
+// public destination (nodeapi.VersionWorkspacePublic, #1320, mirrored for the same reason
+// and held equal by the same test), above the first that hands its repository token to the
+// guest's root receiver, never its metadata (79, #1191), the first that takes the
+// workspace's secrets (67, #1008), the first that takes its repository token, at its start
+// and renewed (65), the first that never answers a start refused for its store as one that
+// started nothing (64), claims its checkout only in the store it names (62), holds a fork's
+// network (61), proves it (59) and carries its network (58). An older node would start a
+// workspace that reaches its host's LAN where the LAN's addresses are public, drop its deny
+// list, or start a full one reaching nothing; one whose token would reach its guest's
+// metadata, or that could never be given its secrets or a token, fail a create whose
+// checkout an earlier attempt attached, claim a checkout in a store the ledger does not
+// name, let a fork reach the network before its proof, or release it unproved. A golden
+// build boots, and is placed from WorkspacesWireVersion.
+const WorkspaceWireVersion = 84
 
 // WorkspaceRecoveryWireVersion is the oldest wire a node may register at on a host
 // holding a workspace's VMM: the first that recovers one as the ledger says, its
@@ -56,10 +59,11 @@ const BrowserWireVersion = 66
 const ContextWireVersion = 68
 
 // ApplicationGoldenWireVersion is the oldest wire a golden build that declares an
-// application is placed on (nodeapi.VersionApplicationGolden, #518, mirrored and held equal
-// by the same test): an older node would build the image alone and never be asked the
-// claim its hold makes, and a golden recording an application must never be that.
-const ApplicationGoldenWireVersion = 82
+// application is placed on (nodeapi.VersionApplicationStarts, #518, mirrored and held equal
+// by the same test): an older node would build the image alone, or take the claim of a
+// guest that starts no stack in its workspaces, and a golden recording an application must
+// never be either.
+const ApplicationGoldenWireVersion = 86
 
 // SuspendsWireVersion is the oldest wire a registration says it suspends at
 // (nodeapi.VersionSealedSuspends, mirrored for the same reason and held equal by the same
@@ -81,6 +85,12 @@ func forksWorkspaces(reg NodeRegistration) bool {
 		reg.WireVersion >= SaidSuspendsWireVersion) || (reg.ForksWorkspaces && reg.WireVersion >= ForksWireVersion))
 }
 
+// OwnAddressWireVersion is the oldest wire a registration says at whether its node refuses its
+// own public address to every workspace (nodeapi.VersionOwnAddress, #1437, mirrored and held
+// equal by the wire's tests): below it the answer is recorded unknown, and a deployment that
+// requires one places such a node no workspace.
+const OwnAddressWireVersion = 85
+
 // ForksWireVersion is the oldest wire a registration says it forks at apart from
 // suspending (nodeapi.VersionWorkspaceForks, mirrored and held equal by the wire's tests).
 const ForksWireVersion = 72
@@ -93,7 +103,51 @@ type workspaceCaps struct {
 	suspends bool
 	forks    bool
 	browsers bool
-	wire     int64
+	// ownAddress is what its registration said about refusing its own public address
+	// (#1437), "" unknown.
+	ownAddress string
+	wire       int64
+}
+
+// ownAddressAdmits says whether c's host may be placed a workspace under the deployment's
+// requirement: any host when nothing is required, and otherwise only one that said yes.
+func (a *Allocator) ownAddressAdmits(c workspaceCaps) bool {
+	return !a.requireOwnAddress || c.ownAddress == OwnAddressYes
+}
+
+// WorkspaceHostOwnAddresses is what each host in contact that runs workspaces said, at its
+// newest registration, about refusing its own public address to every workspace (#1437):
+// OwnAddressYes, OwnAddressNo, OwnAddressCouldNotTell, or "" for one too old to say. What
+// `billet status` reports.
+func (a *Allocator) WorkspaceHostOwnAddresses(ctx context.Context) (map[string]string, error) {
+	out := map[string]string{}
+
+	err := a.db.View(ctx, func(q querier) error {
+		caps, err := readWorkspaceCaps(ctx, q)
+		if err != nil {
+			return err
+		}
+
+		for name, c := range caps {
+			if c.runs {
+				out[name] = c.ownAddress
+			}
+		}
+
+		return nil
+	})
+
+	return out, err
+}
+
+// ownAddressWords is what a refused placement says of the requirement: nothing when there is
+// none.
+func (a *Allocator) ownAddressWords() string {
+	if !a.requireOwnAddress {
+		return ""
+	}
+
+	return " that said it refuses its own public address (server.workspaces.network.egress.require_own_address)"
 }
 
 // readWorkspaceCaps reads every placeable host's workspace capability.
@@ -109,7 +163,7 @@ func readWorkspaceCaps(ctx context.Context, tx querier) (map[string]workspaceCap
 		out[row.Name] = workspaceCaps{
 			runs: row.RunsWorkspaces == 1, builds: row.BuildsGoldens == 1, store: row.GoldenStore,
 			suspends: row.SuspendsWorkspaces == 1, forks: row.ForksWorkspaces == 1, browsers: row.RunsBrowsers == 1,
-			wire: row.WireVersion,
+			ownAddress: row.OwnAddress, wire: row.WireVersion,
 		}
 	}
 
@@ -125,8 +179,8 @@ func suspensionSealable(ctx context.Context, tx querier) error {
 
 	switch {
 	case errors.Is(err, sql.ErrNoRows):
-		return fmt.Errorf("%w: this deployment has no sealing key to seal a suspension under; make one with "+
-			"billet sealing key init", ErrWorkspaceRefused)
+		return fmt.Errorf("%w: %w: this deployment has no sealing key to seal a suspension under; make one with "+
+			"billet sealing key init", ErrWorkspaceRefused, ErrNoSealingKey)
 	case err != nil:
 		return fmt.Errorf("alloc: read the current sealing key: %w", err)
 	}

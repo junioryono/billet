@@ -29,7 +29,7 @@ func FirecrackerOptions(cfg *config.Config) []firecracker.Option {
 		firecracker.WithLogger(slog.Default()),
 		firecracker.WithNodeName(cfg.Node.Name),
 		firecracker.WithEgress(egress.NewHost(EgressStateDir(cfg), slog.Default(),
-			egress.WithGuestBridges(guestBridges(cfg)...))),
+			egress.WithGuestBridges(guestBridges(cfg)...), egress.WithOwnAddresses(OwnAddresses(cfg)))),
 	}
 	if cfg.Node.Monitoring != nil {
 		opts = append(opts, firecracker.WithJobAccounting())
@@ -301,6 +301,22 @@ func EgressStateDir(cfg *config.Config) string {
 
 	return filepath.Join(cfg.Node.StateDir, egressStateDir)
 }
+
+// OwnAddresses is cfg's node's own public addresses as its probe answers them
+// (node.egress.own_address, #1437), kept under its state directory beside, never in, the
+// egress directory, whose every file named like a guest is read as one's record; nil for a
+// node that learns none.
+func OwnAddresses(cfg *config.Config) *egress.OwnAddresses {
+	if cfg == nil || cfg.Node == nil || cfg.Node.OwnAddressProbe() == "" {
+		return nil
+	}
+
+	return egress.NewOwnAddresses(filepath.Join(cfg.Node.StateDir, ownAddressesFile), cfg.Node.OwnAddressProbe(),
+		slog.Default())
+}
+
+// ownAddressesFile is where, under the node's state directory, its own addresses are kept.
+const ownAddressesFile = "own-addresses.json"
 
 // egressStateDir is where, under the node's state directory, each guest's policy is
 // kept for the next node process.

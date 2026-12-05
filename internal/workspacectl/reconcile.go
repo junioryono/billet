@@ -117,7 +117,7 @@ func (c *Controller) build(ctx context.Context, g workspace.Golden) error {
 		}
 
 		capture.Application, capture.ClearedTokens = applicationOf(g), cleared
-		dispatch.MinWire = nodeapi.VersionApplicationGolden
+		dispatch.MinWire = nodeapi.VersionApplicationStarts
 	}
 
 	res, incarnation, err := c.Ask(ctx, b.Node, nodeapi.CommandGoldenCapture, capture, dispatch)
@@ -878,11 +878,21 @@ func (c *Controller) compute(ctx context.Context, cmp workspace.Compute) error {
 		return c.endStart(ctx, cmp, fmt.Errorf("workspace %s cannot be started: %w", ws.ID, refused))
 	}
 
+	// A FULL WORKSPACE'S LIST IS EVERY PUBLIC DESTINATION, AND THE HOST'S NETWORKS AND THE
+	// OPERATOR'S DENY LIST ARE REFUSED TO EVERY WORKSPACE (#1320), which only a process at
+	// VersionWorkspacePublic does, so none is placed below it (alloc.WorkspaceWireVersion). A
+	// start whose host's process went older since waits for one that is not when it carries
+	// what an older one would misread: a full level, started as a list of nothing, or a deny
+	// list, dropped leniently.
+	full := network.Level.Effective() == config.EgressFull
+	deny := c.denied()
+	needsPublicWire := full || len(deny) > 0
+
 	body := nodeapi.WorkspaceCommand{
 		Workspace: ws.ID, Volume: ws.Volume, Owner: ws.Owner, Organisation: ws.Organisation,
 		Repository: ws.Repository, Store: cmp.StoreID,
 		Network: &nodeapi.WorkspaceNetwork{Allow: network.Allow, PreviewPorts: network.PreviewPorts,
-			Previews: c.previewURLs(ws.ID, network.PreviewPorts)},
+			Previews: c.previewURLs(ws.ID, network.PreviewPorts), Public: full, Deny: slices.Clone(deny)},
 	}
 
 	var kind nodeapi.CommandKind
@@ -950,6 +960,13 @@ func (c *Controller) compute(ctx context.Context, cmp workspace.Compute) error {
 	// went older since the check above holds the start for the next pass to judge, before
 	// anything is minted for it.
 	if ws.ConversationResumed && ws.State == workspace.StateCreating && target.Wire < ResumeWire {
+		return nil
+	}
+
+	if needsPublicWire && target.Wire < nodeapi.VersionWorkspacePublic {
+		c.log.Warn("a workspace's start waits for its host's node to apply a full egress or the deny list",
+			"workspace", ws.ID, "node", cmp.Node, "wire", target.Wire)
+
 		return nil
 	}
 
@@ -1093,8 +1110,9 @@ func (c *Controller) compute(ctx context.Context, cmp workspace.Compute) error {
 		body.Clone, noClone = cloneFor(ws, target, proved)
 	}
 
-	// A RESUMED CREATE GOES ONLY TO A PROCESS AT ResumeWire, read again at its dispatch: one
-	// that registered older since the check above takes nothing.
+	// A RESUMED CREATE GOES ONLY TO A PROCESS AT ResumeWire, and a full or denied start only to
+	// one at VersionWorkspacePublic, read again at its dispatch: one that registered older since
+	// the checks above takes nothing.
 	minWire := 0
 	if ws.ConversationResumed && ws.State == workspace.StateCreating {
 		minWire = ResumeWire
@@ -1111,6 +1129,10 @@ func (c *Controller) compute(ctx context.Context, cmp workspace.Compute) error {
 		// is ended, and one sent before goes again as it is, asking nothing.
 		return c.endStart(ctx, cmp, fmt.Errorf("workspace %s's task has no conversation its launch begins to "+
 			"ask it in", ws.ID))
+	}
+
+	if needsPublicWire {
+		minWire = max(minWire, nodeapi.VersionWorkspacePublic)
 	}
 
 	res, started, err := c.StartAt(ctx, cmp, kind, body, minWire)

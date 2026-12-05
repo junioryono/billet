@@ -29,12 +29,12 @@ import (
 // THE REAL THING, short of a real guest: the kernel's nftables, a bridge, and a guest
 // in a network namespace of its own, on each kind of interface.
 //
-// IT CHANGES THE FIREWALL AND THE DEVICES OF THE NAMESPACE IT RUNS IN, so it runs only
-// when asked, and only in one that is thrown away afterwards:
+// IT CHANGES THE FIREWALL AND THE DEVICES OF THE NAMESPACE IT RUNS IN, so it runs only when
+// asked, as root in the machine's own network namespace, and each test then runs itself in a
+// sandbox of its own (internal/realsandbox), whose namespace, and every name made in it, go
+// when it ends:
 //
-//	docker run --rm --privileged -v "$PWD":/src -w /src golang \
-//	  sh -c 'apt-get install -y nftables iproute2; BILLET_TEST_EGRESS_NETNS=1 \
-//	  go test -run TestRealEgress ./internal/egress'
+//	sudo BILLET_TEST_EGRESS_NETNS=1 go test -run TestRealEgress ./internal/egress
 const realEgressEnv = "BILLET_TEST_EGRESS_NETNS"
 
 var (
@@ -44,23 +44,19 @@ var (
 	realOutside  = netip.MustParseAddr("8.8.8.8")
 )
 
-func requireRealHost(t *testing.T) {
+// enterRealHost skips unless asked, as root, with nft and ip; and there runs the test in a
+// sandbox of its own (#1299), answering its tag, and false in the outer run, whose caller
+// returns at once: its test has run inside, and passed, failed or skipped there.
+func enterRealHost(t *testing.T) (string, bool) { //nolint:unparam // the tag keeps the shape realsandbox.Unsandboxed holds a way in to
 	t.Helper()
 
 	if os.Getenv(realEgressEnv) == "" {
-		t.Skipf("set %s=1, in a network namespace that is thrown away, to run this", realEgressEnv)
+		t.Skipf("set %s=1, as root in the machine's own network namespace, to run this in a sandbox of its own",
+			realEgressEnv)
 	}
 
 	if os.Geteuid() != 0 {
 		t.Skip("not root: this creates devices, namespaces and firewall tables")
-	}
-
-	// NEVER THE MACHINE'S OWN NAMESPACE: these drop the egress tables a node's guests
-	// depend on, before any exclusion is taken.
-	same, err := sameNamespaceFile("/proc/thread-self/ns/net", "/proc/1/ns/net")
-	if err != nil || same {
-		t.Fatalf("%s is set, and this runs in the machine's own network namespace or could not tell (%v): run it "+
-			"in one that is thrown away", realEgressEnv, err)
 	}
 
 	for _, bin := range []string{"nft", "ip"} {
@@ -68,6 +64,152 @@ func requireRealHost(t *testing.T) {
 			t.Skipf("%s is not installed: %v", bin, err)
 		}
 	}
+
+	if RealSandbox == nil {
+		t.Fatal("RealSandbox is not set, so this test cannot enter a sandbox")
+	}
+
+	// EVERYTHING ABOVE SKIPS BEFORE ANY SANDBOX IS MADE.
+	tag, ok := RealSandbox(t)
+	if !ok {
+		return "", false
+	}
+
+	return tag, true
+}
+
+// requireRealHost proves this run is inside the sandbox its test entered, and answers its
+// tag: what drops the namespace's tables, or makes its devices and namespaces, acts there
+// alone, never in a namespace a node's guests depend on.
+func requireRealHost(t *testing.T) string {
+	t.Helper()
+
+	if InRealSandbox == nil {
+		t.Fatal("InRealSandbox is not set, so whether this runs in a sandbox could not be told")
+	}
+
+	return InRealSandbox(t)
+}
+
+// addGuardRules loads script, which adds rules, and sets and chains, to the guard's table, and
+// takes away what it added alone when the test ends: each rule by the handle the kernel echoed,
+// one for every rule the script names, then each chain and set the script made that was not
+// there before, in that order, since a rule holds what it names. The table, and whatever it held,
+// is the sandbox's own and stays.
+func addGuardRules(t *testing.T, script string) {
+	t.Helper()
+
+	// WHAT THE GUARD HOLDS BEFORE, from one listing that must be read: a set or chain this test
+	// takes away is one it made, never one it could not tell was there.
+	held := guardObjects(t)
+
+	var made [][]string
+
+	rules := 0
+
+	for _, line := range strings.Split(script, "\n") {
+		f := strings.Fields(line)
+
+		switch {
+		case len(f) > 4 && (f[0] == "add" || f[0] == "insert") && f[1] == "rule":
+			rules++
+		case len(f) > 4 && f[0] == "add" && (f[1] == "set" || f[1] == "chain") && f[2] == "inet" && f[3] == "billet_guard":
+			if strings.ContainsAny(f[4], `"'`) {
+				t.Fatalf("the guard's script names %s %s quoted, which its listing would not match: %s", f[1], f[4], line)
+			}
+
+			if !held[f[1]+" "+f[4]] {
+				made = append(made, []string{f[1], f[4]})
+			}
+		case len(f) > 1 && (f[0] == "add" || f[0] == "create" || f[0] == "insert") && f[1] != "table":
+			// A KIND THIS DOES NOT TAKE AWAY (a map, an element, a flowtable) would be left.
+			t.Fatalf("the guard's script adds a %s, which this does not take away: %s", f[1], line)
+		}
+	}
+
+	cmd := exec.CommandContext(t.Context(), "nft", "-e", "-a", "-f", "-")
+	cmd.Stdin = strings.NewReader(script)
+
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("install the guard's rules: %v: %s", err, out)
+	}
+
+	// TAKEN AWAY WHATEVER IS FOUND, registered before the count is judged: the batch is in.
+	handles := guardRuleHandles(string(out))
+
+	t.Cleanup(func() {
+		for _, h := range handles {
+			gone(t, "nft", "delete", "rule", "inet", "billet_guard", h.chain, "handle", h.handle)
+		}
+
+		// CHAINS BEFORE SETS: a chain this test made holds rules naming its sets.
+		slices.SortStableFunc(made, func(a, b []string) int { return strings.Compare(a[0], b[0]) })
+
+		for _, m := range made {
+			gone(t, "nft", "delete", m[0], "inet", "billet_guard", m[1])
+		}
+	})
+
+	if len(handles) != rules {
+		t.Fatalf("nft echoed %d handles for the %d rules added to the guard, so they could not all be taken away: %s",
+			len(handles), rules, out)
+	}
+}
+
+// guardObjects is every set and chain the guard's table holds, as "set NAME" and "chain NAME",
+// from a listing that must be read: none where the table is not there.
+func guardObjects(t *testing.T) map[string]bool {
+	t.Helper()
+
+	out, err := exec.CommandContext(t.Context(), "nft", "list", "table", "inet", "billet_guard").CombinedOutput()
+
+	held := map[string]bool{}
+
+	switch {
+	case err != nil && strings.Contains(string(out), "No such file or directory"):
+		return held
+	case err != nil:
+		t.Fatalf("read the guard's table, so what this test adds could not be told from what it held: %v: %s", err, out)
+	}
+
+	for _, line := range strings.Split(string(out), "\n") {
+		if f := strings.Fields(line); len(f) >= 3 && (f[0] == "set" || f[0] == "chain") && f[2] == "{" {
+			held[f[0]+" "+f[1]] = true
+		}
+	}
+
+	return held
+}
+
+// gone runs a command that takes away what this test made, and fails the test if it could not.
+func gone(t *testing.T, args ...string) {
+	t.Helper()
+
+	if out, err := exec.CommandContext(context.WithoutCancel(t.Context()), args[0], args[1:]...).CombinedOutput(); err != nil {
+		t.Errorf("take away what this test added, %s: %v: %s", strings.Join(args, " "), err, out)
+	}
+}
+
+// echoedRule is one rule nft -e -a echoed, by its chain and handle.
+type echoedRule struct{ chain, handle string }
+
+// guardRuleHandles is each rule nft -e -a echoed as added to the guard's table, by its chain
+// and handle: never a table's, a chain's or a set's.
+func guardRuleHandles(echo string) []echoedRule {
+	var rules []echoedRule
+
+	for _, line := range strings.Split(echo, "\n") {
+		f := strings.Fields(line)
+		if len(f) < 7 || (f[0] != "add" && f[0] != "insert") || f[1] != "rule" || f[2] != "inet" ||
+			f[3] != "billet_guard" || f[len(f)-2] != "handle" || f[len(f)-3] != "#" {
+			continue
+		}
+
+		rules = append(rules, echoedRule{chain: f[4], handle: f[len(f)-1]})
+	}
+
+	return rules
 }
 
 func sh(t *testing.T, args ...string) {
@@ -121,11 +263,14 @@ func inNamespace(t *testing.T, name string, fn func()) {
 // realNetwork is a guest, an interface billet filters it on, and an internet beyond
 // the host with listeners on it.
 type realNetwork struct {
-	t        *testing.T
-	guestNS  string
-	netNS    string
-	iface    string
-	network  string
+	t       *testing.T
+	guestNS string
+	netNS   string
+	iface   string
+	network string
+	// wan is the internet's end of the uplink, in netNS; tag is what this network's names
+	// carry, the sandbox's tag and its kind's letter.
+	wan, tag string
 	gateway  netip.Addr
 	upstream *realUpstream
 	// other is an address of the host's that is not the guest's gateway, with a
@@ -246,49 +391,50 @@ func newRealNetwork(t *testing.T, kind Kind) *realNetwork {
 // gatewayResolver says so: a workspace's veth, which holds no resolver of its own.
 func newRealNetworkWith(t *testing.T, kind Kind, gatewayResolver bool) *realNetwork {
 	t.Helper()
-	requireRealHost(t)
 
-	tag := "b"
+	// EVERY NAME CARRIES THE SANDBOX'S TAG, so it is this run's alone wherever it is seen, and
+	// each fits a link's fifteen characters.
+	tag := requireRealHost(t) + "b"
 	subnet := "172.31.91"
 	six := "fd00:54b"
 
 	if kind == Routed {
-		tag, subnet, six = "r", "172.31.92", "fd00:54c"
+		tag, subnet, six = strings.TrimSuffix(tag, "b")+"r", "172.31.92", "fd00:54c"
 	}
 
 	n := &realNetwork{
-		t: t, guestNS: "egress-guest-" + tag, netNS: "egress-net-" + tag, iface: "egresstap" + tag,
-		network: "egressbr" + tag, gateway: netip.MustParseAddr(subnet + ".1"), upstream: &realUpstream{},
+		t: t, guestNS: "egress-guest-" + tag, netNS: "egress-net-" + tag, iface: "et" + tag, network: "eb" + tag,
+		wan: "ew" + tag, tag: tag, gateway: netip.MustParseAddr(subnet + ".1"), upstream: &realUpstream{},
 		outside6: netip.MustParseAddr(six + ":2::1"), guestAddr: netip.MustParseAddr(subnet + ".2"),
 	}
 
-	uplink, wan := "egressup"+tag, "egresswan"+tag
+	uplink, wan := "eu"+tag, n.wan
 
 	// A THROWN-AWAY NAMESPACE STARTS WITH IT DOWN, and a resolver reaches its upstream on the
 	// gateway's address over it, so every name would time out as if the rules had dropped it.
 	sh(t, "ip", "link", "set", "lo", "up")
 
-	clearOut := func() {
-		for _, args := range [][]string{
-			{"ip", "netns", "del", n.guestNS}, {"ip", "netns", "del", n.netNS},
-			{"ip", "link", "del", n.network}, {"ip", "link", "del", n.iface}, {"ip", "link", "del", uplink},
-		} {
-			takeAway(args...)
+	// EACH NAME TAKEN AWAY ONLY ONCE THIS RUN HAS MADE IT: an add refused because the name is
+	// held fails here, and leaves what holds it alone.
+	made := func(args ...string) {
+		t.Helper()
+		sh(t, args...)
+
+		gone := []string{"ip", "netns", "del", args[len(args)-1]}
+		if args[1] == "link" {
+			gone = []string{"ip", "link", "del", args[3]}
 		}
+
+		t.Cleanup(func() { takeAway(gone...) })
 	}
 
-	// BEFORE AS WELL: a named namespace is a file under /run/netns, which unshare -n does not
-	// hide, so a run that was killed leaves it to refuse the next.
-	clearOut()
-	t.Cleanup(clearOut)
-
-	sh(t, "ip", "netns", "add", n.guestNS)
-	sh(t, "ip", "netns", "add", n.netNS)
-	sh(t, "ip", "link", "add", n.iface, "type", "veth", "peer", "name", "eth0", "netns", n.guestNS)
+	made("ip", "netns", "add", n.guestNS)
+	made("ip", "netns", "add", n.netNS)
+	made("ip", "link", "add", n.iface, "type", "veth", "peer", "name", "eth0", "netns", n.guestNS)
 	sh(t, "ip", "link", "set", n.iface, "up")
 
 	if kind == BridgePort {
-		sh(t, "ip", "link", "add", n.network, "type", "bridge")
+		made("ip", "link", "add", n.network, "type", "bridge")
 		sh(t, "ip", "addr", "add", n.gateway.String()+"/24", "dev", n.network)
 		sh(t, "ip", "link", "set", n.network, "up")
 		sh(t, "ip", "link", "set", n.iface, "master", n.network)
@@ -307,7 +453,7 @@ func newRealNetworkWith(t *testing.T, kind Kind, gatewayResolver bool) *realNetw
 	// locally where the guard would judge it.
 	wide := map[Kind]string{BridgePort: "192.0.2", Routed: "192.0.3"}[kind]
 
-	sh(t, "ip", "link", "add", uplink, "type", "veth", "peer", "name", wan, "netns", n.netNS)
+	made("ip", "link", "add", uplink, "type", "veth", "peer", "name", wan, "netns", n.netNS)
 	sh(t, "ip", "addr", "add", wide+".1/24", "dev", uplink)
 	sh(t, "ip", "link", "set", uplink, "up")
 	sh(t, "ip", "-n", n.netNS, "addr", "add", wide+".2/24", "dev", wan)
@@ -352,16 +498,7 @@ add rule inet billet_guard input iifname %q ct status dnat ct original proto-dst
 add rule inet billet_guard input iifname %q meta nfproto ipv4 counter drop
 `, n.network, n.network, n.network, GuardRuleComment, n.network)
 
-	cmd := exec.CommandContext(t.Context(), "nft", "-f", "-")
-	cmd.Stdin = strings.NewReader(script)
-
-	if out, err := cmd.CombinedOutput(); err != nil {
-		t.Fatalf("install the guard: %v: %s", err, out)
-	}
-
-	t.Cleanup(func() {
-		takeAway("nft", "delete", "table", "inet", "billet_guard")
-	})
+	addGuardRules(t, script)
 
 	n.other = netip.MustParseAddr(wide + ".1")
 	n.listen(n.other, guestCachePort)
@@ -569,21 +706,6 @@ func (n *realNetwork) mustBeRefused(addr netip.Addr, port uint16) {
 	}
 }
 
-// sameNamespaceFile says whether two namespace files name one namespace.
-func sameNamespaceFile(a, b string) (bool, error) {
-	ia, err := os.Stat(a)
-	if err != nil {
-		return false, err
-	}
-
-	ib, err := os.Stat(b)
-	if err != nil {
-		return false, err
-	}
-
-	return os.SameFile(ia, ib), nil
-}
-
 func realHost(t *testing.T, dir string) *Host {
 	t.Helper()
 
@@ -626,6 +748,10 @@ func realAttachment(n *realNetwork, kind Kind) Attachment {
 // interface, with the controls that make them mean something: every refused
 // destination is reachable before and after, so it is the rules that refused it.
 func TestRealEgress(t *testing.T) { //nolint:paralleltest // it owns the namespace's firewall.
+	if _, ok := enterRealHost(t); !ok {
+		return
+	}
+
 	for _, kind := range []Kind{BridgePort, Routed} {
 		t.Run(string(kind), func(t *testing.T) {
 			dropTables(t)
@@ -790,6 +916,10 @@ func (n *realNetwork) connect6() error {
 // up the same rules and what they already admitted. Between the two the guest resolves
 // nothing, and an address nothing admitted stays refused.
 func TestRealEgressSurvivesTheNodeProcess(t *testing.T) { //nolint:paralleltest // it owns the namespace's firewall.
+	if _, ok := enterRealHost(t); !ok {
+		return
+	}
+
 	dropTables(t)
 
 	n := newRealNetwork(t, BridgePort)
@@ -842,6 +972,10 @@ func TestRealEgressSurvivesTheNodeProcess(t *testing.T) { //nolint:paralleltest 
 // AN OPEN GUEST IS WATCHED AND NEVER STOPPED, AND A STOP HANDS IT BACK: its DNS answers
 // from the host's resolver once the node's is gone.
 func TestRealEgressWatchesAnOpenGuestAndHandsItBack(t *testing.T) { //nolint:paralleltest // it owns the namespace's firewall.
+	if _, ok := enterRealHost(t); !ok {
+		return
+	}
+
 	dropTables(t)
 
 	n := newRealNetwork(t, BridgePort)
@@ -890,6 +1024,10 @@ func TestRealEgressWatchesAnOpenGuestAndHandsItBack(t *testing.T) { //nolint:par
 // translation whatever became of the rule that made it, so the guest's next query from the
 // same port would otherwise reach a port nothing is bound to.
 func TestRealEgressMovesAHeldSocketToTheNextResolver(t *testing.T) { //nolint:paralleltest // it owns the namespace's firewall.
+	if _, ok := enterRealHost(t); !ok {
+		return
+	}
+
 	dropTables(t)
 
 	n := newRealNetwork(t, BridgePort)
@@ -988,18 +1126,14 @@ type aPeer struct {
 func (n *realNetwork) addPeer() aPeer {
 	n.t.Helper()
 
-	p := aPeer{ns: "egress-peer", iface: "egresstapp", addr: netip.MustParseAddr("172.31.91.3")}
+	p := aPeer{ns: "egress-peer-" + n.tag, iface: "ep" + n.tag, addr: netip.MustParseAddr("172.31.91.3")}
 
-	clearOut := func() {
-		takeAway("ip", "netns", "del", p.ns)
-		takeAway("ip", "link", "del", p.iface)
-	}
-
-	clearOut()
-	n.t.Cleanup(clearOut)
-
+	// EACH NAME TAKEN AWAY ONLY ONCE THIS RUN HAS MADE IT.
 	sh(n.t, "ip", "netns", "add", p.ns)
+	n.t.Cleanup(func() { takeAway("ip", "netns", "del", p.ns) })
+
 	sh(n.t, "ip", "link", "add", p.iface, "type", "veth", "peer", "name", "eth0", "netns", p.ns)
+	n.t.Cleanup(func() { takeAway("ip", "link", "del", p.iface) })
 	sh(n.t, "ip", "link", "set", p.iface, "master", n.network)
 	sh(n.t, "ip", "link", "set", p.iface, "up")
 	sh(n.t, "ip", "-n", p.ns, "addr", "add", p.addr.String()+"/24", "dev", "eth0")
@@ -1210,6 +1344,10 @@ func (w *frameWatch) staysAway(t *testing.T, marker string) {
 // source address and port, and any source address at all. Every refusal has its control, before
 // the list: the same bytes, arriving.
 func TestRealEgressHoldsAgainstForgedFrames(t *testing.T) { //nolint:paralleltest // it owns the namespace's firewall.
+	if _, ok := enterRealHost(t); !ok {
+		return
+	}
+
 	dropTables(t)
 
 	n := newRealNetwork(t, BridgePort)
@@ -1299,7 +1437,7 @@ func TestRealEgressHoldsAgainstForgedFrames(t *testing.T) { //nolint:paralleltes
 
 	// AN ADDRESS OFF THE SUBNET ALTOGETHER: a query is no way to have the host send its bytes
 	// wherever it said.
-	atUplink := watchFrames(t, n.netNS, "egresswanb")
+	atUplink := watchFrames(t, n.netNS, n.wan)
 
 	sendFrame(t, n.guestNS, ipv4Frame(bridge.HardwareAddr, guestMAC,
 		netip.MustParseAddrPort("192.0.2.2:41003"), gateway, aQuery(t, "reflected.attacker.test.", dnsmessage.TypeA)))
@@ -1335,6 +1473,10 @@ func TestRealEgressHoldsAgainstForgedFrames(t *testing.T) { //nolint:paralleltes
 // stands between it and a socket on the gateway is the host's rp_filter, and the role sets none. The
 // control shows it arrive with no rules at all: the rule is what closes it, at either setting.
 func TestRealEgressTurnsAwayAFrameTheBridgeDoesNotFilter(t *testing.T) { //nolint:paralleltest // it owns the namespace's firewall.
+	if _, ok := enterRealHost(t); !ok {
+		return
+	}
+
 	linkLocal := net.HardwareAddr{0x01, 0x80, 0xc2, 0x00, 0x00, 0x0e}
 
 	for _, tc := range []struct {
@@ -1408,6 +1550,10 @@ func TestRealEgressTurnsAwayAFrameTheBridgeDoesNotFilter(t *testing.T) { //nolin
 // is first shown to have opened the guest, then to close again. The first check, of rules that hold,
 // must not read as the job having run open.
 func TestRealEgressPutsBackRulesThatNoLongerHold(t *testing.T) { //nolint:paralleltest // it owns the namespace's firewall.
+	if _, ok := enterRealHost(t); !ok {
+		return
+	}
+
 	for _, tc := range []struct {
 		name string
 		take [][]string
@@ -1503,6 +1649,10 @@ func TestRealEgressPutsBackRulesThatNoLongerHold(t *testing.T) { //nolint:parall
 // process, an answer from its resolver, the list refused, what was admitted admitted, and its tap
 // free for a different guest with nothing of this one's left behind.
 func TestRealEgressRepairsWhatIsLeftOfAGuestsRules(t *testing.T) { //nolint:paralleltest // it owns the namespace's firewall.
+	if _, ok := enterRealHost(t); !ok {
+		return
+	}
+
 	for _, tc := range []struct {
 		name string
 		take [][]string
@@ -1593,6 +1743,10 @@ func TestRealEgressRepairsWhatIsLeftOfAGuestsRules(t *testing.T) { //nolint:para
 // since the tracker keeps what the rules did not. The file names its connections, which go before the
 // guest's rules come back, so the same socket reaches the new resolver.
 func TestRealEgressMovesAHeldSocketAcrossAFlushAndARestart(t *testing.T) { //nolint:paralleltest // it owns the namespace's firewall.
+	if _, ok := enterRealHost(t); !ok {
+		return
+	}
+
 	dropTables(t)
 
 	n := newRealNetwork(t, BridgePort)
@@ -1631,8 +1785,27 @@ func TestRealEgressMovesAHeldSocketAcrossAFlushAndARestart(t *testing.T) { //nol
 	n.mustBeRefused(realHardcode, 443)
 }
 
-// A GUEST NOTHING HERE CAN SERVE ASKS NOBODY: its redirect named a port this process does not hold.
-func TestRealEgressSendsAnUnservableGuestsDNSNowhere(t *testing.T) { //nolint:paralleltest // it owns the namespace's firewall.
+// mustBeClosed holds a guest to reaching nothing: a connect to an address it reached before fails,
+// and its resolver answers nothing. Its chain's drop is silent, so the connect waits out its timeout.
+func (n *realNetwork) mustBeClosed(reached netip.Addr) {
+	n.t.Helper()
+
+	if err := n.connect(reached, 443); err == nil {
+		n.t.Fatalf("a closed guest connected to %s", reached)
+	}
+
+	if _, err := n.resolve("udp4", n.gateway, "allowed.test."); err == nil {
+		n.t.Fatal("a closed guest was answered")
+	}
+}
+
+// A GUEST NOTHING CAN SERVE IS CLOSED WHOLE (#1450): its record unreadable and its rules a list's,
+// it reaches nothing, not even what it reached before, and its rules come off at its detach.
+func TestRealEgressClosesAGuestWithAnUnreadableRecord(t *testing.T) { //nolint:paralleltest // it owns the namespace's firewall.
+	if _, ok := enterRealHost(t); !ok {
+		return
+	}
+
 	dropTables(t)
 
 	n := newRealNetwork(t, BridgePort)
@@ -1649,46 +1822,150 @@ func TestRealEgressSendsAnUnservableGuestsDNSNowhere(t *testing.T) { //nolint:pa
 		t.Fatal(err)
 	}
 
+	// REACHED BEFORE, so a failure below is the drop's.
+	n.mustResolve("udp4", "allowed.test.", dnsmessage.RCodeSuccess)
+	n.mustConnect(realAllowed, 443)
+
 	h.Close()
 
 	if err := os.WriteFile(filepath.Join(dir, a.Key+recordSuffix), []byte("not json"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 
+	// STILL REACHED, its rules as the last process left them, so what fails below is the drop's.
+	n.mustConnect(realAllowed, 443)
+
 	next := realHost(t, dir)
 	next.Reconcile(t.Context(), map[string]bool{a.Key: true})
 
-	out, err := exec.CommandContext(t.Context(), "nft", "list", "chain", "ip", "billet_egress_nat", "dns_"+a.Key).CombinedOutput()
+	held, err := next.readRules(t.Context())
 	if err != nil {
-		t.Fatalf("%v: %s", err, out)
+		t.Fatal(err)
 	}
 
-	if strings.Contains(string(out), "redirect") || !strings.Contains(string(out), "drop") {
-		t.Fatalf("its redirect is still there:\n%s", out)
+	if !held.closes(a.Key, a.Interface, a.Kind) {
+		t.Fatal("the kernel's rules do not prove it closed")
 	}
 
-	out, err = exec.CommandContext(t.Context(), "nft", "list", "chain", "ip", "billet_egress_nat", "own_"+a.Key).CombinedOutput()
-	if err != nil {
-		t.Fatalf("%v: %s", err, out)
-	}
-
-	if !strings.Contains(string(out), "drop") || strings.Contains(string(out), "mark !=") {
-		t.Fatalf("a connection it holds would go on past the redirect:\n%s", out)
-	}
-
-	if _, err := n.resolve("udp4", n.gateway, "other.test."); err == nil {
-		t.Fatal("a guest nothing can serve was answered")
-	}
-
-	n.mustBeRefused(realHardcode, 443)
+	n.mustBeClosed(realAllowed)
 
 	next.Detach(t.Context(), a.Key)
+
+	out, err := exec.CommandContext(t.Context(), "nft", "list", "ruleset").CombinedOutput()
+	if err != nil {
+		t.Fatalf("%v: %s", err, out)
+	}
+
+	if strings.Contains(string(out), a.Key) {
+		t.Fatalf("what is left of it after its detach:\n%s", out)
+	}
+}
+
+// A LISTED GUEST WHOSE RULES A FLUSH TOOK AND THAT CANNOT HAVE THEM BACK IS CLOSED (#1450), on either
+// kind of interface: open after the flush, it reaches nothing once the next process has tried, a CI
+// job's end is owed, and the kernel's verdicts prove the drop. ONCE IT HAS GONE its rules come off,
+// and its interface takes the next guest, which reaches what its own list says.
+func TestRealEgressClosesAGuestWhoseRulesCannotGoBack(t *testing.T) { //nolint:paralleltest // it owns the namespace's firewall.
+	if _, ok := enterRealHost(t); !ok {
+		return
+	}
+
+	for _, kind := range []Kind{BridgePort, Routed} {
+		t.Run(string(kind), func(t *testing.T) {
+			dropTables(t)
+
+			n := newRealNetwork(t, kind)
+			dir := t.TempDir()
+			h := realHost(t, dir)
+			a := realAttachment(n, kind)
+
+			p, err := Compile([]string{"allowed.test"})
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			if err := h.Attach(t.Context(), a, p); err != nil {
+				t.Fatal(err)
+			}
+
+			n.mustResolve("udp4", "allowed.test.", dnsmessage.RCodeSuccess)
+			n.mustConnect(realAllowed, 443)
+			n.mustBeRefused(realHardcode, 443)
+
+			h.Close()
+
+			for _, table := range []string{"bridge billet_egress", "inet billet_egress_routed", "ip billet_egress_nat"} {
+				sh(t, append([]string{"nft", "delete", "table"}, strings.Fields(table)...)...)
+			}
+
+			// OPEN NOW, OR NOTHING BELOW CLOSED ANYTHING.
+			n.mustConnect(realHardcode, 443)
+			n.mustResolve("udp4", "allowed.test.", dnsmessage.RCodeSuccess)
+
+			// ITS GATEWAY CANNOT BE READ, SO ITS RULES CANNOT GO BACK.
+			next := realHost(t, dir)
+			next.addrOf = func(string) (netip.Prefix, error) { return netip.Prefix{}, errors.New("no such device") }
+
+			next.Reconcile(t.Context(), map[string]bool{a.Key: true})
+
+			held, err := next.readRules(t.Context())
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			if !held.closes(a.Key, a.Interface, a.Kind) {
+				t.Fatal("the kernel's rules do not prove it closed")
+			}
+
+			wantEnding := []string(nil)
+			if kind == BridgePort {
+				wantEnding = []string{a.Key}
+			}
+
+			if got := next.Ending(); !slices.Equal(got, wantEnding) {
+				t.Fatalf("Ending() = %v, want %v", got, wantEnding)
+			}
+
+			n.mustBeClosed(realHardcode)
+			n.mustBeClosed(realAllowed)
+
+			// GONE: its rules come off, and its interface is the next guest's.
+			next.Reconcile(t.Context(), map[string]bool{})
+
+			out, err := exec.CommandContext(t.Context(), "nft", "list", "ruleset").CombinedOutput()
+			if err != nil {
+				t.Fatalf("%v: %s", err, out)
+			}
+
+			if strings.Contains(string(out), a.Key) {
+				t.Fatalf("what is left of it once it has gone:\n%s", out)
+			}
+
+			next.addrOf = InterfaceAddress
+
+			other := a
+			other.Key = "billet-real-next"
+
+			if err := next.Attach(t.Context(), other, p); err != nil {
+				t.Fatalf("the next guest on its interface: %v", err)
+			}
+
+			n.mustResolve("udp4", "allowed.test.", dnsmessage.RCodeSuccess)
+			n.mustConnect(realAllowed, 443)
+			n.mustBeRefused(realHardcode, 443)
+			next.Detach(t.Context(), other.Key)
+		})
+	}
 }
 
 // A CONNECTION IS ITS OWNER'S. A guest forging a neighbour's source address and port joins that
 // neighbour's connection, whose redirect was chosen when it was made: without the rule it would
 // reach the neighbour's resolver under the neighbour's policy, or dnsmasq itself.
 func TestRealEgressKeepsAGuestOutOfItsNeighboursConnection(t *testing.T) { //nolint:paralleltest // it owns the namespace's firewall.
+	if _, ok := enterRealHost(t); !ok {
+		return
+	}
+
 	for _, tc := range []struct {
 		name    string
 		watched bool
@@ -1790,6 +2067,10 @@ func TestRealEgressKeepsAGuestOutOfItsNeighboursConnection(t *testing.T) { //nol
 // guest's policy, and in that guest's record. The guest's own off-list name, on the same connection,
 // is the control that the record would show it.
 func TestRealEgressKeepsAnUnwatchedNeighbourOutOfAGuestsConnection(t *testing.T) { //nolint:paralleltest // it owns the namespace's firewall.
+	if _, ok := enterRealHost(t); !ok {
+		return
+	}
+
 	dropTables(t)
 
 	n := newRealNetwork(t, BridgePort)
@@ -1852,6 +2133,10 @@ func TestRealEgressKeepsAnUnwatchedNeighbourOutOfAGuestsConnection(t *testing.T)
 // else off the list is. Without the rule the forward hook's drop would still stop it, and the guest
 // would sit in its timeout.
 func TestRealEgressRefusesAPeerAPrefixWouldAdmit(t *testing.T) { //nolint:paralleltest // it owns the namespace's firewall.
+	if _, ok := enterRealHost(t); !ok {
+		return
+	}
+
 	dropTables(t)
 
 	n := newRealNetwork(t, BridgePort)
@@ -1880,6 +2165,10 @@ func TestRealEgressRefusesAPeerAPrefixWouldAdmit(t *testing.T) { //nolint:parall
 // THE LIST STANDS ON ITS OWN WHEN THE NODE'S RULES ARE RENDERED FOR A KERNEL: overlapping
 // prefixes, which are an error to nft without auto-merge, and an empty list.
 func TestRealEgressTakesOverlappingPrefixes(t *testing.T) { //nolint:paralleltest // it owns the namespace's firewall.
+	if _, ok := enterRealHost(t); !ok {
+		return
+	}
+
 	dropTables(t)
 
 	n := newRealNetwork(t, BridgePort)
@@ -1919,6 +2208,10 @@ func TestRealEgressTakesOverlappingPrefixes(t *testing.T) { //nolint:paralleltes
 // back from its file's gateway and upstream. The upstream is off the gateway, so nothing
 // but that resolver can answer there, which the control in between proves.
 func TestRealEgressGivesAHandedOverRoutedGuestItsResolverBack(t *testing.T) { //nolint:paralleltest // it owns the namespace's firewall.
+	if _, ok := enterRealHost(t); !ok {
+		return
+	}
+
 	dropTables(t)
 
 	n := newRealNetworkWith(t, Routed, false)
@@ -1954,5 +2247,29 @@ func TestRealEgressGivesAHandedOverRoutedGuestItsResolverBack(t *testing.T) { //
 
 	if got := n.upstream.names(); !slices.Contains(got, "after.test") {
 		t.Fatalf("the upstream heard %q, want the restored resolver's question", got)
+	}
+}
+
+// THE GUARD'S RULES ARE TAKEN AWAY BY THE HANDLES NFT ECHOED, read from what nft -e -a echoes
+// (nftables 1.0.9, 2026-12-04): each added rule's own handle, never the table's or the chain's.
+func TestTheGuardsRulesAreKnownByTheHandlesNftEchoes(t *testing.T) {
+	t.Parallel()
+
+	echo := `add table inet billet_guard # handle 1
+add chain inet billet_guard input { type filter hook input priority filter; policy accept; } # handle 1
+add rule inet billet_guard input iifname "x" tcp dport { 53, 7718 } accept # handle 3
+add rule inet billet_guard input iifname "x" ct status dnat ct original proto-dst 53 accept comment "a comment" # handle 4
+# new generation 2 by process 3630917 (nft)
+`
+
+	echo += `insert rule inet billet_guard input iifname @guest_ifaces accept comment "x" # handle 7
+add rule inet billet_guard forward ct state established,related accept # handle 9
+add rule inet billet_guard forward iifname "y" counter drop
+`
+
+	want := []echoedRule{{"input", "3"}, {"input", "4"}, {"input", "7"}, {"forward", "9"}}
+	if got := guardRuleHandles(echo); !slices.Equal(got, want) {
+		t.Fatalf("guardRuleHandles = %v, want %v: each rule's own chain and handle, and none for a line without one",
+			got, want)
 	}
 }

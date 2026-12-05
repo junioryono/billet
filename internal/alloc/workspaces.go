@@ -306,9 +306,10 @@ func (a *Allocator) createWorkspaceTx(ctx context.Context, tx *sql.Tx, req Creat
 
 		node, site, cost, ok, err := a.placeWorkspaceCompute(ctx, tx, golden.VCPU, golden.Memory,
 			func(n nodeRow, c workspaceCaps) bool {
-				return c.runs && n.wire >= max(WorkspaceWireVersion, req.MinWire) && n.provider == golden.Provider &&
+				return c.runs && n.wire >= max(WorkspaceWireVersion, req.MinWire) &&
+					n.provider == golden.Provider &&
 					c.store == golden.StoreID && matching[n.name] && (golden.Shared || present[n.name]) &&
-					(req.ForkedFrom == "" || c.forks)
+					(req.ForkedFrom == "" || c.forks) && a.ownAddressAdmits(c)
 			})
 		if err != nil {
 			return err
@@ -316,8 +317,8 @@ func (a *Allocator) createWorkspaceTx(ctx context.Context, tx *sql.Tx, req Creat
 
 		if !ok {
 			return fmt.Errorf("%w for a workspace of golden %s: no host that runs workspaces on its "+
-				"store, with its fingerprint, has %d vCPU and %s free", ErrNoCapacity, golden.ID,
-				golden.VCPU, golden.Memory)
+				"store, with its fingerprint%s, has %d vCPU and %s free", ErrNoCapacity, golden.ID,
+				a.ownAddressWords(), golden.VCPU, golden.Memory)
 		}
 
 		wsID, err := newLeaseID()
@@ -472,7 +473,9 @@ func (a *Allocator) ForkWorkspace(ctx context.Context, sourceID, name, branch, b
 		}
 
 		// THE VIEW IS TAKEN ON THE SOURCE'S HOST, so only one that takes views is asked:
-		// refused before the fork or its view is recorded (#1070).
+		// refused before the fork or its view is recorded (#1070). The fork itself is placed
+		// on whichever host can run it, a full one's only where every public destination is
+		// applied (createWorkspaceTx, from its network).
 		if err := hostForks(ctx, tx, srcCompute.Node, "take a view of a workspace's checkout",
 			WorkspaceRecoveryWireVersion); err != nil {
 			return err
@@ -594,7 +597,7 @@ func (a *Allocator) requestWorkspace(ctx context.Context, id string, req workspa
 					return err
 				}
 
-				if err := hostSuspends(ctx, tx, c.Node, "suspend a workspace", SuspendsWireVersion); err != nil {
+				if err := hostSuspends(ctx, tx, c.Node, "suspend a workspace", max(SuspendsWireVersion, WorkspaceWireVersion)); err != nil {
 					return err
 				}
 
@@ -1189,8 +1192,9 @@ func (a *Allocator) BeginSuspend(ctx context.Context, id string, epoch int64) (w
 		}
 
 		// AND AGAIN WHERE THE GENERATION WOULD BE MADE, in its transaction: a host that
-		// registered since the request saying it no longer suspends is asked nothing.
-		if err := hostSuspends(ctx, tx, c.Node, "suspend a workspace", SuspendsWireVersion); err != nil {
+		// registered since the request saying it no longer suspends is asked nothing; nor is one
+		// that could not resume it, below WorkspaceWireVersion (#1320).
+		if err := hostSuspends(ctx, tx, c.Node, "suspend a workspace", max(SuspendsWireVersion, WorkspaceWireVersion)); err != nil {
 			return err
 		}
 
@@ -1391,7 +1395,8 @@ func (a *Allocator) BeginResume(ctx context.Context, id string, epoch int64) (wo
 
 		node, site, cost, ok, err := a.placeWorkspaceCompute(ctx, tx, golden.VCPU, golden.Memory,
 			func(n nodeRow, c workspaceCaps) bool {
-				return matches && c.runs && c.suspends && n.wire >= SuspendsWireVersion && n.name == gen.Node &&
+				return matches && c.runs && c.suspends && n.wire >= max(SuspendsWireVersion, WorkspaceWireVersion) &&
+					n.name == gen.Node && a.ownAddressAdmits(c) &&
 					n.provider == golden.Provider && c.store == gen.StoreID
 			})
 		if err != nil {
@@ -1399,10 +1404,16 @@ func (a *Allocator) BeginResume(ctx context.Context, id string, epoch int64) (wo
 		}
 
 		if !ok {
+			unsaid := ""
+			if a.requireOwnAddress {
+				unsaid = ", has not said it refuses its own public address " +
+					"(server.workspaces.network.egress.require_own_address)"
+			}
+
 			return fmt.Errorf("%w to resume workspace %s: host %s, which holds its generation, does not have "+
-				"%d vCPU and %s free, does not run workspaces now, or is no longer a host that can load it "+
+				"%d vCPU and %s free, does not run workspaces now%s, or is no longer a host that can load it "+
 				"(its provider, store or fingerprint changed)", ErrNoCapacity, ws.ID, gen.Node,
-				golden.VCPU, golden.Memory)
+				golden.VCPU, golden.Memory, unsaid)
 		}
 
 		computeID, err := newLeaseID()

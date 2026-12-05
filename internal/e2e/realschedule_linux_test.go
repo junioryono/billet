@@ -462,7 +462,10 @@ func keepTranscripts(t *testing.T, sh *homeShell, instance string) {
 // It skips without BILLET_TEST_LOGIN_HOLD and the test organisation's workspaces App, as
 // well as wherever the homes test does.
 func TestRealFirecrackerAScheduledRunOpensAPullRequest(t *testing.T) {
-	env := requireRealWorkspaceHost(t)
+	env, ok := requireRealWorkspaceHost(t)
+	if !ok {
+		return
+	}
 	homes := requireRealHomes(t)
 	live := requireMintedTokens(t)
 

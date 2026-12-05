@@ -220,6 +220,11 @@ type Allocator struct {
 	// aimed at. Empty is treated as pack; see WithPlacement.
 	placement config.PlacementPolicy
 
+	// requireOwnAddress places a workspace only on a host whose registration said it refuses
+	// its own public address (server.workspaces.network.egress.require_own_address, #1437);
+	// see WithOwnAddressRequired.
+	requireOwnAddress bool
+
 	// now is injectable so expiry can be tested without sleeping.
 	now func() time.Time
 
@@ -245,6 +250,14 @@ type Option func(*Allocator)
 // than one that shares a disk.
 func WithPlacement(p config.PlacementPolicy) Option {
 	return func(a *Allocator) { a.placement = p.Or() }
+}
+
+// WithOwnAddressRequired places a workspace, created or resumed, only on a host whose newest
+// registration said it learned its own public address and refuses it to every workspace
+// (#1437): a host that said it learns none, that has learned none yet, or that is too old to
+// say is placed none. A golden build and a browser session are placed as before.
+func WithOwnAddressRequired(require bool) Option {
+	return func(a *Allocator) { a.requireOwnAddress = require }
 }
 
 // WithClock replaces the clock. Test-only in practice.
@@ -2000,6 +2013,8 @@ func disruptionFor(reason string, started bool) (Disruption, bool) {
 		return DisruptionHeldPastLimit, true
 	case RootPoolFullReason:
 		return DisruptionRootPoolFull, true
+	case EgressUnrestoredReason:
+		return DisruptionEgressUnrestored, true
 	default:
 		return DisruptionReclaimed, true
 	}
@@ -2313,6 +2328,34 @@ type NodeRegistration struct {
 	// sessions (nodeapi.VersionBrowserSessions): a session is placed only on a host that
 	// said it, at that wire.
 	RunsBrowsers bool
+	// OwnAddress is what the node said about refusing its own public address to every
+	// workspace (nodeapi.VersionOwnAddress, #1437): OwnAddressYes, OwnAddressNo or
+	// OwnAddressCouldNotTell, recorded only at OwnAddressWireVersion and from a node that runs
+	// workspaces. Anything else, or a node below that wire, is recorded unknown.
+	OwnAddress string
+}
+
+// What a registration said about refusing its node's own public address (#1437), as the
+// ledger's nodes.own_address holds it; "" is unknown.
+const (
+	OwnAddressYes          = "yes"
+	OwnAddressNo           = "no"
+	OwnAddressCouldNotTell = "could-not-tell"
+)
+
+// recordedOwnAddress is what of reg's own-address answer is recorded: one of the three only
+// from a node at OwnAddressWireVersion that runs workspaces, and unknown otherwise.
+func recordedOwnAddress(reg NodeRegistration) string {
+	if !reg.RunsWorkspaces || reg.WireVersion < OwnAddressWireVersion {
+		return ""
+	}
+
+	switch reg.OwnAddress {
+	case OwnAddressYes, OwnAddressNo, OwnAddressCouldNotTell:
+		return reg.OwnAddress
+	default:
+		return ""
+	}
 }
 
 // droppedArchitectures is what a non-empty report leaves out of the recorded list,
@@ -2900,6 +2943,7 @@ func (a *Allocator) RegisterNode(ctx context.Context, reg NodeRegistration) (int
 			SuspendsWorkspaces: boolInt(reg.SuspendsWorkspaces && reg.RunsWorkspaces &&
 				reg.WireVersion >= SuspendsWireVersion),
 			ForksWorkspaces: boolInt(forksWorkspaces(reg)),
+			OwnAddress:      recordedOwnAddress(reg),
 		}); err != nil {
 			return fmt.Errorf("alloc: record what node %s does with workspaces: %w", name, err)
 		}

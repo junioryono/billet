@@ -8,7 +8,6 @@ import (
 	"crypto/rand"
 	"errors"
 	"fmt"
-	"io"
 	"log/slog"
 	"os"
 	"os/exec"
@@ -20,7 +19,7 @@ import (
 
 // fromRandom is crypto/rand's reader, which on Linux is getrandom: the kernel's RNG,
 // reseeded by the time regenerate reads it.
-var fromRandom io.Reader = rand.Reader
+var fromRandom = rand.Reader
 
 // New is the barrier for this guest, reading the kernel log's last record now, which
 // is the point a reseed must come after: call it when the hold begins, in the golden,

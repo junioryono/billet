@@ -15,6 +15,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"net/netip"
 	"slices"
 	"strings"
 	"time"
@@ -27,6 +28,7 @@ import (
 	"github.com/junioryono/billet/internal/nodeapi"
 	"github.com/junioryono/billet/internal/nodeplane"
 	"github.com/junioryono/billet/internal/workspace"
+	"github.com/junioryono/billet/internal/workspacenet"
 )
 
 // Wire is the node wire as the controller uses it.
@@ -446,6 +448,68 @@ func configuredHome(h *config.HomesConfig) string {
 // nothing of its repository.
 const ResumeWire = max(nodeapi.VersionHomes, nodeapi.VersionWorkspaceClone)
 
+// buildWithinRefusals refuses a build's egress, under a full ceiling, that names a network
+// every workspace is refused (#1320): a build's tap is a bridge guest's, which neither the
+// deny list nor a workspace's refusal of the host's networks reaches, and a full ceiling holds
+// no list to hold it entry by entry to. A prefix an internal range or the deny list overlaps
+// is refused; a name resolves on the node, beyond what this sees, and a build's own level and
+// refusals are #1454's.
+func buildWithinRefusals(egress []string, configured workspace.Network, deny []string) error {
+	if configured.Level.Effective() != config.EgressFull {
+		return nil
+	}
+
+	denied := make([]netip.Prefix, 0, len(deny))
+
+	for _, raw := range deny {
+		p, err := netip.ParsePrefix(raw)
+		if err != nil {
+			return fmt.Errorf("server.workspaces.network.egress.deny's %q is not a network", raw)
+		}
+
+		denied = append(denied, p)
+	}
+
+	refused, err := workspacenet.RefusedRanges(nil, denied)
+	if err != nil {
+		return err
+	}
+
+	for _, raw := range egress {
+		e, err := config.ParseEgressEntry(raw)
+		if err != nil || !e.Prefix.IsValid() {
+			continue
+		}
+
+		for _, r := range refused {
+			if r.Overlaps(e.Prefix) {
+				return fmt.Errorf("%s overlaps %s, which every workspace is refused", e.Prefix, r)
+			}
+		}
+	}
+
+	return nil
+}
+
+// deniedOf is cfg's server.workspaces.network.egress.deny, none for a configuration with no
+// network.
+func deniedOf(cfg *config.WorkspacesConfig) []string {
+	if cfg == nil || cfg.Network == nil {
+		return nil
+	}
+
+	return cfg.Network.Deny
+}
+
+// denied is server.workspaces.network.egress.deny, none for a controller with no network.
+func (c *Requests) denied() []string {
+	if c.cfg == nil || c.cfg.Network == nil {
+		return nil
+	}
+
+	return c.cfg.Network.Deny
+}
+
 // resumeWire is the oldest node wire a create may be placed on for what it resumes:
 // nothing beyond the usual for a create that resumes no conversation.
 func resumeWire(resume string) int {
@@ -599,7 +663,7 @@ func configuredNetworkOf(cfg *config.WorkspacesConfig) (workspace.Network, error
 			"workspace's egress is always one")
 	}
 
-	return workspace.Network{Allow: cfg.Network.Egress.Allow, PreviewPorts: cfg.Network.PreviewPorts}, nil
+	return workspace.Configured(cfg.Network), nil
 }
 
 // withinConfigured refuses a recorded network wider than the configured one is now: a
@@ -848,7 +912,8 @@ func (c *Requests) Create(ctx context.Context, req CreateRequest) (workspace.Wor
 		Owner: req.Owner, Organisation: req.Organisation, OwnerID: proved.User, OrganisationID: proved.Organisation,
 		Repository: req.Repository, RepositoryID: proved.Repository, Name: req.Name, GoldenID: req.GoldenID,
 		CreatedBy: req.By, MaxPerOwner: c.cfg.MaxPerOwner, Network: network, Ref: req.Ref,
-		Conversation: req.Resume, ConversationResumed: req.Resume != "", MinWire: resumeWire(req.Resume),
+		Conversation: req.Resume, ConversationResumed: req.Resume != "",
+		MinWire:    resumeWire(req.Resume),
 		ResumeHome: req.resumeHome,
 	})
 
@@ -1122,11 +1187,10 @@ func (c *Requests) BuildGolden(ctx context.Context, req alloc.GoldenBuildRequest
 // with; then the repository's own declaration of its golden (#518), read at ref and held to
 // every rule, unless read.Plain says the golden is its image alone, whose declaration is not
 // read and which records no network but the request's (a ref is refused with it). It answers
-// the request with that id for alloc.RequestGoldenBuild to record;
-// a declaration that reads is refused once it is checked (ErrApplicationUnbuilt), since no
-// guest of this release brings an application's stack up, so nothing of one is recorded. An
-// operator's command admits before it opens the ledger, so a refused build opens nothing
-// and a GitHub that is slow to answer holds no ledger.
+// the request with that id, and the application its declaration describes, for
+// alloc.RequestGoldenBuild to record. An operator's command admits before it opens the
+// ledger, so a refused build opens nothing and a GitHub that is slow to answer holds no
+// ledger.
 //
 // THE DECLARATION'S NETWORK IS THE GOLDEN'S DEFAULT unless the request names its own, which
 // replaces it whole; either is held to server.workspaces.network, and so is the build's own
@@ -1174,7 +1238,8 @@ func AdmitGoldenBuild(ctx context.Context, cfg *config.WorkspacesConfig, access 
 	// caller still holds changes it between the two.
 	if req.Network != nil {
 		req.Network = &workspace.Network{Allow: slices.Clone(req.Network.Allow),
-			PreviewPorts: slices.Clone(req.Network.PreviewPorts)}
+			PreviewPorts: slices.Clone(req.Network.PreviewPorts), Level: req.Network.Level,
+			PackageManagers: req.Network.PackageManagers}
 	}
 
 	if err := checkWithin(cfg, req.Network); err != nil {
@@ -1204,22 +1269,7 @@ func AdmitGoldenBuild(ctx context.Context, cfg *config.WorkspacesConfig, access 
 		return req, nil
 	}
 
-	admitted, err := admitDeclaration(ctx, cfg, access, req, read.Ref)
-	if err != nil {
-		return alloc.GoldenBuildRequest{}, err
-	}
-
-	// A DECLARATION IS READ AND HELD TO EVERY RULE, AND NOT YET RECORDED: no node of this
-	// release builds an application's stack (#518), and a golden recorded with one could be
-	// built of its image alone by a controller that does not know to refuse it, then publish
-	// as though it held the stack it records. Nothing is recorded, so nothing can be.
-	if admitted.Application != "" {
-		return alloc.GoldenBuildRequest{}, fmt.Errorf("%w: %w: %s's %s at %s reads and is within the configuration; "+
-			"a plain build, which reads no declaration, builds the image alone", alloc.ErrWorkspaceRefused,
-			ErrApplicationUnbuilt, req.Scope, goldenspec.Path, admitted.ApplicationCommit)
-	}
-
-	return admitted, nil
+	return admitDeclaration(ctx, cfg, access, req, read.Ref)
 }
 
 // DeclarationRead is how a golden build reads its repository's declaration (#518). The zero
@@ -1231,12 +1281,6 @@ type DeclarationRead struct {
 	// explicit choice, which a ref is refused with.
 	Plain bool
 }
-
-// ErrApplicationUnbuilt is a golden build whose repository declares an application, which
-// no guest of this release brings up yet (#518): the declaration is read and checked, and
-// the build refused rather than made of the image alone.
-var ErrApplicationUnbuilt = errors.New("the repository declares an application, and no guest of this release " +
-	"brings one up yet")
 
 // admitDeclaration reads the repository's declaration at ref and holds it to the
 // configuration: what the build may reach, and the default network it gives.
@@ -1287,11 +1331,17 @@ func admitDeclaration(ctx context.Context, cfg *config.WorkspacesConfig, access 
 			req.Scope, err)
 	}
 
+	if err := buildWithinRefusals(spec.Build.Egress, configured, deniedOf(cfg)); err != nil {
+		return alloc.GoldenBuildRequest{}, fmt.Errorf("%w: %s's build.egress: %w", alloc.ErrWorkspaceRefused,
+			req.Scope, err)
+	}
+
 	// THE DECLARATION'S NETWORK IS HELD TO THE CEILING WHATEVER THE REQUEST NAMES: it is
 	// recorded within the application either way, and nothing recorded goes unchecked.
 	if spec.Network != nil {
 		declared := &workspace.Network{Allow: slices.Clone(spec.Network.Egress),
-			PreviewPorts: slices.Clone(spec.Network.PreviewPorts)}
+			PreviewPorts: slices.Clone(spec.Network.PreviewPorts), Level: spec.Network.Level,
+			PackageManagers: spec.Network.PackageManagers}
 
 		if err := checkWithin(cfg, declared); err != nil {
 			return alloc.GoldenBuildRequest{}, fmt.Errorf("%w: %s's network, the golden's default: %w",

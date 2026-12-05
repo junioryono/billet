@@ -1,9 +1,13 @@
 package firecracker
 
 import (
+	"context"
+	"errors"
 	"log/slog"
+	"slices"
 	"testing"
 
+	"github.com/junioryono/billet/internal/config"
 	"github.com/junioryono/billet/internal/provider"
 )
 
@@ -62,7 +66,7 @@ func TestCloneResolvedReResolvesWhenTheGenerationVanishesUnderAnAlias(t *testing
 
 	spec := provider.Spec{Name: "probe", Image: "ubuntu-2404-x64@g20260815033431"}
 
-	device, err := p.cloneResolved(t.Context(), "ubuntu-2404-x64@verified", &spec)
+	device, err := p.cloneResolved(t.Context(), "ubuntu-2404-x64@verified", &spec, nil, nil)
 	if err != nil {
 		t.Fatalf("a generation deleted under an alias failed instead of resolving to the "+
 			"next: %v", err)
@@ -92,7 +96,7 @@ func TestCloneResolvedDoesNotReResolveAPinnedGeneration(t *testing.T) {
 
 	spec := provider.Spec{Name: "probe", Image: "ubuntu-2404-x64@g20260815033431"}
 
-	if _, err := p.cloneResolved(t.Context(), "ubuntu-2404-x64@g20260815033431", &spec); err == nil {
+	if _, err := p.cloneResolved(t.Context(), "ubuntu-2404-x64@g20260815033431", &spec, nil, nil); err == nil {
 		t.Fatal("a pinned generation that vanished was silently replaced with another")
 	}
 }
@@ -114,7 +118,85 @@ func TestCloneResolvedGivesUpRatherThanLooping(t *testing.T) {
 
 	spec := provider.Spec{Name: "probe", Image: "ubuntu-2404-x64@g1"}
 
-	if _, err := p.cloneResolved(t.Context(), "ubuntu-2404-x64@verified", &spec); err == nil {
+	if _, err := p.cloneResolved(t.Context(), "ubuntu-2404-x64@verified", &spec, nil, nil); err == nil {
 		t.Fatal("a generation that vanished on every attempt never gave up")
+	}
+}
+
+// firstRecordingDisk records a store on its first clone only, as a node's pool that
+// could not take the first try and could take the retry does (#707).
+type firstRecordingDisk struct {
+	*fakeDisk
+	tries int
+}
+
+func (d *firstRecordingDisk) CloneRootRecording(
+	ctx context.Context, image, name string, capacity config.ByteSize, record func(string) error,
+) (string, error) {
+	d.tries++
+	if d.tries == 1 {
+		if err := record("ceph:aaaa/billet-cache"); err != nil {
+			return "", err
+		}
+	}
+
+	return d.CloneRoot(ctx, image, name, capacity)
+}
+
+// A RETRY AFTER A TRY THAT RECORDED A STORE UNDOES THE RECORD FIRST (#707): what that try
+// may have left in the store is discarded and the record set back, so a retry made on
+// the pool is not recorded in the store; an undo that fails retries nothing.
+func TestARetryUndoesTheStoreAnEarlierTryRecorded(t *testing.T) {
+	t.Parallel()
+
+	for name, undoErr := range map[string]error{"undone": nil, "not undone": errors.New("ceph: timed out")} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			disk := &firstRecordingDisk{fakeDisk: &fakeDisk{
+				device:        "/dev/rbd0",
+				resolved:      "ubuntu-2404-x64@g20260814145813",
+				cloneGone:     1,
+				resolvedAfter: "ubuntu-2404-x64@g20260814145813",
+			}}
+			p := &Provider{disk: disk, log: slog.New(slog.DiscardHandler)}
+			spec := provider.Spec{Name: "probe", Image: "ubuntu-2404-x64@g20260815033431"}
+
+			var calls []string
+
+			jail := "thin"
+			record := func(store string) error {
+				calls = append(calls, "record "+store)
+				jail = store
+
+				return nil
+			}
+			unrecord := func() error {
+				calls = append(calls, "unrecord")
+				if undoErr != nil {
+					return undoErr
+				}
+
+				jail = "thin"
+
+				return nil
+			}
+
+			_, err := p.cloneResolved(t.Context(), "ubuntu-2404-x64@verified", &spec, record, unrecord)
+
+			if undoErr != nil {
+				// BOTH CAUSES SAID: the generation that went, and the undo that failed.
+				if !errors.Is(err, errGenerationGone) || !errors.Is(err, undoErr) || disk.tries != 1 {
+					t.Errorf("an undo that failed answered %v after %d tries", err, disk.tries)
+				}
+
+				return
+			}
+
+			if err != nil || !slices.Equal(calls, []string{"record ceph:aaaa/billet-cache", "unrecord"}) ||
+				jail != "thin" || disk.tries != 2 {
+				t.Errorf("the retry answered %v after %v, %d tries, the jail recording %q", err, calls, disk.tries, jail)
+			}
+		})
 	}
 }

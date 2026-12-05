@@ -765,6 +765,14 @@ func TestAForksCopyIsAnsweredAsItsGuestSaysAndLetsGoOfTheView(t *testing.T) {
 
 		h := forkWithItsView(t, c.line)
 
+		// A GUEST THAT ANSWERS IS GIVEN PRODUCTION'S WAIT, so the first poll that completes
+		// decides it however slowly a loaded runner reaches the lease's lock: under the
+		// helper's 50 ms, a poll that had not yet taken the lock when its bound passed was
+		// answered not yet made, the view kept. Only the copy never made waits its bound out.
+		if c.released {
+			h.p.forkWait = ForkWait
+		}
+
 		// WHETHER THE VMM WAS ASKED TO OPEN THE PLACEHOLDER before the store let go of the clone.
 		h.disk.mu.Lock()
 		h.disk.onViewCall = func(call string) {

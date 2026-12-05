@@ -2,6 +2,7 @@ package workspaces
 
 import (
 	"bytes"
+	"slices"
 	"strings"
 	"testing"
 
@@ -72,22 +73,22 @@ func TestTheNetworkFlagsRepeatAndSayWhetherTheyWereGiven(t *testing.T) {
 func TestTheBuildsNetworkIsWhatItsFlagsName(t *testing.T) {
 	t.Parallel()
 
-	if got := buildNetwork(egressFlag{}, portsFlag{}, false); got != nil {
+	if got := buildNetwork(egressFlag{}, portsFlag{}, false, levelShape{}); got != nil {
 		t.Errorf("no flags name network %+v, want none", got)
 	}
 
 	// A NETWORK OF NOTHING IS ONE, recorded with both its halves empty, never none.
-	if got := buildNetwork(egressFlag{}, portsFlag{}, true); got == nil || len(got.Allow) != 0 ||
+	if got := buildNetwork(egressFlag{}, portsFlag{}, true, levelShape{}); got == nil || len(got.Allow) != 0 ||
 		len(got.PreviewPorts) != 0 {
 		t.Errorf("--empty-network names network %+v, want an empty one", got)
 	}
 
-	egressOnly := buildNetwork(egressFlag{values: []string{"registry.npmjs.org"}, set: true}, portsFlag{}, false)
+	egressOnly := buildNetwork(egressFlag{values: []string{"registry.npmjs.org"}, set: true}, portsFlag{}, false, levelShape{})
 	if egressOnly == nil || len(egressOnly.Allow) != 1 || len(egressOnly.PreviewPorts) != 0 {
 		t.Errorf("--egress alone names network %+v, want its egress and no ports", egressOnly)
 	}
 
-	portsOnly := buildNetwork(egressFlag{}, portsFlag{values: []uint16{3000}, set: true}, false)
+	portsOnly := buildNetwork(egressFlag{}, portsFlag{values: []uint16{3000}, set: true}, false, levelShape{})
 	if portsOnly == nil || len(portsOnly.Allow) != 0 || len(portsOnly.PreviewPorts) != 1 {
 		t.Errorf("--preview-port alone names network %+v, want its port and no egress", portsOnly)
 	}
@@ -180,5 +181,34 @@ func TestAGoldenIsShownWithItsDefaultNetwork(t *testing.T) {
 
 	if !strings.Contains(out.String(), "network:     egress registry.npmjs.org; preview ports 3000,3001") {
 		t.Errorf("a workspace is shown as\n%s\nwithout its network", out.String())
+	}
+}
+
+// A BUILD'S LEVEL FLAGS ARE REFUSED WHERE THEY MEAN NOTHING (#1320), before any configuration is
+// read: a level that is none of the three, beside --browser, or beside --empty-network.
+func TestABuildsLevelFlagsAreRefusedWhereTheyMeanNothing(t *testing.T) {
+	t.Parallel()
+
+	golden := []string{"--image", "ubuntu-2404-x64@verified", "--vcpu", "2", "--memory", "4GiB",
+		"--config", "/nonexistent/billet.yaml"}
+
+	for name, c := range map[string]struct {
+		args []string
+		want string
+	}{
+		"no such level": {[]string{"--scope", "acme/web", "--egress-level", "open"},
+			`--egress-level is "open", and is none, limited or full`},
+		"a browser golden": {[]string{"--browser", "--egress-level", "full"}, "browser golden's sessions take none"},
+		"packages on a browser golden": {[]string{"--browser", "--package-managers", "true"},
+			"browser golden's sessions take none"},
+		"an empty network": {[]string{"--scope", "acme/web", "--empty-network", "--egress-level", "full"},
+			"--egress-level or --package-managers names how far it reaches"},
+	} {
+		var out bytes.Buffer
+
+		err := buildGolden(t.Context(), cli.Env{Stdout: &out, Stderr: &out}, append(slices.Clone(golden), c.args...))
+		if err == nil || !strings.Contains(err.Error(), c.want) {
+			t.Errorf("%s: answered %v, want refused saying %q", name, err, c.want)
+		}
 	}
 }

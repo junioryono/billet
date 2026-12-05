@@ -70,10 +70,39 @@ func TestTheAgentStateServiceShipsAsAUnitOnlyTheWorkspaceStarts(t *testing.T) {
 	}
 }
 
+// builtUnit is the unit the guest image's build writes as name, as it writes it.
+func builtUnit(t *testing.T, name string) string {
+	t.Helper()
+
+	raw, err := os.ReadFile("build-guest-image.sh")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	_, rest, found := strings.Cut(string(raw), `"$rootfs/etc/systemd/system/`+name+`" <<'UNIT'`)
+	if !found {
+		t.Fatalf("the image ships no %s", name)
+	}
+
+	unit, _, _ := strings.Cut(rest, "\nUNIT\n")
+
+	return unit + "\n"
+}
+
 // runAgentStateGate executes check-guest-image.sh's state-service block against an image
 // root holding unit ("" for none) and, for each of links, an enabling link, and answers
 // what it said. A link named "no-lib" removes usr/lib/systemd, so the search fails.
 func runAgentStateGate(t *testing.T, unit string, links []string) string {
+	t.Helper()
+
+	return runUnitGate(t, "BILLET_GUEST_AGENT_STATE_GATE", "billet-guest-agent-state.service", unit, links, nil)
+}
+
+// runUnitGate executes check-guest-image.sh's block between marker's BEGIN and END against an
+// image root holding unit ("" for none) as name, each of others by its name, and, for each of
+// links, an enabling link, and answers what it said. A link named "no-lib" removes
+// usr/lib/systemd, so the search fails.
+func runUnitGate(t *testing.T, marker, name, unit string, links []string, others map[string]string) string {
 	t.Helper()
 
 	raw, err := os.ReadFile("check-guest-image.sh")
@@ -81,11 +110,11 @@ func runAgentStateGate(t *testing.T, unit string, links []string) string {
 		t.Fatal(err)
 	}
 
-	_, rest, found := strings.Cut(string(raw), "# BILLET_GUEST_AGENT_STATE_GATE_BEGIN\n")
-	block, _, ended := strings.Cut(rest, "# BILLET_GUEST_AGENT_STATE_GATE_END")
+	_, rest, found := strings.Cut(string(raw), "# "+marker+"_BEGIN\n")
+	block, _, ended := strings.Cut(rest, "# "+marker+"_END")
 
 	if !found || !ended {
-		t.Fatal("check-guest-image.sh no longer marks the agent's state service's gate")
+		t.Fatalf("check-guest-image.sh no longer marks %s's gate", name)
 	}
 
 	mnt := t.TempDir()
@@ -97,14 +126,39 @@ func runAgentStateGate(t *testing.T, unit string, links []string) string {
 		}
 	}
 
+	// EACH OF OTHERS BY ITS PATH beneath the image's root where it names a directory (a drop-in's),
+	// and in etc/systemd/system otherwise.
+	for other, text := range others {
+		path := filepath.Join(system, other)
+		if strings.HasPrefix(other, "/") {
+			path = filepath.Join(mnt, other)
+		}
+
+		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+			t.Fatal(err)
+		}
+
+		if err := os.WriteFile(path, []byte(text), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
 	if unit != "" {
-		if err := os.WriteFile(filepath.Join(system, "billet-guest-agent-state.service"), []byte(unit),
-			0o644); err != nil {
+		if err := os.WriteFile(filepath.Join(system, name), []byte(unit), 0o644); err != nil {
 			t.Fatal(err)
 		}
 	}
 
 	for _, link := range links {
+		// AN ALIAS: a link of another name to the unit, whose own drop-ins systemd applies to it.
+		if alias, ok := strings.CutPrefix(link, "alias:"); ok {
+			if err := os.Symlink(name, filepath.Join(system, alias)); err != nil {
+				t.Fatal(err)
+			}
+
+			continue
+		}
+
 		if link == "no-lib" {
 			if err := os.RemoveAll(filepath.Join(mnt, "usr", "lib", "systemd")); err != nil {
 				t.Fatal(err)
@@ -118,13 +172,20 @@ func runAgentStateGate(t *testing.T, unit string, links []string) string {
 			t.Fatal(err)
 		}
 
-		if err := os.Symlink("../billet-guest-agent-state.service",
-			filepath.Join(dir, "billet-guest-agent-state.service")); err != nil {
+		if err := os.Symlink("../"+name, filepath.Join(dir, name)); err != nil {
 			t.Fatal(err)
 		}
 	}
 
-	script := "set -uo pipefail\npass() { echo PASS; }\nfail() { echo FAIL; }\nMNT=\"$1\"\n" + block
+	// THE READER EVERY AGENT UNIT'S GATE READS ITS UNITS WITH, defined before it as in the script.
+	_, readerRest, readerFound := strings.Cut(string(raw), "# BILLET_GUEST_AGENT_UNIT_READER_BEGIN\n")
+	reader, _, readerEnded := strings.Cut(readerRest, "# BILLET_GUEST_AGENT_UNIT_READER_END")
+
+	if !readerFound || !readerEnded {
+		t.Fatal("check-guest-image.sh no longer marks the agent units' reader")
+	}
+
+	script := "set -uo pipefail\npass() { echo PASS; }\nfail() { echo FAIL; }\nMNT=\"$1\"\n" + reader + block
 
 	out, err := exec.CommandContext(t.Context(), "bash", "-c", script, "gate", mnt).Output()
 	if err != nil {
@@ -139,12 +200,12 @@ func runAgentStateGate(t *testing.T, unit string, links []string) string {
 func TestTheImageGateRefusesAnAgentStateServiceItCannotVouchFor(t *testing.T) {
 	t.Parallel()
 
-	good := "[Unit]\nDescription=x\nStartLimitIntervalSec=0\n\n[Service]\nType=exec\n" +
-		"ExecStart=/usr/libexec/billet/billet guest agent serve\nRestart=always\nRestartSec=1\n"
+	good := builtUnit(t, "billet-guest-agent-state.service")
 
 	for name, tc := range map[string]struct {
-		unit  string
-		links []string
+		unit   string
+		links  []string
+		others map[string]string
 	}{
 		"no unit":               {unit: ""},
 		"another command":       {unit: strings.Replace(good, "agent serve", "agent start", 1)},
@@ -154,11 +215,35 @@ func TestTheImageGateRefusesAnAgentStateServiceItCannotVouchFor(t *testing.T) {
 		"wanted by a target":    {unit: good, links: []string{"multi-user.target.wants"}},
 		"required by a target":  {unit: good, links: []string{"workspace.target.requires"}},
 		"a search that failed":  {unit: good, links: []string{"no-lib"}},
+		// #1463: READ AS SYSTEMD READS IT, and nothing beside it changes it.
+		"a command before it": {unit: strings.Replace(good, "[Service]\n", "[Service]\nExecStartPre=/bin/true\n", 1)},
+		"its command moved out of [Service]": {unit: strings.Replace(strings.Replace(good,
+			"ExecStart=/usr/libexec/billet/billet guest agent serve\n", "", 1), "[Unit]\n",
+			"[Unit]\nExecStart=/usr/libexec/billet/billet guest agent serve\n", 1)},
+		// A LINE SYSTEMD JOINS TO THE NEXT: its description swallows the setting after it.
+		"a continued line": {unit: strings.Replace(good, "\nStartLimitIntervalSec=0\n",
+			" \\\nStartLimitIntervalSec=0\n", 1)},
+		"a drop-in of its own": {unit: good, others: map[string]string{
+			"billet-guest-agent-state.service.d/user.conf": "[Service]\nUser=runner\n"}},
+		"a drop-in by its prefix": {unit: good, others: map[string]string{
+			"/usr/lib/systemd/system/billet-guest-.service.d/user.conf": "[Service]\nUser=runner\n"}},
+		"every service's drop-in": {unit: good, others: map[string]string{
+			"service.d/user.conf": "[Service]\nUser=runner\n"}},
+		// A CR ENDS A LINE FOR SYSTEMD, which then reads what follows it in a comment as a setting.
+		"a CR in a comment": {unit: strings.Replace(good, "[Service]\n",
+			"[Service]\n# a note\rExecStartPre=/bin/true\n", 1)},
+		"a section left open": {unit: good + "[Install\n"},
+		"a control drop-in": {unit: good, others: map[string]string{
+			"/etc/systemd/system.control/billet-guest-agent-state.service.d/user.conf": "[Service]\nUser=runner\n"}},
+		"an alias": {unit: good, links: []string{"alias:billet-guest-agent-shadow.service"}},
+		"a unit that shadows it": {unit: good, others: map[string]string{
+			"/run/systemd/transient/billet-guest-agent-state.service": "[Service]\nExecStart=/bin/true\n"}},
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
 
-			if got := runAgentStateGate(t, tc.unit, tc.links); got != "FAIL" {
+			if got := runUnitGate(t, "BILLET_GUEST_AGENT_STATE_GATE", "billet-guest-agent-state.service", tc.unit,
+				tc.links, tc.others); got != "FAIL" {
 				t.Errorf("the image gate answers %q, want FAIL", got)
 			}
 		})
@@ -182,20 +267,22 @@ func TestTheWorkspaceStartsItsAgentStateServiceAndGoesOn(t *testing.T) {
 	}
 
 	for _, tc := range []struct {
-		name         string
-		noBillet     bool
-		startFails   bool
-		stuck        bool
-		attemptStuck bool
-		empty        bool
-		unlisted     bool
-		started      bool
+		name             string
+		noBillet         bool
+		startFails       bool
+		stuck            bool
+		attemptStuck     bool
+		supervisionStuck bool
+		empty            bool
+		unlisted         bool
+		started          bool
 	}{
 		{name: "a guest with billet", started: true},
 		{name: "no billet in the guest", noBillet: true},
 		{name: "a service that does not start", startFails: true, started: true},
 		{name: "an earlier record that cannot be removed", stuck: true},
 		{name: "an earlier attempt that cannot be removed", attemptStuck: true},
+		{name: "an earlier supervision that cannot be removed", supervisionStuck: true},
 		{name: "a directory that cannot be listed", unlisted: true},
 		{name: "nothing earlier at all", empty: true, started: true},
 	} {
@@ -217,18 +304,22 @@ func TestTheWorkspaceStartsItsAgentStateServiceAndGoesOn(t *testing.T) {
 			agentDir := filepath.Join(dir, "agent")
 			record := filepath.Join(agentDir, "state.json")
 			attempt := filepath.Join(dir, "agent-attempt")
+			supervision := filepath.Join(dir, "agent-supervision")
+			restart := filepath.Join(dir, "agent-restart")
 			scoped := filepath.Join(agentDir, "state."+strings.Repeat("ab", 16)+".json")
+			exited := filepath.Join(agentDir, "exit."+strings.Repeat("ab", 16)+".json")
 			kept := filepath.Join(dir, "kept.json")
 
-			// A FILE OF THE ACCOUNT'S THAT IS NO RECORD, which survives every case.
+			// FILES OF THE ACCOUNT'S THAT ARE NO RECORD, which survive every case.
 			stray := filepath.Join(agentDir, "state.backup.json")
+			strayExit := filepath.Join(agentDir, "exit.backup.json")
 
 			if err := os.MkdirAll(agentDir, 0o755); err != nil {
 				t.Fatal(err)
 			}
 
 			if !tc.empty {
-				for _, f := range []string{kept, attempt, scoped, stray} {
+				for _, f := range []string{kept, attempt, supervision, restart, scoped, exited, stray, strayExit} {
 					if err := os.WriteFile(f, []byte(`{"state":"finished"}`), 0o600); err != nil {
 						t.Fatal(err)
 					}
@@ -267,6 +358,16 @@ func TestTheWorkspaceStartsItsAgentStateServiceAndGoesOn(t *testing.T) {
 				if err := os.MkdirAll(filepath.Join(attempt, "x"), 0o755); err != nil {
 					t.Fatal(err)
 				}
+			case tc.supervisionStuck:
+				// AND ONE IN THE SUPERVISOR'S RECORD'S, which would answer a fork's agent as its
+				// source's restarting or exited.
+				if err := os.Remove(supervision); err != nil {
+					t.Fatal(err)
+				}
+
+				if err := os.MkdirAll(filepath.Join(supervision, "x"), 0o755); err != nil {
+					t.Fatal(err)
+				}
 			default:
 				if err := os.Symlink(kept, record); err != nil {
 					t.Fatal(err)
@@ -285,7 +386,9 @@ echo after >>"$CALLS"
 
 			cmd := exec.CommandContext(t.Context(), "bash", "-c", script)
 			cmd.Env = append(os.Environ(), "CALLS="+calls, "GUEST_BILLET="+billet, "BILLET_AGENT_DIR="+agentDir,
-				"BILLET_AGENT_ATTEMPT_FILE="+attempt, "START="+map[bool]string{false: "0", true: "1"}[tc.startFails])
+				"BILLET_AGENT_ATTEMPT_FILE="+attempt, "BILLET_AGENT_SUPERVISION_FILE="+supervision,
+				"BILLET_AGENT_RESTART_FILE="+restart,
+				"START="+map[bool]string{false: "0", true: "1"}[tc.startFails])
 
 			if out, err := cmd.CombinedOutput(); err != nil {
 				t.Fatalf("the block failed the workspace's branch: %v\n%s", err, out)
@@ -301,13 +404,16 @@ echo after >>"$CALLS"
 					t.Errorf("what a link in the record's place named was touched: %v", err)
 				}
 
-				if _, err := os.Stat(stray); err != nil {
-					t.Errorf("a file of the account's that is no record was removed: %v", err)
+				for _, f := range []string{stray, strayExit} {
+					if _, err := os.Stat(f); err != nil {
+						t.Errorf("a file of the account's that is no record was removed: %v", err)
+					}
 				}
 			}
 
-			cleared := !tc.noBillet && !tc.stuck && !tc.attemptStuck && !tc.empty && !tc.unlisted
-			for _, f := range []string{record, attempt, scoped} {
+			cleared := !tc.noBillet && !tc.stuck && !tc.attemptStuck && !tc.supervisionStuck && !tc.empty &&
+				!tc.unlisted
+			for _, f := range []string{record, attempt, supervision, restart, scoped, exited} {
 				if _, err := os.Lstat(f); cleared && !errors.Is(err, os.ErrNotExist) {
 					t.Errorf("the snapshot's %s is still there: %v", filepath.Base(f), err)
 				}
@@ -325,7 +431,9 @@ echo after >>"$CALLS"
 
 			want := []string{"after"}
 			if tc.started {
-				want = []string{"systemctl start --no-block billet-guest-agent-state.service", "after"}
+				// THE SUPERVISOR AFTER THE SERVICE, each whether or not the other started.
+				want = []string{"systemctl start --no-block billet-guest-agent-state.service",
+					"systemctl start --no-block billet-guest-agent-supervise.service", "after"}
 			}
 
 			if got := strings.Split(strings.TrimSpace(string(raw)), "\n"); !slices.Equal(got, want) {

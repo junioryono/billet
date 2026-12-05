@@ -93,12 +93,17 @@ func (k *egressKernel) holds(needle string) bool {
 
 // egressHarness is a harness whose provider holds a prepared Host on a fake kernel, with
 // its gateway on loopback so the resolver really binds.
-func egressHarness(t *testing.T, k *egressKernel) (*harness, *egress.Host) {
+func egressHarness(t *testing.T, k *egressKernel, opts ...egress.Option) (*harness, *egress.Host) {
 	t.Helper()
 
 	// THE EXCLUSION A FILE OF ITS OWN, never the host's namespace's under /run/billet/locks,
 	// and no device holding any interface.
-	host := egress.NewHost(t.TempDir(), slog.Default(), egress.WithRunner(k.run),
+	// THE HOST'S NETWORKS FIXED, never the machine's own, which a test's options replace.
+	host := egress.NewHost(t.TempDir(), slog.Default(), append([]egress.Option{egress.WithRunner(k.run),
+		egress.WithLocalAddresses(func() ([]netip.Prefix, error) {
+			return []netip.Prefix{netip.MustParsePrefix("10.200.0.5/24")}, nil
+		}),
+		egress.WithLinkRoutes(func() ([]netip.Prefix, error) { return nil, nil }),
 		egress.WithExclusionFile(filepath.Join(t.TempDir(), "egress.lock")),
 		egress.WithLinkProbe(func(string) (bool, error) { return false, nil }),
 		egress.WithConnectionForget(func(uint32) error { return nil }),
@@ -109,7 +114,7 @@ func egressHarness(t *testing.T, k *egressKernel) (*harness, *egress.Host) {
 			k.networks = append(k.networks, network)
 
 			return netip.MustParsePrefix("127.0.0.1/8"), nil
-		}))
+		})}, opts...)...)
 	t.Cleanup(host.Close)
 	host.Prepare(t.Context())
 

@@ -31,7 +31,8 @@ func served(t *testing.T) agentServeConfig {
 	}
 
 	c := agentServeConfig{state: filepath.Join(dir, "agent"), cgroup: filepath.Join(dir, "unit.service"),
-		attempt: filepath.Join(dir, "agent-attempt"), rootOnly: func(iofs.FileInfo) bool { return true }}
+		attempt: filepath.Join(dir, "agent-attempt"), supervision: filepath.Join(dir, "agent-supervision"),
+		rootOnly: func(iofs.FileInfo) bool { return true }}
 
 	// CGROUP2 FOR THE UNIT'S SLICE ALONE, which only an absent unit's judgement asks: a check
 	// asked of any other path is one the service should not ask.
@@ -262,11 +263,14 @@ func TestAnAttemptBeginsFromNoRecordAndAnIdentityOfItsOwn(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// AN EARLIER ATTEMPT'S RECORD, AND FILES OF THE ACCOUNT'S THAT ARE NO RECORD, which stay.
+	// AN EARLIER ATTEMPT'S RECORD AND HOW ITS AGENT ENDED (#1391), AND FILES OF THE ACCOUNT'S
+	// THAT ARE NO RECORD, which stay.
 	earlier := filepath.Join(c.state, recordName(strings.Repeat("ef", 16)))
-	strays := []string{filepath.Join(c.state, "state.backup.json"), filepath.Join(c.state, "tmux.sock")}
+	ended := filepath.Join(c.state, exitName(strings.Repeat("ef", 16)))
+	strays := []string{filepath.Join(c.state, "state.backup.json"), filepath.Join(c.state, "tmux.sock"),
+		filepath.Join(c.state, "exit.backup.json")}
 
-	for _, f := range append([]string{earlier}, strays...) {
+	for _, f := range append([]string{earlier, ended}, strays...) {
 		if err := os.WriteFile(f, []byte("{}"), 0o600); err != nil {
 			t.Fatal(err)
 		}
@@ -274,7 +278,7 @@ func TestAnAttemptBeginsFromNoRecordAndAnIdentityOfItsOwn(t *testing.T) {
 
 	first := started(t, c)
 
-	for _, f := range []string{filepath.Join(c.state, agentRecord), earlier} {
+	for _, f := range []string{filepath.Join(c.state, agentRecord), earlier, ended} {
 		if _, err := os.Lstat(f); !errors.Is(err, os.ErrNotExist) {
 			t.Errorf("the earlier record %s is still there: %v", filepath.Base(f), err)
 		}
@@ -373,14 +377,14 @@ func TestEveryAttemptOfAStartBeginsItsOwnAttemptFirst(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	_, body, found := strings.Cut(string(raw), "\nfunc agentStart(")
+	_, body, found := strings.Cut(string(raw), "\nfunc startAdmitted(")
 	if !found {
-		t.Fatal("agent.go has no agentStart")
+		t.Fatal("agent.go has no startAdmitted")
 	}
 
 	body, _, _ = strings.Cut(body, "\n}\n")
 
-	_, attempt, found := strings.Cut(body, "startAndWatch(c, func(c agentStartConfig) error {")
+	_, attempt, found := strings.Cut(body, "startAndWatch(c, func(c agentStartConfig) (string, error) {")
 	if !found {
 		t.Fatal("agentStart passes startAndWatch no start function")
 	}
@@ -389,6 +393,11 @@ func TestEveryAttemptOfAStartBeginsItsOwnAttemptFirst(t *testing.T) {
 
 	begun, started := strings.Index(attempt, "beginAttempt(ctx, c, env.Stderr)"),
 		strings.Index(attempt, "startAgentSession(ctx, c, account, environment, attempt)")
+	// THE ATTEMPT ITS SESSION RAN UNDER IS THE ONE WHOSE END IS READ (#1391).
+	if !strings.Contains(attempt, "return attempt.id, startAgentSession(") {
+		t.Errorf("the start function does not answer the attempt it began:\n%s", attempt)
+	}
+
 	if begun < 0 || started < 0 || begun > started {
 		t.Errorf("the start function begins the attempt at %d, want before the session's start (%d)", begun, started)
 	}
@@ -493,7 +502,7 @@ func TestTheAgentsIdentityIsItsCommandsAlone(t *testing.T) {
 	}
 
 	c := agentStartConfig{checkout: dir, name: "w", conversation: conversation, claude: "/usr/local/bin/claude",
-		tmux: tmux, state: dir}
+		tmux: tmux, state: dir, billet: "/usr/libexec/billet/billet"}
 	attempt := agentAttempt{id: strings.Repeat("cd", 16), conversation: conversation}
 
 	// THE SESSION AS THE START RUNS IT, through the real prelude, in the environment the
@@ -528,7 +537,10 @@ func TestTheAgentsIdentityIsItsCommandsAlone(t *testing.T) {
 		t.Fatalf("tmux was given an environment of its own, or no command: %q", got)
 	}
 
+	// THE IDENTITY ON THE EXEC THAT RUNS THE AGENT, which records how it ended under it (#1391)
+	// and hands its environment on to the agent.
 	want := []string{"/usr/bin/env", envAgentAttempt + "=" + attempt.id, envAgentConversation + "=" + conversation,
+		"/usr/libexec/billet/billet", "guest", "agent", "exec", "--state", dir, "--",
 		"/usr/local/bin/claude", "--remote-control", "w", "--session-id", conversation}
 	if !slices.Equal(got[i+1:], want) {
 		t.Errorf("the agent's command is %q, want %q", got[i+1:], want)

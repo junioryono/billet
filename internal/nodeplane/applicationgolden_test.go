@@ -98,7 +98,7 @@ func TestABuildsTokenAndApplicationAreRefusedWhereTheyDoNotBelong(t *testing.T) 
 }
 
 // AN APPLICATION'S BUILD, ITS POLL CARRYING ITS TOKEN, AND ITS CAPTURE CLEARING TOKENS, GO ONLY
-// TO A PROCESS AT THE APPLICATION'S WIRE (VersionApplicationGolden, #518), whatever floor the caller names: an
+// TO A PROCESS AT THE APPLICATION'S WIRE (VersionApplicationStarts, #518), whatever floor the caller names: an
 // older one would build the image alone. At the wire, the poll is handed whole.
 func TestAnApplicationsBuildGoesOnlyToAProcessThatBuildsOne(t *testing.T) {
 	t.Parallel()
@@ -143,7 +143,7 @@ func TestAnApplicationsBuildGoesOnlyToAProcessThatBuildsOne(t *testing.T) {
 		return answered
 	}
 
-	register(nodeapi.VersionApplicationGolden-1, "older")
+	register(nodeapi.VersionApplicationStarts-1, "older")
 
 	for kind, body := range map[nodeapi.CommandKind]nodeapi.WorkspaceCommand{
 		nodeapi.CommandGoldenBuild: build, nodeapi.CommandGoldenHeld: poll, nodeapi.CommandGoldenCapture: capture,
@@ -159,7 +159,7 @@ func TestAnApplicationsBuildGoesOnlyToAProcessThatBuildsOne(t *testing.T) {
 		}
 	}
 
-	register(nodeapi.VersionApplicationGolden, "current")
+	register(nodeapi.VersionApplicationStarts, "current")
 
 	for kind, body := range map[nodeapi.CommandKind]nodeapi.WorkspaceCommand{
 		nodeapi.CommandGoldenBuild: build, nodeapi.CommandGoldenHeld: poll, nodeapi.CommandGoldenCapture: capture,

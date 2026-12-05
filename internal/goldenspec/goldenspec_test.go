@@ -593,3 +593,107 @@ func TestADeclaredNetworkKeepsRoomForItsAgentsHosts(t *testing.T) {
 		t.Errorf("an encoding with a declared network of %d entries no longer decodes: %v", len(names), err)
 	}
 }
+
+// A DECLARED DEFAULT NETWORK NAMES ITS LEVEL (#1320): read as written, a level of limited alone
+// adding the package managers' hosts, encoded only where it is named and read back as itself;
+// and a level a workspace's egress cannot mean is refused.
+func TestADeclaredNetworkNamesItsLevel(t *testing.T) {
+	t.Parallel()
+
+	with := func(network string) string {
+		raw := strings.Replace(theApplication, "  egress: [registry.npmjs.org]\n", network, 1)
+		if raw == theApplication {
+			t.Fatal("the declaration has changed, so this edit tests nothing")
+		}
+
+		return raw
+	}
+
+	for name, c := range map[string]struct {
+		network  string
+		level    config.EgressLevel
+		packages bool
+		encoded  string
+	}{
+		"full":            {"  level: full\n", config.EgressFull, false, `"level":"full"`},
+		"limited, a list": {"  level: limited\n  egress: [a.example.com]\n", config.EgressLimited, true, `"level":"limited","package_managers":true`},
+		"no level":        {"  egress: [a.example.com]\n", "", false, `"egress":["a.example.com"],"preview_ports":[3000,3001,3002]}`},
+	} {
+		s, err := Parse([]byte(with(c.network)))
+		if err != nil {
+			t.Errorf("%s: refused: %v", name, err)
+
+			continue
+		}
+
+		if s.Network.Level != c.level || s.Network.PackageManagers != c.packages {
+			t.Errorf("%s: read as level %q, packages %v", name, s.Network.Level, s.Network.PackageManagers)
+		}
+
+		enc, err := s.Encode()
+		if err != nil || !strings.Contains(string(enc), c.encoded) {
+			t.Errorf("%s: encoded as %s (%v), want it to hold %s", name, enc, err, c.encoded)
+		}
+
+		if back, err := Decode(enc); err != nil || back.Network.Level != c.level ||
+			back.Network.PackageManagers != c.packages {
+			t.Errorf("%s: read back as %+v (%v)", name, back.Network, err)
+		}
+	}
+
+	for name, c := range map[string]struct{ network, want string }{
+		"full with a list":   {"  level: full\n  egress: [a.example.com]\n", "level full takes no list"},
+		"none with packages": {"  level: none\n  package_managers: true\n", "package_managers is level limited's"},
+		"no such level":      {"  level: open\n", `level is "open"`},
+	} {
+		if _, err := Parse([]byte(with(c.network))); !errors.Is(err, ErrRefused) || !strings.Contains(err.Error(), c.want) {
+			t.Errorf("%s: answered %v, want refused saying %q", name, err, c.want)
+		}
+	}
+
+	// A LIMITED LIST WITH THE PACKAGE MANAGERS' HOSTS KEEPS ROOM FOR THEM: admitted to its bound,
+	// and refused one past it.
+	room := config.MaxWorkspaceEgressEntries - config.PackageHostsReserve
+	hosts := func(n int) string {
+		names := make([]string, n)
+		for i := range names {
+			names[i] = fmt.Sprintf("h%d.example.com", i)
+		}
+
+		return "  level: limited\n  egress: [" + strings.Join(names, ", ") + "]\n"
+	}
+
+	if _, err := Parse([]byte(with(hosts(room)))); err != nil {
+		t.Errorf("a limited list of %d with the package managers' hosts was refused: %v", room, err)
+	}
+
+	if _, err := Parse([]byte(with(hosts(room + 1)))); !errors.Is(err, ErrRefused) ||
+		!strings.Contains(err.Error(), fmt.Sprintf("over the %d a workspace may have with package_managers", room)) {
+		t.Errorf("a limited list of %d with the package managers' hosts answered %v, want refused", room+1, err)
+	}
+
+	// AN ENCODING READ BACK IS HELD TO THE SAME LEVELS.
+	full, err := Parse([]byte(with("  level: full\n")))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	enc, err := full.Encode()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	for name, c := range map[string]struct{ from, to, want string }{
+		"no such level":      {`"level":"full"`, `"level":"open"`, `level is "open"`},
+		"full with packages": {`"level":"full"`, `"level":"full","package_managers":true`, "package_managers is level limited's"},
+	} {
+		bad := strings.Replace(string(enc), c.from, c.to, 1)
+		if bad == string(enc) {
+			t.Fatalf("%s: the encoding has changed, so this edit tests nothing", name)
+		}
+
+		if _, err := Decode([]byte(bad)); err == nil || !strings.Contains(err.Error(), c.want) {
+			t.Errorf("%s: Decode answered %v, want refused saying %q", name, err, c.want)
+		}
+	}
+}

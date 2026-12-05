@@ -77,24 +77,32 @@ func MarkStartOwed(path string, until time.Time) error {
 
 // HoldStart is the agent's own start's reading of the settle's marker at path at now, under
 // its lock (#1316): held until the deadline it answers, the start it holds back marked owed
-// so a refused removal starts the agent; past its deadline, removed, since this start gives
-// whatever it owed and an agent its owner later stops is not restarted for it; absent,
-// nothing. A marker that cannot be looked up is an error.
-func HoldStart(path string, now time.Time) (time.Time, bool, error) {
+// when owe says so, so a refused removal starts the agent; past its deadline, removed, since
+// this start gives whatever it owed and an agent its owner later stops is not restarted for
+// it; absent, nothing. A marker that cannot be read is an error.
+//
+// Only a start queued at the guest's boot owes: the supervisor's restart (#1391, #1463) is
+// held back without a word to the marker, since its restart is its own to ask again once the
+// settle lets go, and an idle settle's marker made owed would have a refused removal start an
+// agent the settle never ended.
+func HoldStart(path string, now func() time.Time, owe bool) (time.Time, bool, error) {
 	unlock, err := lockMarker(path)
 	if err != nil {
 		return time.Time{}, false, err
 	}
 	defer unlock()
 
-	until, held, err := SettledUntil(path, now)
+	// JUDGED AT A TIME READ UNDER THE LOCK, never one read before a wait for it.
+	until, held, err := SettledUntil(path, now())
 	if err != nil {
 		return time.Time{}, false, err
 	}
 
 	switch {
-	case held:
+	case held && owe:
 		return until, true, markOwedLocked(path, until)
+	case held:
+		return until, true, nil
 	case !until.IsZero():
 		if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
 			return until, false, fmt.Errorf("guestcheckout: clear the settle's lapsed marker: %w", err)
@@ -103,6 +111,42 @@ func HoldStart(path string, now time.Time) (time.Time, bool, error) {
 
 	return until, false, nil
 }
+
+// SettleOf is the settle's marker at path as the agent's supervisor reads it at now, under its
+// lock (#1463): whether it holds, and whether its settle ended an agent (a marker that says
+// anything but idle), so an end seen while it holds is that settle's only when it did. A marker
+// that cannot be read is an error.
+func SettleOf(path string, now time.Time) (bool, bool, error) {
+	unlock, err := lockMarker(path)
+	if err != nil {
+		return false, false, err
+	}
+	defer unlock()
+
+	_, held, err := SettledUntil(path, now)
+	if err != nil || !held {
+		return held, false, err
+	}
+
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return false, false, fmt.Errorf("guestcheckout: read the settle's marker: %w", err)
+	}
+
+	return true, endedBefore(raw), nil
+}
+
+// endedBefore is whether a marker's bytes say its settle ended the agent: there, and not
+// idle.
+func endedBefore(raw []byte) bool {
+	fields := strings.Fields(string(raw))
+
+	return len(fields) > 0 && (len(fields) < 2 || fields[1] != settledIdle)
+}
+
+// settledIdle follows the deadline in a marker whose settle found no agent running: the
+// settle's own word, which only it writes and reads.
+const settledIdle = "idle"
 
 // markOwedLocked is MarkStartOwed with the marker's lock held.
 func markOwedLocked(path string, until time.Time) error {

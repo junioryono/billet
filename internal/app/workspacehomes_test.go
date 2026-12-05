@@ -131,10 +131,10 @@ func homesController(t *testing.T, renew time.Duration) (*workspacectl.Controlle
 		Network: &config.WorkspaceNetwork{Egress: &config.TierEgress{Allow: []string{}}}},
 		workspacectl.WithClock(clock.now), workspacectl.WithHomes(homes))
 
-	// THE NODE SPEAKS THE HOMES' WIRE, AND THE ONE A SEALED SUSPEND IS SENT AT, AND SAYS IT
-	// ATTACHES EFS HOMES.
+	// THE NODE SPEAKS THE WORKSPACES' WIRE, above the homes' and the one a sealed suspend is
+	// sent at, AND SAYS IT ATTACHES EFS HOMES.
 	wire.mu.Lock()
-	wire.wires = map[string]int{ctlNode: nodeapi.VersionSealedSuspends}
+	wire.wires = map[string]int{ctlNode: alloc.WorkspaceWireVersion}
 	wire.homes = []string{config.HomesEFS}
 	wire.mu.Unlock()
 

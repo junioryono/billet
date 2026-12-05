@@ -130,6 +130,22 @@ type RootStores interface {
 	RootStoreHolds(ctx context.Context, name, recorded string) error
 }
 
+// RecordingRootDisk is a root disk that can make a launch's clone somewhere other than
+// its RootStoreID named, a node's pool making it in the site's store when it cannot
+// take it (#707). It calls record with that store's id before it asks for the clone,
+// and makes nothing when record fails, so the jail names where the clone is before it
+// exists.
+type RecordingRootDisk interface {
+	CloneRootRecording(ctx context.Context, image, name string, capacity config.ByteSize,
+		record func(store string) error) (string, error)
+}
+
+// RecordedRootDiscarder is a root disk whose discard acts on where the jail recorded
+// the disk was made, proving that store is still this node's before it discards there.
+type RecordedRootDiscarder interface {
+	DiscardRootRecorded(ctx context.Context, name, recorded string) error
+}
+
 // Provider launches one Firecracker microVM per job.
 type Provider struct {
 	log   *slog.Logger
@@ -137,10 +153,19 @@ type Provider struct {
 	cfg   config.FirecrackerConfig
 	disk  RootDisk
 
-	// poolStops is when each guest was last named for a full root pool, and
-	// listForStops lists the guests for it, nil meaning List; only a test sets it.
-	poolStops    poolStops
-	listForStops func(ctx context.Context) ([]*Instance, error)
+	// poolStops is when each guest was last named for a stop of this host's (a full root
+	// pool, rules that could not be put back), listForStops lists the guests for it, nil
+	// meaning List, and endingForStops names those egress owes an end, nil meaning the
+	// egress host's Ending; only a test sets either.
+	poolStops      poolStops
+	egressStops    poolStops
+	listForStops   func(ctx context.Context) ([]*Instance, error)
+	endingForStops func() []string
+	// findForStops finds an owed key's instance, nil meaning Find; only a test sets it. poolReading
+	// is the pool's one read in flight, under poolMu.
+	findForStops func(ctx context.Context, name string) (*Instance, bool, error)
+	poolMu       sync.Mutex
+	poolReading  chan poolAnswer
 
 	// lifecycleGate stands in front of the host-wide flock inside this process: a
 	// launch or teardown takes one unit and List takes all of them. Its waiters are
@@ -1049,7 +1074,36 @@ func (p *Provider) start(
 	if snapshot != "" {
 		device, err = goldens.CloneGolden(ctx, golden.Disk, spec.Name)
 	} else {
-		device, err = p.cloneResolved(ctx, requested, &spec)
+		// WHERE THE CLONE IS MADE, written before it is (#707), and undone before a
+		// retry only once what the earlier try may have left there is discarded, so
+		// the jail never names one place while the disk is in another.
+		first := res.RootStore
+		record := func(store string) error {
+			was := res.RootStore
+			res.RootStore = store
+
+			if err := p.writeResources(j, res); err != nil {
+				res.RootStore = was
+
+				return err
+			}
+
+			return nil
+		}
+		unrecord := func() error {
+			if res.RootStore == first {
+				return nil
+			}
+
+			if err := p.discardRootOf(ctx, spec.Name, res.RootStore); err != nil {
+				return fmt.Errorf("firecracker: discard what an earlier try left of %s's root disk in %s: %w",
+					spec.Name, res.RootStore, err)
+			}
+
+			return record(first)
+		}
+
+		device, err = p.cloneResolved(ctx, requested, &spec, record, unrecord)
 	}
 
 	if err != nil {
@@ -1536,6 +1590,8 @@ func checkGoldenBuild(spec provider.Spec) error {
 		return refuse("a terminal")
 	case spec.Egress != nil && spec.Application == nil:
 		return refuse("a network policy")
+	case spec.Application != nil && spec.Application.BuildTimeout < time.Second:
+		return fmt.Errorf("firecracker: %s is an application's golden build naming no build.timeout", spec.Name)
 	case spec.Application != nil && !spec.Egress.Listed():
 		// AN APPLICATION'S BUILD RUNS ITS REPOSITORY'S CODE, so only on a listed network
 		// (#518): its tap's rules leave nothing in the guest, whose resolver is the host's on
@@ -1756,6 +1812,9 @@ func metadata(spec provider.Spec) (map[string]any, error) {
 			billet["golden-repository"] = a.Repository
 			billet["golden-commit"] = a.Commit
 			billet["golden-digest"] = a.Digest
+			// ITS BUILD.TIMEOUT, in whole seconds rounded up, which bounds the build and its wait
+			// for its token before the guest has read the declaration that says it.
+			billet["golden-build-timeout"] = strconv.FormatInt(int64((a.BuildTimeout+time.Second-1)/time.Second), 10)
 		}
 
 		return map[string]any{
@@ -2548,13 +2607,23 @@ func (p *Provider) releaseStorage(ctx context.Context, j jail, id string, res *r
 	// discard fails, retaining it makes List report the lease and gives a later
 	// Destroy something to find and retry. Removing it first turns the clone into
 	// pool space no inventory can attribute.
-	if err := p.disk.DiscardRoot(ctx, id); err != nil {
+	if err := p.discardRootOf(ctx, id, res.RootStore); err != nil {
 		return fmt.Errorf("firecracker: discard the root disk of %s: %w", id, err)
 	}
 
 	p.markRootDiscarded(j, res)
 
 	return nil
+}
+
+// discardRootOf discards the root disk id where its jail recorded it made, through a
+// disk that acts on that record, and otherwise as the disk discards any.
+func (p *Provider) discardRootOf(ctx context.Context, id, recorded string) error {
+	if discarder, ok := p.disk.(RecordedRootDiscarder); ok && recorded != "" {
+		return discarder.DiscardRootRecorded(ctx, id, recorded)
+	}
+
+	return p.disk.DiscardRoot(ctx, id)
 }
 
 // discardWith releases the root disk and reports it alongside whatever else failed.
@@ -2983,7 +3052,7 @@ func (p *Provider) unwind(
 		return errors.Join(failures...)
 	}
 
-	if err := p.disk.DiscardRoot(ctx, spec.Name); err != nil {
+	if err := p.discardRootOf(ctx, spec.Name, res.RootStore); err != nil {
 		failures = append(failures, fmt.Errorf("firecracker: discard the root disk of %s after a "+
 			"failed launch: %w", spec.Name, err))
 
@@ -3405,13 +3474,27 @@ const aliasResolveAttempts = 3
 // A REFERENCE THAT NAMED A GENERATION IS NOT RETRIED. It asked for one exact
 // thing, and answering with a different one is precisely what naming a generation
 // exists to prevent.
+//
+// RECORD IS GIVEN TO A DISK THAT CAN MAKE THE CLONE ELSEWHERE (RecordingRootDisk), which
+// calls it with the store before a clone there; nil makes none elsewhere. UNRECORD runs
+// before each retry, to discard what a try that recorded a store may have left there
+// and set the record back, so a retry made on the pool is not recorded in the store.
 func (p *Provider) cloneResolved(
 	ctx context.Context,
 	requested string,
 	spec *provider.Spec,
+	record func(store string) error,
+	unrecord func() error,
 ) (string, error) {
+	clone := p.disk.CloneRoot
+	if recording, ok := p.disk.(RecordingRootDisk); ok && record != nil {
+		clone = func(ctx context.Context, image, name string, capacity config.ByteSize) (string, error) {
+			return recording.CloneRootRecording(ctx, image, name, capacity, record)
+		}
+	}
+
 	for attempt := 1; ; attempt++ {
-		device, err := p.disk.CloneRoot(ctx, spec.Image, spec.Name, spec.Disk)
+		device, err := clone(ctx, spec.Image, spec.Name, spec.Disk)
 		if err == nil {
 			return device, nil
 		}
@@ -3431,6 +3514,12 @@ func (p *Provider) cloneResolved(
 			// THE SAME ANSWER, SO RETRYING WOULD LOOP. The generation is gone and the
 			// alias still names it, which is a state a retry cannot improve.
 			return "", err
+		}
+
+		if unrecord != nil {
+			if undoErr := unrecord(); undoErr != nil {
+				return "", errors.Join(err, undoErr)
+			}
 		}
 
 		p.log.Warn("the generation this alias resolved to was removed before it could be "+

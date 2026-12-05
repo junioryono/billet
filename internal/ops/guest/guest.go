@@ -35,9 +35,11 @@ import (
 	"github.com/junioryono/billet/internal/agentauth"
 	"github.com/junioryono/billet/internal/agentguest"
 	"github.com/junioryono/billet/internal/cli"
+	"github.com/junioryono/billet/internal/goldenspec"
 	"github.com/junioryono/billet/internal/guestagent"
 	"github.com/junioryono/billet/internal/guestattach"
 	"github.com/junioryono/billet/internal/guestbrowser"
+	"github.com/junioryono/billet/internal/guestgolden"
 	"github.com/junioryono/billet/internal/guesthold"
 	"github.com/junioryono/billet/internal/guestsecrets"
 	"github.com/junioryono/billet/internal/guestunique"
@@ -92,6 +94,8 @@ func Run(ctx context.Context, env cli.Env, args []string) error {
 			return clone(ctx, env, args[1:])
 		case "browser":
 			return browser(ctx, env, args[1:])
+		case "golden":
+			return golden(ctx, env, args[1:])
 		case "hold":
 			return hold(ctx, env, args[1:])
 		case "hold-released":
@@ -107,7 +111,7 @@ func Run(ctx context.Context, env cli.Env, args []string) error {
 		}
 	}
 
-	return errors.New("usage: billet guest <monitor|flush|attach-serve|browser|checkout|clone|hold|home|agent|" +
+	return errors.New("usage: billet guest <monitor|flush|attach-serve|browser|checkout|clone|golden|hold|home|agent|" +
 		"repository-token|secrets> [flags] (run inside a job's or a workspace's VM)")
 }
 
@@ -122,8 +126,18 @@ func Run(ctx context.Context, env cli.Env, args []string) error {
 // rather than finding nothing listening.
 func hold(ctx context.Context, env cli.Env, args []string) error {
 	fs := cli.NewFlagSet("billet guest hold", env.Stdout)
+	application := fs.Bool("application", false,
+		"this guest is an application's golden build, unfit until its build recorded it built (#518)")
+	unrecorded := fs.Bool("unrecorded", false,
+		"with --application: the build recorded nothing, so the guest is unfit whatever a record says")
+
 	if err := cli.Parse(fs, args); err != nil {
 		return err
+	}
+
+	if *unrecorded && !*application {
+		return errors.New("billet guest hold: --unrecorded says an application's build recorded nothing, " +
+			"and is given only with --application")
 	}
 
 	ctx, stop := signal.NotifyContext(ctx, syscall.SIGTERM, syscall.SIGINT)
@@ -138,6 +152,16 @@ func hold(ctx context.Context, env cli.Env, args []string) error {
 	if err != nil {
 		log.Warn("this guest cannot make a fork of it unique, so no fork of it will be released", "error", err)
 	} else {
+		// AN APPLICATION'S GOLDEN CARRIES ITS WARM STACK across a fork (#518): its barrier,
+		// in the golden's memory and so in every fork's, reads what its build recorded, and
+		// admits that and nothing else of Docker's, asking each warm service's declared check
+		// again through the probe its build asked.
+		if *application {
+			barrier.CarryStack(guestgolden.StackPath, func(ctx context.Context, p guestunique.Probe) bool {
+				return probeLoopback(ctx, goldenspec.Health{Kind: goldenspec.HealthKind(p.Kind), URL: p.URL, Port: p.Port})
+			})
+		}
+
 		// JUDGED ONCE BOOTED: nothing is answered until the boot has finished, so a
 		// golden is captured with what it runs, not with what had started by chance; one
 		// whose boot cannot be proved finished is unfit (guesthold.RefusedUnsettled).
@@ -185,6 +209,38 @@ func hold(ctx context.Context, env cli.Env, args []string) error {
 			return id, ""
 		},
 		Stopping: func() bool { return ctx.Err() != nil },
+	}
+
+	// AN APPLICATION'S BUILD IS UNFIT UNTIL ITS OWN RECORD SAYS BUILT, its token's receiver
+	// gone and its store dropped, whatever the barrier would say, and claims only that record
+	// (#518); a plain build claims nothing.
+	if *application {
+		asApplicationBuild(fork, secretsReceiverListens, func() (bool, error) {
+			return guestsecrets.Dropped(guestsecrets.DefaultRoot)
+		}, guestgolden.OutcomePath, *unrecorded, func() error {
+			if barrier == nil {
+				return errors.New("this guest has no barrier to record its warm stack")
+			}
+
+			// THE DECLARATION ITS WORKSPACES START FROM, recorded whole, or nothing is claimed:
+			// a claim says every workspace restored from this guest starts its stack.
+			if _, err := guestgolden.ReadSpec(guestgolden.SpecPath); err != nil {
+				log.Warn("the golden's declaration is not recorded, so nothing is claimed", "error", err)
+
+				return err
+			}
+
+			keep, cancel := context.WithTimeout(ctx, guestunique.KeepBound)
+			defer cancel()
+
+			if err := barrier.KeepWarm(keep); err != nil {
+				log.Warn("the warm stack's kept processes were not recorded, so nothing is claimed", "error", err)
+
+				return err
+			}
+
+			return nil
+		})
 	}
 
 	listener, err := guesthold.Serve(ctx, fork, log)
