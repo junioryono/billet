@@ -2,6 +2,7 @@ package app
 
 import (
 	"context"
+	"strings"
 	"testing"
 	"time"
 
@@ -36,6 +37,15 @@ func TestAScheduledRunIsGivenItsAgentsSession(t *testing.T) {
 			want: schedulectl.Agent{Read: true, Session: "exited", State: "finished", Event: "Stop", At: when}},
 		"unread":         {read: apiwire.AgentState{Read: apiwire.AgentUnknown, Why: apiwire.AgentWhyBusy}},
 		"a time not one": {read: apiwire.AgentState{Read: apiwire.AgentRead, Session: "up", State: "working", At: "noon"}},
+		// #1464: A REPLACED ATTEMPT, A FINISH LATCHED BEFORE A RESTART, AND THE OWNER'S LAST START.
+		"started again, its finish latched": {read: apiwire.AgentState{Read: apiwire.AgentRead, Session: "up",
+			State: "none", Restarts: 1, Replaced: true, FinishedAttempt: strings.Repeat("4b", 16), FinishedAt: at,
+			StartRequest: strings.Repeat("9c", 16), StartOutcome: "started"},
+			want: schedulectl.Agent{Read: true, Session: "up", State: "none", Restarts: 1, Replaced: true,
+				FinishedAttempt: strings.Repeat("4b", 16), FinishedAt: when, StartRequest: strings.Repeat("9c", 16),
+				StartOutcome: "started"}},
+		"a finish's time not one": {read: apiwire.AgentState{Read: apiwire.AgentRead, Session: "up", State: "none",
+			FinishedAttempt: strings.Repeat("4b", 16), FinishedAt: "noon"}},
 	} {
 		got := scheduleAgents{read: func(context.Context, workspace.Workspace) apiwire.AgentState { return c.read }}.
 			AgentState(t.Context(), workspace.Workspace{})

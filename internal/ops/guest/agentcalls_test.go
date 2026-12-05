@@ -155,12 +155,36 @@ func TestAnOwnersStartUsesItsCheckedPieces(t *testing.T) {
 
 	for _, want := range []string{"agent_lineage=${BILLET_AGENT_LINEAGE_FILE:-" + defaultAgentLineage + "}",
 		"agent_owner_start=${BILLET_AGENT_OWNER_START_FILE:-" + defaultAgentOwnerStart + "}",
+		"agent_finished=${BILLET_AGENT_FINISHED_FILE:-" + defaultAgentFinished + "}",
 		// REMOVED WITH THE ATTEMPT, one rm whose failure starts no agent.
-		`! rm -f -- "$agent_supervision" "$agent_restart" "$agent_lineage" \` + "\n\t\t\t\"$agent_owner_start\" || " +
-			"! clear_agent_records; then"} {
+		`! rm -f -- "$agent_supervision" "$agent_restart" "$agent_lineage" \` +
+			"\n\t\t\t\"$agent_owner_start\" \"$agent_finished\" || ! clear_agent_records; then"} {
 		if !strings.Contains(string(image), want) {
 			t.Errorf("the image's workspace start does not remove %s", want)
 		}
+	}
+
+	// A SCHEDULED RUN'S TASK IS ITS REQUEST'S PROMPT, AND ITS FILE IS LEFT AT EVERY START OF IT (#1464),
+	// for a fallback that begins it after all; and the start reads whether its finish is latched
+	// under its lock, before it judges any restart.
+	// The request is taken through takeRequest (TestAStartRecordsTheTrustBeforeItsFirstAttempt).
+	if read := bodyOf(t, "agent.go", "func takeRequest("); !strings.Contains(read,
+		"c.prompt, c.permissionMode, c.task = req.Prompt, req.PermissionMode, req.Prompt") {
+		t.Errorf("takeRequest does not give the start its scheduled run's task:\n%s", read)
+	}
+
+	if !strings.Contains(start, "if c.task != \"\" {\n\t\tif _, err := (durablefile.Installer{}).Install(") ||
+		!strings.Contains(start, "_, err := io.WriteString(w, c.task)") {
+		t.Error("agentStart does not leave a scheduled run's prompt at every start of it")
+	}
+
+	lock, latched, restarted := strings.Index(start, "lockAgentStart(ctx, c.attempt)"), strings.Index(start,
+		"c.finishedRun = c.task != \"\" && runFinished(c.finished, startRoots)"), strings.Index(start,
+		"if c, ticket, err = restartOf(c, *restart, startRoots)")
+	if lock < 0 || latched < 0 || restarted < 0 || lock > latched || latched > restarted ||
+		!strings.Contains(start, `fs.StringVar(&c.finished, "finished", defaultAgentFinished,`) {
+		t.Errorf("agentStart does not read the latched finish under its lock before any restart (lock %d, latch %d, "+
+			"restart %d)", lock, latched, restarted)
 	}
 
 	// THE CHECKOUT SERVICE ENDS ONLY ONCE EVERY START IT ADMITTED HAS ENDED.
@@ -176,7 +200,7 @@ func TestAnOwnersStartUsesItsCheckedPieces(t *testing.T) {
 	}
 
 	// WHAT BEGAN AN ATTEMPT IS NAMED BEFORE THE ATTEMPT IS RECORDED.
-	begin := bodyOf(t, "agent.go", "func beginAttempt(")
+	begin := bodyOf(t, "agent.go", "func beginAttemptAs(")
 	if named, recorded := strings.Index(begin, "writeRootRecord(c.lineage, agentLineage{"),
 		strings.Index(begin, "(durablefile.Installer{}).Install(filepath.Dir(c.attempt)"); named < 0 || recorded < 0 ||
 		named > recorded {

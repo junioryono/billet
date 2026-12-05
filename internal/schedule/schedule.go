@@ -74,6 +74,13 @@ type Run struct {
 	AgentEvent  string
 	AgentAt     time.Time
 	AgentSeenAt time.Time
+	// AgentRestarts is the most restarts its guest's supervisor was seen to count for its agent
+	// (#1464), the guest's word; AgentOwnerStarts how many of its owner's starts of the agent were
+	// seen while it was open (#1462), and AgentOwnerStartRequest the last one counted, so none is
+	// counted twice.
+	AgentRestarts          int
+	AgentOwnerStarts       int
+	AgentOwnerStartRequest string
 	// Branch is the branch the run's checkout was on, its guest's claim; BranchPushed what
 	// GitHub said of it (Pushed, NotPushed or Unknown), and PRNumber and PRURL the pull
 	// request whose head GitHub said it is.

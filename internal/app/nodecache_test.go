@@ -237,7 +237,7 @@ func TestAFirecrackerNodesCacheStoreChecksGenerations(t *testing.T) {
 func TestTheNodeCacheStoreEvictsWithTheNodesSessions(t *testing.T) {
 	t.Parallel()
 
-	var withSessions, newWithOptions, withOwner bool
+	var withSessions, newWithOptions, withOwner, withFill bool
 
 	ast.Inspect(nodeFunc(t, "nodecache.go", "nodeCacheStore"), func(n ast.Node) bool {
 		// AND THE NODE IT MAPS FOR, deployment and node name, among the options
@@ -251,6 +251,11 @@ func TestTheNodeCacheStoreEvictsWithTheNodesSessions(t *testing.T) {
 					if ok && namesSelector(option.Fun, "ceph", "WithMapOwner") && len(option.Args) == 1 &&
 						types.ExprString(option.Args[0]) == `deployment + "/" + cfg.Node.Name` {
 						withOwner = true
+					}
+					// AND THE FILL ITS CONFIG SETS (#1524), which pressure evicts past.
+					if ok && namesSelector(option.Fun, "ceph", "WithPoolFillPercent") && len(option.Args) == 1 &&
+						types.ExprString(option.Args[0]) == `cfg.Node.CachePoolFillPercent()` {
+						withFill = true
 					}
 				}
 			}
@@ -283,6 +288,10 @@ func TestTheNodeCacheStoreEvictsWithTheNodesSessions(t *testing.T) {
 	if !withOwner {
 		t.Error(`nodeCacheStore builds its ceph store without ceph.WithMapOwner(deployment + "/" + cfg.Node.Name) ` +
 			"in the options it passes ceph.New")
+	}
+	if !withFill {
+		t.Error("nodeCacheStore builds its ceph store without " +
+			"ceph.WithPoolFillPercent(cfg.Node.CachePoolFillPercent()) in the options it passes ceph.New")
 	}
 	if !withSessions || !newWithOptions {
 		t.Fatalf("nodeCacheStore builds its ceph store without ceph.WithCacheSessions(CacheSessionNames(cfg)) "+

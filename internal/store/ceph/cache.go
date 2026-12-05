@@ -2162,7 +2162,7 @@ func (c *Client) Evict(ctx context.Context, olderThan time.Duration) error {
 	// A GENERATION MAPPING A CRASH LEFT BEHIND GOES FIRST, because eviction
 	// keeps every image this host maps.
 	sweep := c.sweepGenerationMaps(ctx, c.cfg.CachePool)
-	_, evicted := c.evictInRounds(ctx, olderThan, evictionLockBudget, evictExpired)
+	_, evicted := c.evictInRounds(ctx, olderThan, evictionLockBudget, evictExpired, 0)
 
 	// AFTER THE ROUNDS, which remove the pointers and generation records that
 	// otherwise keep a key's fence record, and under a budget of its own; never
@@ -2190,7 +2190,7 @@ func (c *Client) Evict(ctx context.Context, olderThan time.Duration) error {
 // keeps a resume point of its own, so slow failures at the front of its order
 // cannot spend every sweep's budget.
 func (c *Client) EvictSuperseded(ctx context.Context) error {
-	_, err := c.evictInRounds(ctx, supersededGrace, supersededSweepBudget, evictSuperseded)
+	_, err := c.evictInRounds(ctx, supersededGrace, supersededSweepBudget, evictSuperseded, 0)
 
 	return err
 }
@@ -2199,31 +2199,46 @@ func (c *Client) EvictSuperseded(ctx context.Context) error {
 type PressureReport struct {
 	// Fill is the cache pool's `percent_used`, 0 to 1, as Ceph answered it.
 	Fill float64
-	// Threshold is pressureFill, the fill past which the sweep evicts.
+	// Target is the configured fill (node.cache.pool_fill_percent, else pressureFill);
+	// Ceiling the fill at which Ceph's nearfull would be reached, zero when it is
+	// reached already, counted only when CeilingRead says it was read and CeilingUnread
+	// says why it was not.
+	Target        float64
+	Ceiling       float64
+	CeilingRead   bool
+	CeilingUnread error
+	// Threshold is the fill past which the sweep evicts: the target, or a lower
+	// ceiling that was read, zero when the fullest OSD is past nearfull already.
 	Threshold float64
+	// Read says the fill was read; nothing unread is pressed.
+	Read bool
 	// Evicted is how many generations the sweep removed ahead of their retention.
 	Evicted int
 }
 
-// Pressed says the pool was past its threshold, so the sweep evicted what it could.
-// A report without a threshold, which no reading produced, is never pressed.
-func (r PressureReport) Pressed() bool { return r.Threshold > 0 && r.Fill >= r.Threshold }
+// Pressed says the pool was past its threshold, so the sweep evicted what it could. A
+// report no reading produced is never pressed; one whose threshold is zero, the fullest
+// OSD past nearfull, always is.
+func (r PressureReport) Pressed() bool { return r.Read && r.Fill >= r.Threshold }
 
-// EvictUnderPressure removes, while the cache pool is past pressureFill, the
+// EvictUnderPressure removes, while the cache pool is past its threshold, the
 // generations nothing holds that have gone unused longest, ahead of their
 // retention, under pressureSweepBudget of the cache lock, with the pointers naming
 // them; the trashed writers they leave are purged between its rounds, as in every
 // pass. Below the threshold it removes nothing. A fill it cannot read is an error
 // and removes nothing: pressure is never assumed.
 func (c *Client) EvictUnderPressure(ctx context.Context) (PressureReport, error) {
-	report := PressureReport{Threshold: pressureFill}
+	report := PressureReport{Target: c.fillTarget(), Threshold: c.fillTarget()}
 
-	fill, err := c.cachePoolFill(ctx)
+	reading, err := c.PoolFill(ctx)
 	if err != nil {
 		return report, err
 	}
 
-	report.Fill = fill
+	report.Read = true
+	report.Fill, report.Ceiling, report.CeilingUnread = reading.Fill, reading.Ceiling, reading.CeilingUnread
+	report.CeilingRead = reading.CeilingRead
+	report.Threshold = c.threshold(reading)
 	if !report.Pressed() {
 		return report, nil
 	}
@@ -2231,57 +2246,10 @@ func (c *Client) EvictUnderPressure(ctx context.Context) (PressureReport, error)
 	c.prunePressureDeferred()
 	c.prunePressureLineage()
 
-	report.Evicted, err = c.evictInRounds(ctx, pressureIdle, pressureSweepBudget, evictPressure)
+	report.Evicted, err = c.evictInRounds(ctx, pressureIdle, pressureSweepBudget, evictPressure, 0)
 	c.deferPressureTried()
 
 	return report, err
-}
-
-// PressureFill is the cache pool's fill past which eviction stops waiting for
-// retention, for a report that says how close the pool is to it.
-const PressureFill = pressureFill
-
-// CachePoolFill is the cache pool's fill as eviction reads it, for `billet check`
-// to say how full the pool is before Ceph's nearfull warning does (#798).
-func (c *Client) CachePoolFill(ctx context.Context) (float64, error) {
-	return c.cachePoolFill(ctx)
-}
-
-// cachePoolFill is the cache pool's `percent_used` from `ceph df`: its share of
-// the room the fullest OSD it maps to can still take, which is what nearfull and
-// full are measured against.
-func (c *Client) cachePoolFill(ctx context.Context) (float64, error) {
-	out, err := c.cephCmd(ctx, true, "df")
-	if err != nil {
-		return 0, fmt.Errorf("ceph: read how full the cache pool is: %w", err)
-	}
-
-	var df struct {
-		Pools []struct {
-			Name  string `json:"name"`
-			Stats struct {
-				PercentUsed *float64 `json:"percent_used"`
-			} `json:"stats"`
-		} `json:"pools"`
-	}
-	if err := json.Unmarshal(out, &df); err != nil {
-		return 0, fmt.Errorf("ceph: %s did not describe the pools as json; is it the ceph command?", c.ceph)
-	}
-
-	for _, pool := range df.Pools {
-		if pool.Name != c.cfg.CachePool {
-			continue
-		}
-
-		fill := pool.Stats.PercentUsed
-		if fill == nil || *fill < 0 || *fill > 1 {
-			return 0, fmt.Errorf("ceph: `ceph df` gave pool %s no fill between 0 and 1", c.cfg.CachePool)
-		}
-
-		return *fill, nil
-	}
-
-	return 0, fmt.Errorf("ceph: `ceph df` does not list pool %s", c.cfg.CachePool)
 }
 
 // supersededSweepBudget is how long one superseded sweep starts new work under the
@@ -2293,9 +2261,10 @@ const supersededSweepBudget = 30 * time.Second
 // evictInRounds alternates the trash purge, outside the cache lock, with rounds of
 // evictGenerations under it, while a round removes a generation, the rounds holding
 // the lock for at most budget together; mode says which generations a round may
-// take. It reports how many its rounds removed.
+// take, and limit, when it is not zero, the most pressure's rounds remove together. It
+// reports how many its rounds removed.
 func (c *Client) evictInRounds(
-	ctx context.Context, olderThan, budget time.Duration, mode evictMode,
+	ctx context.Context, olderThan, budget time.Duration, mode evictMode, limit int,
 ) (int, error) {
 	// EVERY ROUND'S FAILURES ARE KEPT, once each: a later round that succeeds has not
 	// retried what an earlier one could not finish.
@@ -2331,7 +2300,7 @@ func (c *Client) evictInRounds(
 
 		taken, release := c.withCacheLockReleased(ctx, time.Now(), func(now time.Time) error {
 			held = c.now()
-			r = c.evictGenerations(ctx, olderThan, now, remaining, mode)
+			r = c.evictGenerations(ctx, olderThan, now, remaining, mode, max(limit-removed, 0))
 
 			return nil
 		})
@@ -2360,7 +2329,7 @@ func (c *Client) evictInRounds(
 
 			break
 		}
-		if r.removed == 0 || remaining <= 0 || ctx.Err() != nil {
+		if r.removed == 0 || remaining <= 0 || ctx.Err() != nil || limit > 0 && removed >= limit {
 			break
 		}
 	}
@@ -2596,9 +2565,11 @@ func (c *Client) prunePressureLineage() {
 // whatever their retention, and removes the pointers naming each it removes. Every
 // mode removes a pointer whose generation is gone; only the full pass keeps the
 // rest of the index tidy.
+//
+// limit, when it is not zero, is the most a pressure round removes.
 func (c *Client) evictGenerations(
 	ctx context.Context, olderThan time.Duration, now time.Time, budget time.Duration,
-	mode evictMode,
+	mode evictMode, limit int,
 ) evictionRound {
 	// EVERY WRITER WAITS ON THIS LOCK, for at most cacheLockWaitLimit, and a
 	// removal that fails no longer ends the pass, so the pass bounds how long it
@@ -2986,6 +2957,10 @@ func (c *Client) evictGenerations(
 			if err := c.metaRemove(ctx, c.cacheIndex(), key); err != nil {
 				failures = append(failures, fmt.Errorf("ceph: remove the pointer to evicted %s: %w", handle, err))
 			}
+		}
+
+		if limit > 0 && removed >= limit {
+			return done(nil)
 		}
 	}
 

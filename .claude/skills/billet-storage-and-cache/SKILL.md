@@ -34,6 +34,7 @@ Each invariant below is one line here and stated in full, with the incident or m
 - **A superseded generation outlives its last use by an hour, not its key's retention (#799).**
 - **A candidate is named in its session's record before it is made, and one its publication gave up goes (#1523).**
 - **Past a fill of the pool, the generations unused longest go ahead of their retention.**
+- **An eviction to a goal goes in short steps, reading the pool between them (#1524).**
 - **A compaction is a clone and a flatten, never `rbd cp`.**
 - **Every cache image carries object-map, and every command that changes one keeps the kernel client (#394).**
 - **Storage background work yields to jobs (#394).**

@@ -1706,7 +1706,7 @@ func TestAStartRecordsTheTrustBeforeItsFirstAttempt(t *testing.T) {
 
 	trust := strings.Index(start, "if err := trustBefore(ctx, c, account, env.Stderr, trustAsAccount); err != nil "+
 		"{\n\t\treturn err\n\t}")
-	launch := strings.Index(start, "startAndWatch(c, func(c agentStartConfig) (string, error) {")
+	launch := strings.Index(start, "startAndWatch(c, func(c agentStartConfig) (agentStartConfig, string, error) {")
 
 	if trust < 0 || launch < 0 || trust > launch || strings.Count(start, "trustBefore(") != 1 {
 		t.Errorf("startAdmitted does not ask its trust once, before its attempts (trust %d, launch %d)", trust,
