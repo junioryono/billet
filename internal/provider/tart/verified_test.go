@@ -973,11 +973,10 @@ func setMacOS(t *testing.T, s *stub, p *Provider, guestOS string) {
 func hold(t *testing.T, s *stub) {
 	t.Helper()
 
+	// ITS PROCESSES ARE ENDED BY newStub's CLEANUP, after every run is reaped.
 	if err := os.WriteFile(s.runHolds, nil, 0o600); err != nil {
 		t.Fatal(err)
 	}
-
-	t.Cleanup(func() { killHeld(s) })
 }
 
 // killHeld ends the processes `tart run` left, for a test's cleanup.

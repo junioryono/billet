@@ -214,10 +214,7 @@
             "path": "",
             "entity": "",
             "key": ""
-          },
-          "persist": [
-            ""
-          ]
+          }
         }
       }
     ],
@@ -250,10 +247,7 @@
         "path": "",
         "entity": "",
         "key": ""
-      },
-      "persist": [
-        ""
-      ]
+      }
     },
     "application": {
       "declaration": "",

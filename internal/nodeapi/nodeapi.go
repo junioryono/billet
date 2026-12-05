@@ -188,7 +188,7 @@ const (
 	MinVersion = 12
 
 	// Version is the newest wire this build speaks, and the one it prefers.
-	Version = 87
+	Version = 88
 
 	// VersionNodeRelease is the version from which a registration names the
 	// node's release.
@@ -1154,6 +1154,18 @@ const (
 	// a node at it, as it did at VersionApplicationGolden. MinVersion does not move.
 	VersionApplicationStarts = 86
 
+	// VersionAgentStart is the version from which a node opens a relay stream on which a
+	// workspace's guest is asked its owner's start of its coding agent (#1462): the node writes
+	// the one request the open's kind names (start-agent or restart-agent) to the guest's checkout
+	// service, and the stream carries the guest's one answer alone, which the node never reads.
+	// It is the first stream that changes a guest, so the plane opens it once and never again
+	// for the same ask.
+	//
+	// REFUSED: the plane opens either kind only on a process at it (ErrChannelTooOld), and an
+	// older node refuses a kind it does not know (StreamUnknownKind), each answered as a node too
+	// old to start an agent. No wire body changed. MinVersion does not move.
+	VersionAgentStart = 87
+
 	// VersionHomePersist is the version from which a workspace's start carries the
 	// directories its owner's home persists (HomeDelivery.Persist, #1339), which the node
 	// names to its guest beside the home's kind, and from which a node answers a start
@@ -1164,7 +1176,7 @@ const (
 	// starts all the same; an older node would drop the list it decodes leniently. A node
 	// zeroes the answer below it, which an older plane's strict decoder would refuse.
 	// MinVersion does not move.
-	VersionHomePersist = 87
+	VersionHomePersist = 88
 )
 
 // UpgradeClaimEvery is how often a node reports its host's upgrade claim: often

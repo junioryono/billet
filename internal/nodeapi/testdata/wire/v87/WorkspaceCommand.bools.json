@@ -113,10 +113,7 @@
             "path": "WorkspaceCommand.deliveries[0].home.ceph.path",
             "entity": "WorkspaceCommand.deliveries[0].home.ceph.entity",
             "key": "WorkspaceCommand.deliveries[0].home.ceph.key"
-          },
-          "persist": [
-            "WorkspaceCommand.deliveries[0].home.persist[0]"
-          ]
+          }
         }
       }
     ],
@@ -154,10 +151,7 @@
         "path": "WorkspaceCommand.home.ceph.path",
         "entity": "WorkspaceCommand.home.ceph.entity",
         "key": "WorkspaceCommand.home.ceph.key"
-      },
-      "persist": [
-        "WorkspaceCommand.home.persist[0]"
-      ]
+      }
     },
     "application": {
       "declaration": "WorkspaceCommand.application.declaration",
@@ -315,10 +309,7 @@
             "path": "WorkspaceCommand.deliveries[0].home.ceph.path",
             "entity": "WorkspaceCommand.deliveries[0].home.ceph.entity",
             "key": "WorkspaceCommand.deliveries[0].home.ceph.key"
-          },
-          "persist": [
-            "WorkspaceCommand.deliveries[0].home.persist[0]"
-          ]
+          }
         }
       }
     ],
@@ -355,10 +346,7 @@
         "path": "WorkspaceCommand.home.ceph.path",
         "entity": "WorkspaceCommand.home.ceph.entity",
         "key": "WorkspaceCommand.home.ceph.key"
-      },
-      "persist": [
-        "WorkspaceCommand.home.persist[0]"
-      ]
+      }
     },
     "application": {
       "declaration": "WorkspaceCommand.application.declaration",
@@ -517,10 +505,7 @@
             "path": "WorkspaceCommand.deliveries[0].home.ceph.path",
             "entity": "WorkspaceCommand.deliveries[0].home.ceph.entity",
             "key": "WorkspaceCommand.deliveries[0].home.ceph.key"
-          },
-          "persist": [
-            "WorkspaceCommand.deliveries[0].home.persist[0]"
-          ]
+          }
         }
       }
     ],
@@ -557,10 +542,7 @@
         "path": "WorkspaceCommand.home.ceph.path",
         "entity": "WorkspaceCommand.home.ceph.entity",
         "key": "WorkspaceCommand.home.ceph.key"
-      },
-      "persist": [
-        "WorkspaceCommand.home.persist[0]"
-      ]
+      }
     },
     "application": {
       "declaration": "WorkspaceCommand.application.declaration",
@@ -719,10 +701,7 @@
             "path": "WorkspaceCommand.deliveries[0].home.ceph.path",
             "entity": "WorkspaceCommand.deliveries[0].home.ceph.entity",
             "key": "WorkspaceCommand.deliveries[0].home.ceph.key"
-          },
-          "persist": [
-            "WorkspaceCommand.deliveries[0].home.persist[0]"
-          ]
+          }
         }
       }
     ],
@@ -759,10 +738,7 @@
         "path": "WorkspaceCommand.home.ceph.path",
         "entity": "WorkspaceCommand.home.ceph.entity",
         "key": "WorkspaceCommand.home.ceph.key"
-      },
-      "persist": [
-        "WorkspaceCommand.home.persist[0]"
-      ]
+      }
     },
     "application": {
       "declaration": "WorkspaceCommand.application.declaration",
@@ -922,10 +898,7 @@
             "path": "WorkspaceCommand.deliveries[0].home.ceph.path",
             "entity": "WorkspaceCommand.deliveries[0].home.ceph.entity",
             "key": "WorkspaceCommand.deliveries[0].home.ceph.key"
-          },
-          "persist": [
-            "WorkspaceCommand.deliveries[0].home.persist[0]"
-          ]
+          }
         }
       }
     ],
@@ -962,10 +935,7 @@
         "path": "WorkspaceCommand.home.ceph.path",
         "entity": "WorkspaceCommand.home.ceph.entity",
         "key": "WorkspaceCommand.home.ceph.key"
-      },
-      "persist": [
-        "WorkspaceCommand.home.persist[0]"
-      ]
+      }
     },
     "application": {
       "declaration": "WorkspaceCommand.application.declaration",

@@ -2829,6 +2829,10 @@ if [ "$workload_read" -eq 0 ] && [ "$workload" = workspace ]; then
 	agent_attempt=${BILLET_AGENT_ATTEMPT_FILE:-/run/billet/agent-attempt}
 	agent_supervision=${BILLET_AGENT_SUPERVISION_FILE:-/run/billet/agent-supervision}
 	agent_restart=${BILLET_AGENT_RESTART_FILE:-/run/billet/agent-restart}
+	# AND THE ATTEMPT AN OWNER'S START BEGAN, AND THAT START (#1462): a snapshot's, mid-start or
+	# not, is never this workspace's.
+	agent_lineage=${BILLET_AGENT_LINEAGE_FILE:-/run/billet/agent-lineage}
+	agent_owner_start=${BILLET_AGENT_OWNER_START_FILE:-/run/billet/agent-owner-start}
 	# EACH RECORD BY ITS OWN rm, AND ONLY A RECORD'S NAME (state.json, state.<32 hex>.json or
 	# exit.<32 hex>.json, as the agent's start judges one): no argument list a full directory
 	# could overflow, and no file of the account's that is not a record. Each rm's own status
@@ -2847,7 +2851,8 @@ if [ "$workload_read" -eq 0 ] && [ "$workload" = workspace ]; then
 		done
 	}
 	if [ -x "${GUEST_BILLET:-/usr/libexec/billet/billet}" ]; then
-		if ! rm -f -- "$agent_attempt" || ! rm -f -- "$agent_supervision" "$agent_restart" || ! clear_agent_records; then
+		if ! rm -f -- "$agent_attempt" || ! rm -f -- "$agent_supervision" "$agent_restart" "$agent_lineage" \
+			"$agent_owner_start" || ! clear_agent_records; then
 			log "an earlier attempt or record of the coding agent's state could not be removed, so its state service and its supervisor do not start"
 		else
 			if systemctl start --no-block billet-guest-agent-state.service 2>/dev/null; then

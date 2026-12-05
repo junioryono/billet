@@ -23,6 +23,10 @@
 // running; "resume-agent" starts the agent again, for a removal refused after it was
 // settled. Each is answered Settled, Synced or Restarted, or Unsettled for a closed reason.
 //
+// AND ITS OWNER STARTS THE AGENT AGAIN (#1462): "start-agent" and "restart-agent" are answered
+// Accepted at once, the start carried out after the answer, or Unsettled for a closed reason
+// (start.go).
+//
 // WHAT THE GUEST SAYS IS ITS GUEST'S CLAIM, labelled so wherever it is shown, bounded,
 // and decides nothing but that guest's own removal: an answer the asker cannot read, or
 // any answer but "saved", refuses the removal it was asked for.
@@ -75,6 +79,12 @@ const (
 	// RequestResumeAgent starts the coding agent again, on the conversation it ran, after a
 	// removal settled it and was refused. It is answered Restarted, or Unsettled.
 	RequestResumeAgent = "resume-agent"
+	// RequestStartAgent is the workspace's owner's start of a coding agent that has ended, on
+	// its conversation (#1462), and RequestRestartAgent the same of one that may still run,
+	// whose session is ended first. Each is answered Accepted at once, its start carried out
+	// after the answer, or Unsettled for a closed reason.
+	RequestStartAgent   = "start-agent"
+	RequestRestartAgent = "restart-agent"
 )
 
 // State is what a report says of the checkout.
@@ -98,8 +108,12 @@ const (
 	// Restarted is a resume-agent's answer: the agent's unit started again.
 	Restarted State = "restarted"
 	// Unsettled is a settle, sync or resume-agent that could not be done, for a closed
-	// reason: what the home holds of the guest's last writes is could-not-tell.
+	// reason: what the home holds of the guest's last writes is could-not-tell. An owner's
+	// start that is refused is answered Unsettled too, for a reason of the same set.
 	Unsettled State = "unsettled"
+	// Accepted is an owner's start admitted (#1462): it is carried out after the answer, under
+	// the Request the answer names, and what became of it is read from the agent's state.
+	Accepted State = "accepted"
 )
 
 // Why a checkout is unread: a closed set, so an asker names one without quoting the
@@ -136,8 +150,18 @@ const (
 	WhyAgent = "agent"
 	// WhySync is a home or a checkout whose sync failed, or did not end within its bound.
 	WhySync = "sync"
-	// WhyNoAgent is a service given no agent to settle.
+	// WhyNoAgent is a service given no agent to settle, or a guest with no agent to start.
 	WhyNoAgent = "no_agent"
+	// WhyStarting is an owner's start asked while a start of the agent is under way: another
+	// owner's start, a refused removal's, or one systemd is still carrying out (#1462).
+	WhyStarting = "starting"
+	// WhySettling is an owner's start asked while a settle holds the agent for its VM's stop, or
+	// while whether one holds cannot be read.
+	WhySettling = "settling"
+	// WhyRestarting is an owner's start asked while the agent's supervisor is starting it again.
+	WhyRestarting = "restarting"
+	// WhyRunning is an owner's start, not a restart, asked of an agent whose session is up.
+	WhyRunning = "running"
 )
 
 var whys = map[string]bool{
@@ -145,7 +169,8 @@ var whys = map[string]bool{
 	WhyRequest: true, WhyLayout: true, WhyHidden: true,
 }
 
-var unsettledWhys = map[string]bool{WhyAgent: true, WhySync: true, WhyNoAgent: true}
+var unsettledWhys = map[string]bool{WhyAgent: true, WhySync: true, WhyNoAgent: true, WhyStarting: true,
+	WhySettling: true, WhyRestarting: true, WhyRunning: true}
 
 // The bounds, sized from what was measured on 2026-12-01 on the shared Linux host
 // (git 2.43.0, a loop-mounted ext4 as the checkout, its owner not root): a frozen
@@ -198,6 +223,9 @@ type Report struct {
 	// or none (#1037): what a conversation its agent held is resumed on by default. A
 	// reader older than it refuses the member, which leaves a removal could-not-tell.
 	Branch string `json:"branch,omitempty"`
+	// Request is an Accepted start's own identity, 32 lower-case hexadecimal digits, which
+	// the agent's state names its outcome by (#1462), beside Accepted alone.
+	Request string `json:"request,omitempty"`
 }
 
 // ErrMalformed is an answer that is not a report this package writes.
@@ -233,6 +261,12 @@ func (r Report) Check() error {
 		return fmt.Errorf("%w: a branch on an unread checkout, or one git would not name", ErrMalformed)
 	}
 
+	// A START'S IDENTITY BESIDE AN ACCEPTED START ALONE, and always beside one.
+	if (r.State == Accepted) != (r.Request != "") || r.Request != "" && !IsStartRequest(r.Request) {
+		return fmt.Errorf("%w: a start's identity beside anything but an accepted start, or one that is not one",
+			ErrMalformed)
+	}
+
 	switch r.State {
 	case Saved:
 		if named || r.Why != "" {
@@ -246,7 +280,7 @@ func (r Report) Check() error {
 		if named || !whys[r.Why] {
 			return fmt.Errorf("%w: an unread checkout without one reason of the set", ErrMalformed)
 		}
-	case Held, Settled, Synced, Restarted:
+	case Held, Settled, Synced, Restarted, Accepted:
 		if named || r.Why != "" || r.Branch != "" {
 			return fmt.Errorf("%w: a %s answer that names something", ErrMalformed, r.State)
 		}
@@ -328,7 +362,7 @@ func Encode(r Report) ([]byte, error) {
 // reportMembers are a report's members, as its JSON names them.
 var reportMembers = map[string]bool{
 	"state": true, "uncommitted": true, "uncommitted_more": true, "unpushed": true, "unpushed_more": true,
-	"why": true, "branch": true,
+	"why": true, "branch": true, "request": true,
 }
 
 // ReadReport reads one answer from r: one line of at most maxAnswer bytes, one JSON
@@ -391,9 +425,11 @@ func exactMembers(line []byte) bool {
 
 		seen[key] = true
 
-		// NO null: it decodes as the member's zero, which would read as a known zero.
+		// NO null: it decodes as the member's zero, which would read as a known zero. NOR A START'S
+		// IDENTITY NAMED EMPTY (#1462), which would read as none named.
 		var value json.RawMessage
-		if err := dec.Decode(&value); err != nil || bytes.Equal(bytes.TrimSpace(value), []byte("null")) {
+		if err := dec.Decode(&value); err != nil || bytes.Equal(bytes.TrimSpace(value), []byte("null")) ||
+			key == "request" && bytes.Equal(bytes.TrimSpace(value), []byte(`""`)) {
 			return false
 		}
 	}
@@ -428,7 +464,8 @@ func readLine(r io.ByteReader, limit int) ([]byte, error) {
 // the connection, where StillHeld finds it, rather than in a buffer nothing reads.
 func Ask(stream io.ReadWriter, request string) (Report, error) {
 	switch request {
-	case RequestReport, RequestFreeze, RequestHold, RequestSettle, RequestSync, RequestResumeAgent:
+	case RequestReport, RequestFreeze, RequestHold, RequestSettle, RequestSync, RequestResumeAgent,
+		RequestStartAgent, RequestRestartAgent:
 	default:
 		return Report{}, fmt.Errorf("guestcheckout: %q is not a request", request)
 	}
@@ -598,6 +635,8 @@ type Server struct {
 	// Agent is what a settle, a sync and a resume-agent act on; nil answers each
 	// Unsettled.
 	Agent Agent
+	// Starter is what an owner's start acts on (#1462); nil answers it Unsettled, no agent.
+	Starter Starter
 	// FreezeBound and GitBound default to the package's.
 	FreezeBound time.Duration
 	GitBound    time.Duration
@@ -607,6 +646,12 @@ type Server struct {
 	Log *slog.Logger
 
 	freezing sync.Mutex
+
+	// starts holds the one start of the agent at a time, an owner's or a refused removal's
+	// (takeSlot), and started the owners' starts still carried out after their answers.
+	startsOnce sync.Once
+	starts     chan struct{}
+	started    sync.WaitGroup
 }
 
 // requestBound is how long a connection may take to say what it asks.
@@ -667,6 +712,17 @@ func (s *Server) Answer(ctx context.Context, stream io.ReadWriter) error {
 		return s.write(stream, d, s.sync(ctx))
 	case RequestResumeAgent:
 		return s.write(stream, d, s.resumeAgent(ctx))
+	case RequestStartAgent, RequestRestartAgent:
+		// CARRIED OUT ONLY ONCE ITS ACCEPTANCE IS WRITTEN: a start whose asker never heard it is
+		// abandoned (#1462).
+		rep, launch := s.startAgent(ctx, string(line) == RequestRestartAgent)
+		err := s.write(stream, d, rep)
+
+		if launch != nil {
+			launch(err == nil)
+		}
+
+		return err
 	default:
 		return s.write(stream, d, unread(WhyRequest))
 	}
@@ -924,6 +980,17 @@ func (s *Server) resumeAgent(ctx context.Context) Report {
 
 	startCtx, cancel := context.WithTimeout(ctx, AgentStartBound)
 	defer cancel()
+
+	// AFTER ANY OWNER'S START UNDER WAY, AND NONE BESIDE IT (#1462): an owner's ticket written
+	// once this start has taken the settle's marker would otherwise be the one its reload acts
+	// on. Waited for within this start's own bound.
+	release, err := s.takeSlot(startCtx)
+	if err != nil {
+		s.logf("an owner's start of the coding agent held its start past a refused removal's bound", err)
+
+		return unsettled(WhyAgent)
+	}
+	defer release()
 
 	if err := s.Agent.Start(startCtx); errors.Is(err, ErrNotEnded) {
 		// NOTHING ENDED, NOTHING STARTED: its node says neither.

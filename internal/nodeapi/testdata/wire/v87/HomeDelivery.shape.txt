@@ -26,6 +26,3 @@ HomeDelivery.ceph.path string
 HomeDelivery.ceph.entity string
 HomeDelivery.ceph.key pointer
 HomeDelivery.ceph.key string
-HomeDelivery.persist tag omitempty
-HomeDelivery.persist slice
-HomeDelivery.persist[] string
