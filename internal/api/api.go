@@ -17,6 +17,7 @@ import (
 	_ "embed"
 	"fmt"
 	"net/http"
+	"slices"
 	"strings"
 	"time"
 
@@ -225,7 +226,9 @@ func baseRoutes() []Route {
 }
 
 // Routes is every route of the API.
-func Routes() []Route { return append(append(baseRoutes(), browserRoutes()...), contextRoutes()...) }
+func Routes() []Route {
+	return slices.Concat(baseRoutes(), browserRoutes(), contextRoutes(), eventRoutes())
+}
 
 // API serves the routes.
 type API struct {
@@ -243,7 +246,10 @@ type API struct {
 	edgeOrigin string
 	// contexts is an application's browser contexts, nil where none are kept.
 	contexts Contexts
-	now      func() time.Time
+	// events is an application's events (#1028), nil where the edge takes no
+	// application's key.
+	events Events
+	now    func() time.Time
 	// cursors seals the list's cursors under a key this process drew.
 	cursors cipher.AEAD
 }
@@ -395,6 +401,7 @@ func (a *API) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	mux.HandleFunc("GET /api/v1/browser/contexts", on(a.contextRoute(a.findBrowserContext)))
 	mux.HandleFunc("GET /api/v1/browser/contexts/{id}", on(a.contextRoute(a.getBrowserContext)))
 	mux.HandleFunc("DELETE /api/v1/browser/contexts/{id}", on(a.contextRoute(a.deleteBrowserContext)))
+	mux.HandleFunc("GET /api/v1/events", on(a.listEvents))
 	mux.HandleFunc("/", func(w http.ResponseWriter, _ *http.Request) {
 		WriteError(w, http.StatusNotFound, CodeNotFound, apiwire.NoSuchRoute)
 	})

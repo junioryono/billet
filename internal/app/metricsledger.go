@@ -51,6 +51,7 @@ const (
 	familyJobsStranded   = "billet_jobs_stranded"
 	familyStrandedRecov  = "billet_stranded_recoveries"
 	familyAlertNotices   = "billet_alert_notices"
+	familyWebhooks       = "billet_application_webhook_deliveries"
 )
 
 // jobRerunWindow is how far back billet_job_reruns, billet_jobs_stranded and
@@ -92,6 +93,10 @@ var ledgerFamilies = []metrics.Family{
 	{Name: familyAlertNotices, Labels: []string{"destination", "state"},
 		Help: "Alert notices the ledger holds, by destination and state: pending, delivered, or failed, one " +
 			"given up on. Settled notices are kept eight days. Absent where a destination was never owed one."},
+	{Name: familyWebhooks, Labels: []string{"state"},
+		Help: "Deliveries of applications' events to their webhooks the ledger holds, every application's, by " +
+			"state: pending, delivered, or failed, one given up on after its tries or refused outright. Settled " +
+			"deliveries are kept a week. Absent where no webhook was ever owed one."},
 }
 
 // LedgerMetrics is the control plane's ledger as metrics: each tier's capacity
@@ -247,6 +252,15 @@ func ledgerSnapshot(a *alloc.Allocator, tiers []config.Tier, now func() time.Tim
 
 		for _, n := range notices {
 			add(familyAlertNotices, float64(n.Notices), n.Destination, n.State)
+		}
+
+		deliveries, err := a.WebhookDeliveryCounts(ctx, "")
+		if err != nil {
+			return nil, fmt.Errorf("webhook deliveries: %w", err)
+		}
+
+		for state, n := range deliveries {
+			add(familyWebhooks, float64(n), string(state))
 		}
 
 		nodes, err := a.RegisteredNodes(ctx)
