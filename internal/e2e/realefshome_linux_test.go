@@ -44,6 +44,13 @@ type realEFSHomes struct {
 
 // owner is whose home the deliveries must be: the owner the mint chose for its run alone,
 // so the home it reaches is new, and never what a delivery says of itself.
+
+// withWorkspaceOptions gives the workspace controller opts after every other, so each
+// replaces what the configuration built. Linux's alone, as its one user is.
+func withWorkspaceOptions(opts ...workspacectl.Option) stackOpt {
+	return func(c *stackConfig) { c.workspaceOpts = append(c.workspaceOpts, opts...) }
+}
+
 func (h realEFSHomes) owner() nodeapi.HomeOwner { return h.expected }
 
 // targets are every mount target either delivery names.

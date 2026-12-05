@@ -3,6 +3,7 @@ package node
 import (
 	"fmt"
 	"slices"
+	"strings"
 	"testing"
 
 	"github.com/junioryono/billet/internal/config"
@@ -66,7 +67,7 @@ func TestABuildUnfitAtItsHoldNamesWhatItsResolverRefused(t *testing.T) {
 		},
 		"unfit, its record unread": {
 			provider.GoldenHold{State: provider.HoldUnfit, Reason: guesthold.RefusedBuild},
-			[]egress.Refused{{Name: "a.example", Count: 1}}, false, false, nil, false,
+			[]egress.Refused{{Name: "a.example", Count: 1}}, false, false, nil, true,
 		},
 		"held": {
 			provider.GoldenHold{State: provider.HoldHeld, Commit: buildCommit, Digest: buildDigest},
@@ -111,21 +112,18 @@ func TestABuildUnfitAtItsHoldNamesWhatItsResolverRefused(t *testing.T) {
 	}
 }
 
-// A BUILD'S NODE REACHES ITS REGISTRIES' HOSTS BESIDE ITS LIST (#1513): the policy its
-// launch is given is compiled from the declaration's whole reach, and a declaration naming
-// none reaches its list alone.
-func TestABuildsPolicyReachesItsRegistriesHosts(t *testing.T) {
+// A BUILD'S NODE REACHES THE REGISTRIES' HOSTS ITS PLANE CHECKED, never its own billet's
+// (#1513): the policy its launch is given is its list and the hosts its command carries, a
+// host this node's table names and the command does not is not reached, and a declaration
+// naming registries that arrives without their hosts is refused rather than built on its list.
+func TestABuildsPolicyReachesTheRegistriesHostsItsPlaneChecked(t *testing.T) {
 	t.Parallel()
 
-	for name, c := range map[string]struct {
-		registries string
-		reaches    bool
-	}{
-		"docker hub named": {"\n  registries: [docker-hub]", true},
-		"none named":       {"", false},
-	} {
+	declaration := func(t *testing.T, registries string) string {
+		t.Helper()
+
 		spec, err := goldenspec.Parse([]byte("version: 1\ncompose: {files: [compose.yaml], project: web}\n" +
-			"build:\n  egress: [registry.npmjs.org]" + c.registries + "\nservices:\n  db: {class: warm, health: compose}\n"))
+			"build:\n  egress: [registry.npmjs.org]" + registries + "\nservices:\n  db: {class: warm, health: compose}\n"))
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -135,23 +133,35 @@ func TestABuildsPolicyReachesItsRegistriesHosts(t *testing.T) {
 			t.Fatal(err)
 		}
 
-		policy, timeout, err := buildOf(provider.GoldenApplication{Declaration: string(enc)})
-		if err != nil || timeout != goldenspec.DefaultBuildTimeout {
-			t.Fatalf("%s: buildOf = %v, %v", name, timeout, err)
-		}
+		return string(enc)
+	}
 
-		if !policy.Listed() || !policy.AllowsName("registry.npmjs.org") {
-			t.Fatalf("%s: the policy is not the build's list", name)
-		}
+	named := declaration(t, "\n  registries: [docker-hub]")
 
-		for _, host := range []string{"production.cloudfront.docker.com", "auth.docker.io", "registry-1.docker.io"} {
-			if got := policy.AllowsName(host); got != c.reaches {
-				t.Errorf("%s: AllowsName(%s) = %v, want %v", name, host, got, c.reaches)
-			}
-		}
+	// THE PLANE'S HOSTS, which leave out one this billet's table names and add one it does not.
+	checked := []string{"registry-1.docker.io", "auth.docker.io", "mirror.example"}
 
-		if policy.AllowsName("ghcr.io") {
-			t.Errorf("%s: the policy reaches a registry not named", name)
+	policy, timeout, err := buildOf(provider.GoldenApplication{Declaration: named}, checked)
+	if err != nil || timeout != goldenspec.DefaultBuildTimeout || !policy.Listed() {
+		t.Fatalf("buildOf = %v, %v", timeout, err)
+	}
+
+	for host, want := range map[string]bool{
+		"registry.npmjs.org": true, "registry-1.docker.io": true, "auth.docker.io": true, "mirror.example": true,
+		"production.cloudfront.docker.com": false, "ghcr.io": false,
+	} {
+		if got := policy.AllowsName(host); got != want {
+			t.Errorf("AllowsName(%s) = %v, want %v", host, got, want)
 		}
+	}
+
+	if _, _, err := buildOf(provider.GoldenApplication{Declaration: named}, nil); err == nil ||
+		!strings.Contains(err.Error(), "sent none of their hosts it checked") {
+		t.Errorf("registries named and no hosts sent: buildOf = %v, want it refused", err)
+	}
+
+	plain, _, err := buildOf(provider.GoldenApplication{Declaration: declaration(t, "")}, nil)
+	if err != nil || !plain.AllowsName("registry.npmjs.org") || plain.AllowsName("registry-1.docker.io") {
+		t.Errorf("no registries: buildOf = %v, reaching Docker Hub %v", err, plain != nil && plain.AllowsName("registry-1.docker.io"))
 	}
 }

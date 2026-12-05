@@ -115,8 +115,20 @@ func (a *Allocator) RequestGoldenBuild(ctx context.Context, req GoldenBuildReque
 			ErrWorkspaceRefused)
 	}
 
-	if err := checkApplication(req); err != nil {
+	application, err := checkApplication(req)
+	if err != nil {
 		return workspace.Golden{}, workspace.Compute{}, err
+	}
+
+	// THE OLDEST WIRE ITS BUILD IS PLACED AT: an application's, and one naming registries a host
+	// that reaches them (#1513), which an older one would refuse unread.
+	var minWire int64
+
+	switch {
+	case application != nil && len(application.Build.Registries) > 0:
+		minWire = RegistriesGoldenWireVersion
+	case application != nil:
+		minWire = ApplicationGoldenWireVersion
 	}
 
 	var network string
@@ -137,7 +149,7 @@ func (a *Allocator) RequestGoldenBuild(ctx context.Context, req GoldenBuildReque
 
 	var compute workspace.Compute
 
-	err := a.db.Tx(ctx, func(tx *sql.Tx) error {
+	err = a.db.Tx(ctx, func(tx *sql.Tx) error {
 		if err := refuseIfSealed(ctx, tx); err != nil {
 			return err
 		}
@@ -152,8 +164,7 @@ func (a *Allocator) RequestGoldenBuild(ctx context.Context, req GoldenBuildReque
 			func(_ nodeRow, c workspaceCaps) bool {
 				// AN APPLICATION ONLY WHERE ONE IS BUILT (#518): a host below the wire would
 				// build the image alone.
-				return c.builds && c.store != "" &&
-					(req.Application == "" || c.wire >= ApplicationGoldenWireVersion)
+				return c.builds && c.store != "" && c.wire >= minWire
 			})
 		if err != nil {
 			return err
@@ -232,29 +243,30 @@ var commitRule = regexp.MustCompile(`^[0-9a-f]{40}$`)
 // digestRule is a file's digest as goldenspec.FileDigest writes it.
 var digestRule = regexp.MustCompile(`^sha256:[0-9a-f]{64}$`)
 
-// checkApplication refuses an application a golden could not be built from: one the rules
-// refuse, or one without the whole commit and the file's digest it was read with; none at
-// all is a golden of its image alone.
-func checkApplication(req GoldenBuildRequest) error {
+// checkApplication is the application a golden is built from, refused when a golden could
+// not be built from it: one the rules refuse, or one without the whole commit and the file's
+// digest it was read with; nil, none at all, is a golden of its image alone.
+func checkApplication(req GoldenBuildRequest) (*goldenspec.Spec, error) {
 	if req.Application == "" && req.ApplicationCommit == "" && req.ApplicationDigest == "" {
-		return nil
+		return nil, nil //nolint:nilnil // no application is a state, not an error
 	}
 
-	if _, err := goldenspec.Decode([]byte(req.Application)); err != nil {
-		return fmt.Errorf("%w: the golden's application: %w", ErrWorkspaceRefused, err)
+	spec, err := goldenspec.Decode([]byte(req.Application))
+	if err != nil {
+		return nil, fmt.Errorf("%w: the golden's application: %w", ErrWorkspaceRefused, err)
 	}
 
 	if !commitRule.MatchString(req.ApplicationCommit) {
-		return fmt.Errorf("%w: a golden's application is read at a whole commit, 40 lower-case hexadecimal "+
+		return nil, fmt.Errorf("%w: a golden's application is read at a whole commit, 40 lower-case hexadecimal "+
 			"digits", ErrWorkspaceRefused)
 	}
 
 	if !digestRule.MatchString(req.ApplicationDigest) {
-		return fmt.Errorf("%w: a golden's application names its file's digest, sha256:<64 hexadecimal digits>",
+		return nil, fmt.Errorf("%w: a golden's application names its file's digest, sha256:<64 hexadecimal digits>",
 			ErrWorkspaceRefused)
 	}
 
-	return nil
+	return &spec, nil
 }
 
 // RecordGoldenEvidence records what a golden build's capture published, from the

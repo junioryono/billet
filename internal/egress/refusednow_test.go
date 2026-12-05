@@ -1,6 +1,7 @@
 package egress
 
 import (
+	"fmt"
 	"testing"
 
 	"golang.org/x/net/dns/dnsmessage"
@@ -57,5 +58,71 @@ func TestAGuestsRefusedNamesAreReadWhileItRuns(t *testing.T) {
 
 	if _, _, ok := h.Refused(guestKey); ok {
 		t.Fatal("a guest whose record was taken answers what it was refused")
+	}
+}
+
+// A GUEST THAT ASKED PAST WHAT IS KEPT IS A LOWER BOUND, read from the real host while it runs
+// and after its detach; and A REGISTRY'S HOST IS KEPT PAST THE BOUND (#1513), in place of the
+// least asked name that is none, since it is the one a build's declaration missed.
+func TestARefusalPastTheBoundIsALowerBoundThatKeepsARegistrysHost(t *testing.T) {
+	t.Parallel()
+
+	f := newFakeNft()
+	h := preparedHost(t, f)
+
+	if err := h.Attach(t.Context(), aGuest(), listed(t, "registry-1.docker.io")); err != nil {
+		t.Fatal(err)
+	}
+
+	port := h.live[guestKey].fwd.port
+
+	ask := func(name string) {
+		t.Helper()
+
+		if got := rcode(t, askUDP(t, port, aQuery(t, name, dnsmessage.TypeA))); got != dnsmessage.RCodeRefused {
+			t.Fatalf("%s: rcode = %v, want refused", name, got)
+		}
+	}
+
+	// EVERY KEPT NAME ASKED TWICE BUT THE LAST, which is the least asked.
+	for i := range MaxRefusedNames {
+		ask(fmt.Sprintf("n%02d.example.", i))
+
+		if i < MaxRefusedNames-1 {
+			ask(fmt.Sprintf("n%02d.example.", i))
+		}
+	}
+
+	ask("past-the-bound.example.")
+	ask("production.cloudfront.docker.com.")
+
+	names, incomplete, ok := h.Refused(guestKey)
+	if !ok || !incomplete || len(names) != MaxRefusedNames {
+		t.Fatalf("Refused = %d names, incomplete %v, %v; want %d, a lower bound", len(names), incomplete, ok,
+			MaxRefusedNames)
+	}
+
+	kept := map[string]bool{}
+	for _, n := range names {
+		kept[n.Name] = true
+	}
+
+	last := fmt.Sprintf("n%02d.example", MaxRefusedNames-1)
+
+	switch {
+	case !kept["production.cloudfront.docker.com"]:
+		t.Error("a registry's host asked past the bound was not kept")
+	case kept[last]:
+		t.Errorf("%s, the least asked, was kept in place of the registry's host", last)
+	case kept["past-the-bound.example"]:
+		t.Error("a name that is no registry's was kept past the bound")
+	case !kept["n00.example"]:
+		t.Error("a more asked name was dropped for the registry's host")
+	}
+
+	h.Detach(t.Context(), guestKey)
+
+	if _, incomplete, ok := h.Refused(guestKey); !ok || !incomplete {
+		t.Errorf("after its detach, Refused says incomplete %v, %v; want the kept record's lower bound", incomplete, ok)
 	}
 }

@@ -226,6 +226,11 @@ func TestBarrierVersionsAgree(t *testing.T) {
 			"the two would be placed an application's build whose guest's claim it takes without the stack's start",
 			VersionApplicationStarts, alloc.ApplicationGoldenWireVersion)
 	}
+	if VersionBuildRegistries != alloc.RegistriesGoldenWireVersion {
+		t.Errorf("nodeapi.VersionBuildRegistries = %d, alloc.RegistriesGoldenWireVersion = %d: a host between the "+
+			"two would be placed a build naming registries it refuses unread", VersionBuildRegistries,
+			alloc.RegistriesGoldenWireVersion)
+	}
 	if VersionBrowserSessions != alloc.BrowserWireVersion {
 		t.Errorf("nodeapi.VersionBrowserSessions = %d, alloc.BrowserWireVersion = %d: a host between the two "+
 			"would be placed a browser session it is never sent", VersionBrowserSessions, alloc.BrowserWireVersion)

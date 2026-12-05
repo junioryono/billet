@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/junioryono/billet/internal/agentauth"
@@ -100,11 +101,41 @@ func (c *Controller) launchApplicationBuild(ctx context.Context, g workspace.Gol
 		}
 	}
 
+	// WHAT IT REACHES OF ITS REGISTRIES IS WHAT THIS PLANE CHECKED, carried to its node, which
+	// compiles these rather than its own billet's (#1513); and only to a process at the wire
+	// that reads them, whichever process the command reaches.
+	app := applicationOf(g)
+	if len(spec.Build.Registries) > 0 {
+		app.RegistryHosts = spec.Build.Hosts()[len(spec.Build.Egress):]
+	}
+
 	_, _, err = c.StartAt(ctx, b, nodeapi.CommandGoldenBuild, nodeapi.WorkspaceCommand{
-		Image: g.Image, VCPU: g.VCPU, Memory: g.Memory, Application: applicationOf(g),
-	}, nodeapi.VersionApplicationStarts)
+		Image: g.Image, VCPU: g.VCPU, Memory: g.Memory, Application: app,
+	}, applicationWire(spec))
 
 	return err
+}
+
+// applicationWire is the oldest wire a command carrying an application's declaration is sent
+// at: an application's build's, and for one naming build.registries the wire that reads them
+// (#1513), since an older node refuses the declaration unread.
+func applicationWire(spec goldenspec.Spec) int {
+	if len(spec.Build.Registries) > 0 {
+		return nodeapi.VersionBuildRegistries
+	}
+
+	return nodeapi.VersionApplicationStarts
+}
+
+// applicationWireOf is applicationWire of g's recorded declaration; one that does not read is
+// an application's build's, whose node refuses it as every reader does.
+func applicationWireOf(g workspace.Golden) int {
+	spec, err := goldenspec.Decode([]byte(g.Application))
+	if err != nil {
+		return nodeapi.VersionApplicationStarts
+	}
+
+	return applicationWire(spec)
 }
 
 // buildEgressWithin is a golden's recorded declaration, refused when what its build reaches,
@@ -122,6 +153,12 @@ func buildEgressWithin(cfg *config.WorkspacesConfig, g workspace.Golden) (golden
 	}
 
 	if err := workspace.BuildWithin(spec.Build.Egress, spec.Build.Registries, configured); err != nil {
+		return goldenspec.Spec{}, fmt.Errorf("its build.egress is no longer within server.workspaces.network: %w", err)
+	}
+
+	// AND THE NETWORKS EVERY WORKSPACE IS REFUSED, as its admission held it to them: a deny list
+	// that grew since then fails the build rather than launch it reaching what was denied.
+	if err := buildWithinRefusals(spec.Build.Egress, configured, deniedOf(cfg)); err != nil {
 		return goldenspec.Spec{}, fmt.Errorf("its build.egress is no longer within server.workspaces.network: %w", err)
 	}
 
@@ -235,7 +272,7 @@ func (c *Controller) askHeld(ctx context.Context, g workspace.Golden, b workspac
 	res, _, err := c.Ask(askCtx, b.Node, nodeapi.CommandGoldenHeld, nodeapi.WorkspaceCommand{
 		Compute: b.ID, Provider: b.Provider, Application: applicationOf(g), Deliveries: deliveries,
 	}, nodeplane.WorkspaceDispatch{Incarnation: b.HolderIncarnation, Provider: b.Provider,
-		MinWire: nodeapi.VersionApplicationStarts})
+		MinWire: applicationWireOf(g)})
 	if err != nil {
 		return nodeapi.GoldenHold{}, err
 	}
@@ -271,10 +308,10 @@ func (c *Controller) askHeld(ctx context.Context, g workspace.Golden, b workspac
 		c.log.Warn("an application's build is unfit at its hold; the golden fails and its builder is stopped",
 			"golden", g.ID, "builder", b.ID, "reason", hold.Reason)
 
-		// WHAT ITS RESOLVER REFUSED IT IS NEVER QUOTED WITH THE TOKEN THE POLL CARRIED either:
-		// the guest chose every name.
+		// WHAT ITS RESOLVER REFUSED IT NAMES NO TOKEN of the build's, whatever poll carried it:
+		// the guest chose every name, and its resolver lower-cased each.
 		return nodeapi.GoldenHold{}, c.alloc.FailGolden(ctx, g.ID, workspace.GoldenBuilding,
-			scrubbed(unfitDetail(hold), deliveries))
+			scrubbed(unfitDetail(hold, mintedBearers(st)), deliveries))
 	}
 
 	return hold, nil
@@ -286,19 +323,38 @@ const maxGoldenDetail = 512
 
 // unfitDetail is a golden's failure for a build unfit at its hold: its reason, and what its
 // build's resolver refused its guest (#1513), as its node's record names them, each a
-// registry's host saying which registry build.registries would reach it by. Names that
-// would take it past maxGoldenDetail are counted rather than named.
-func unfitDetail(hold nodeapi.GoldenHold) string {
+// registry's host saying which registry build.registries would reach it by. A name that
+// could carry a token is withheld: one holding any of bearers (the build's own, in any case,
+// since its resolver lower-cased what its guest asked) or shaped as GitHub's tokens are. Names
+// that would take it past maxGoldenDetail are counted rather than named; a record that is a
+// lower bound says so, and one that could not be read says that rather than nothing.
+func unfitDetail(hold nodeapi.GoldenHold, bearers []string) string {
 	detail := "its guest refused at its hold: " + hold.Reason
-	if len(hold.Refused) == 0 {
+
+	names := make([]string, 0, len(hold.Refused))
+	incomplete := hold.RefusedIncomplete
+
+	for _, name := range hold.Refused {
+		if credentialLike(name, bearers) {
+			incomplete = true
+
+			continue
+		}
+
+		names = append(names, name)
+	}
+
+	if len(names) == 0 {
+		if incomplete {
+			detail += "; what its build's resolver refused it could not be read whole"
+		}
+
 		return detail
 	}
 
 	detail += "; its build's resolver refused "
 
-	const tail = "; and 8 more, at least" // the longest a tail can be: MaxHoldRefused names
-
-	for i, name := range hold.Refused {
+	for i, name := range names {
 		named := name
 		if r, ok := config.RegistryOf(name); ok {
 			named += " (build.registries' " + string(r) + " reaches it)"
@@ -308,23 +364,68 @@ func unfitDetail(hold nodeapi.GoldenHold) string {
 			named = ", " + named
 		}
 
-		if len(detail)+len(named)+len(tail) > maxGoldenDetail {
-			detail += fmt.Sprintf("; and %d more", len(hold.Refused)-i)
-			if hold.RefusedIncomplete {
-				detail += ", at least"
-			}
-
-			return detail
+		// WHAT FOLLOWS THIS NAME IF IT IS THE LAST NAMED: each step keeps room for its own, so
+		// the count that stops it always fits.
+		if len(detail)+len(named)+len(unnamed(len(names)-i-1, incomplete)) > maxGoldenDetail {
+			return detail + unnamed(len(names)-i, incomplete)
 		}
 
 		detail += named
 	}
 
-	if hold.RefusedIncomplete {
-		detail += ", and more"
+	return detail + unnamed(0, incomplete)
+}
+
+// unnamed is what a detail says after its last name: how many it left out, and whether more
+// were refused than its node's record names.
+func unnamed(left int, incomplete bool) string {
+	switch {
+	case left > 0 && incomplete:
+		return fmt.Sprintf("; and %d more, at least", left)
+	case left > 0:
+		return fmt.Sprintf("; and %d more", left)
+	case incomplete:
+		return ", and perhaps more"
+	default:
+		return ""
+	}
+}
+
+// tokenShapes are the prefixes GitHub's tokens begin with, as a resolver lower-cases them.
+var tokenShapes = []string{"ghp_", "gho_", "ghu_", "ghs_", "ghr_", "github_pat_"}
+
+// credentialLike reports whether a refused name could carry a token: it holds one of bearers,
+// or a bearer's body after its prefix, in any case; or a token's prefix.
+func credentialLike(name string, bearers []string) bool {
+	lower := strings.ToLower(name)
+
+	for _, b := range bearers {
+		_, body, _ := strings.Cut(b, "_")
+
+		for _, secret := range []string{b, body} {
+			if len(secret) >= minScrubbed && strings.Contains(lower, strings.ToLower(secret)) {
+				return true
+			}
+		}
 	}
 
-	return detail
+	for _, shape := range tokenShapes {
+		if strings.Contains(lower, shape) {
+			return true
+		}
+	}
+
+	return false
+}
+
+// mintedBearers is every token this process minted for a build, whatever poll carried it.
+func mintedBearers(st *buildTokens) []string {
+	out := make([]string, 0, len(st.minted))
+	for _, tok := range st.minted {
+		out = append(out, tok.Bearer())
+	}
+
+	return out
 }
 
 // buildToken is the token a build's poll carries, and whether it carries one: the newest

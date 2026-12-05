@@ -53,6 +53,26 @@ func TestABuildsRegistriesAreHeldToTheCeiling(t *testing.T) {
 	}
 }
 
+// A REFUSAL OFFERS THE PACKAGE MANAGERS' COVER ONLY FOR A REGISTRY IT WOULD COVER: ECR Public's
+// hosts are none of theirs, so its refusal says to allow the host and nothing else.
+func TestARefusalOffersThePackageManagersOnlyWhereTheyCover(t *testing.T) {
+	t.Parallel()
+
+	other := Network{Allow: []string{"other.example"}}
+
+	err := BuildWithin(nil, []config.Registry{config.RegistryECRPublic}, other)
+	if err == nil || err.Error() != "build.registries' ecr-public reaches public.ecr.aws, which "+
+		"server.workspaces.network.egress does not: allow it" {
+		t.Errorf("ECR Public refused: %v", err)
+	}
+
+	err = BuildWithin(nil, []config.Registry{config.RegistryGHCR}, other)
+	if err == nil || err.Error() != "build.registries' ghcr reaches ghcr.io, which server.workspaces.network.egress "+
+		"does not: allow it, or turn on its package_managers" {
+		t.Errorf("GHCR refused: %v", err)
+	}
+}
+
 // THE PACKAGE MANAGERS' COVER IS A LIMITED CEILING'S: a configured network naming
 // package_managers with a level that takes none covers no registry by it.
 func TestThePackageManagersCoverIsALimitedCeilings(t *testing.T) {

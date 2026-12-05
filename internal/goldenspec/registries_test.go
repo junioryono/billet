@@ -152,8 +152,13 @@ func TestABuildsRegistriesAreHeldToTheirRules(t *testing.T) {
 			t.Fatalf("%s: the encoding holds no registries to change: %s", name, enc)
 		}
 
-		if _, err := Decode([]byte(raw)); !errors.Is(err, ErrRefused) {
+		_, err := Decode([]byte(raw))
+		if !errors.Is(err, ErrRefused) {
 			t.Errorf("%s: Decode = %v, want ErrRefused", name, err)
+		}
+
+		if name == "an unknown registry" && !strings.Contains(fmt.Sprint(err), `"mcr" is no registry`) {
+			t.Errorf("%s: Decode = %v, want it refused for its registry", name, err)
 		}
 	}
 }

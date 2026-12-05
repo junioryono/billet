@@ -3,3 +3,6 @@ GoldenApplication.commit string
 GoldenApplication.digest string
 GoldenApplication.repository string
 GoldenApplication.repository_id int64
+GoldenApplication.registry_hosts tag omitempty
+GoldenApplication.registry_hosts slice
+GoldenApplication.registry_hosts[] string

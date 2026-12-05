@@ -2,6 +2,7 @@ package e2e
 
 import (
 	"context"
+	"fmt"
 	"os"
 	"strings"
 	"testing"
@@ -9,6 +10,7 @@ import (
 
 	"github.com/junioryono/billet/internal/alloc"
 	"github.com/junioryono/billet/internal/config"
+	"github.com/junioryono/billet/internal/egress"
 	"github.com/junioryono/billet/internal/goldenspec"
 	"github.com/junioryono/billet/internal/provider"
 	"github.com/junioryono/billet/internal/workspace"
@@ -74,8 +76,12 @@ func TestRealFirecrackerEachRegistryPresetPulls(t *testing.T) {
 
 		sh := openGuestShell(t, stack.s, workspaceIn(t, stack.s, ws.ID).CurrentCompute)
 
+		// THE IMAGE GONE FIRST, so the pull downloads its layers from where the registry sends
+		// them; and IN A SUBSHELL OF ITS OWN, whose exit ends it and never the terminal's shell.
+		sh.output(fmt.Sprintf("sudo -n docker image rm -f %s >/dev/null 2>&1; true", registryPulls[r]))
+
 		began := time.Now()
-		out, status := sh.output("(" + dockerPull(registryPulls[r]) + ") 2>&1 | tail -20; exit ${PIPESTATUS[0]}")
+		out, status := sh.output("((" + dockerPull(registryPulls[r]) + ") 2>&1 | tail -20; exit ${PIPESTATUS[0]})")
 
 		switch {
 		case status == absentStatus:
@@ -128,8 +134,14 @@ func TestRealFirecrackerApplicationBuildNamesTheHostItsResolverRefused(t *testin
 		t.Fatalf("the repository's declaration: %v", err)
 	}
 
+	// WHAT ITS BUILD REACHES AS ITS NODE COMPILES IT, wildcards and registries included.
+	reach, err := egress.Compile(spec.Build.Hosts())
+	if err != nil {
+		t.Fatalf("the declaration's build.egress: %v", err)
+	}
+
 	for _, cdn := range []string{"production.cloudfront.docker.com", "production.cloudflare.docker.com"} {
-		if strings.Contains(strings.Join(spec.Build.Hosts(), " "), cdn) {
+		if reach.AllowsName(cdn) {
 			t.Fatalf("the declaration at %s reaches %s, and this test needs a build that reaches no CDN of Docker Hub's",
 				ref, cdn)
 		}

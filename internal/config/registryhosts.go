@@ -42,12 +42,15 @@ const (
 //     added until it is measured.
 //   - ecr-public: public.ecr.aws, its API and token service, and d5l0dvt14r5h8.cloudfront.net,
 //     the CloudFront distribution a blob of docker/library/hello-world, nginx/nginx and
-//     amazonlinux/amazonlinux was each redirected to, five times out of five (2026-12-04).
+//     amazonlinux/amazonlinux was each redirected to, five times out of five (2026-12-04). A
+//     download sent to another distribution is measured again and its name added, never
+//     *.cloudfront.net, which is every CloudFront customer's.
 //
-// Each list is measured again by a pull from a real listed guest
-// (internal/e2e's TestRealFirecrackerEachRegistryPresetPulls). Microsoft's registry is not
-// one: it redirected a layer to a regional name (westus.data.mcr.microsoft.com, 2026-12-04),
-// which differs by where its client is.
+// Each redirect above was measured again from an EC2 host the same day, three times for
+// each registry, and went to the same host every time; and each list is measured by a pull
+// from a real listed guest (internal/e2e's TestRealFirecrackerEachRegistryPresetPulls).
+// Microsoft's registry is not one: it redirected a layer to a regional name
+// (westus.data.mcr.microsoft.com, 2026-12-04), which differs by where its client is.
 var registryHosts = map[Registry][]string{
 	RegistryDockerHub: {"registry-1.docker.io", "auth.docker.io", "production.cloudfront.docker.com",
 		"production.cloudflare.docker.com"},

@@ -4,6 +4,8 @@ import (
 	"fmt"
 	"strings"
 	"testing"
+
+	"github.com/junioryono/billet/internal/goldenspec"
 )
 
 // WHAT AN UNFIT BUILD'S RESOLVER REFUSED IS AN UNFIT HOLD'S ALONE, BOUNDED, AND NAMES (#1513):
@@ -46,6 +48,64 @@ func TestAnUnfitHoldsRefusedNamesAreHeldToTheirRules(t *testing.T) {
 
 		if err != nil && (strings.Contains(err.Error(), "example") || strings.Contains(err.Error(), "docker")) {
 			t.Errorf("%s: the refusal quotes what it refused: %v", name, err)
+		}
+	}
+}
+
+// AN APPLICATION'S REGISTRIES' HOSTS ARE ITS DECLARATION'S AND EXACT NAMES (#1513): carried
+// only for a declaration naming registries, each one name written as itself and once, and
+// with its list within a build's bound; none is a poll's or a capture's, and is whole.
+func TestAnApplicationsRegistryHostsAreHeldToTheirRules(t *testing.T) {
+	t.Parallel()
+
+	spec, err := goldenspec.Parse([]byte("version: 1\ncompose: {files: [compose.yaml], project: app}\n" +
+		"build:\n  registries: [docker-hub]\nservices:\n  db: {class: warm, health: compose}\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	raw, err := spec.Encode()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	named := func(hosts ...string) GoldenApplication {
+		a := agApplication(t)
+		a.Declaration, a.RegistryHosts = string(raw), hosts
+
+		return a
+	}
+
+	many := make([]string, 300)
+	for i := range many {
+		many[i] = fmt.Sprintf("h%d.example", i)
+	}
+
+	for name, c := range map[string]struct {
+		app GoldenApplication
+		ok  bool
+	}{
+		"named, its hosts":            {named("registry-1.docker.io", "auth.docker.io"), true},
+		"named, none (a poll's)":      {named(), true},
+		"named, a wildcard":           {named("*.docker.com"), false},
+		"named, an address":           {named("203.0.113.7/32"), false},
+		"named, a name in upper case": {named("Registry-1.docker.io"), false},
+		"named, one twice":            {named("auth.docker.io", "auth.docker.io"), false},
+		"named, past a build's bound": {named(many...), false},
+		"none named, a host carried": {func() GoldenApplication {
+			a := agApplication(t)
+			a.RegistryHosts = []string{"auth.docker.io"}
+
+			return a
+		}(), false},
+	} {
+		err := c.app.Check()
+		if (err == nil) != c.ok {
+			t.Errorf("%s: Check = %v, want ok %t", name, err, c.ok)
+		}
+
+		if err != nil && strings.Contains(err.Error(), "docker") {
+			t.Errorf("%s: the refusal quotes a host: %v", name, err)
 		}
 	}
 }

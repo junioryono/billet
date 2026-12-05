@@ -1336,6 +1336,12 @@ type GoldenApplication struct {
 	Digest       string `json:"digest"`
 	Repository   string `json:"repository"`
 	RepositoryID int64  `json:"repository_id"`
+	// RegistryHosts, from VersionBuildRegistries and on a golden_build alone, is every host of
+	// the declaration's build.registries the control plane held to its configured network when
+	// it launched the build (#1513), beside its build.egress: what its node compiles in their
+	// place, so a node whose billet names a registry's hosts otherwise reaches none the plane
+	// did not check. Each an exact name.
+	RegistryHosts []string `json:"registry_hosts,omitempty"`
 }
 
 var (
@@ -1355,8 +1361,26 @@ func (a GoldenApplication) Check() error {
 		return errors.New("a golden's application names no repository")
 	}
 
-	if _, err := goldenspec.Decode([]byte(a.Declaration)); err != nil {
+	spec, err := goldenspec.Decode([]byte(a.Declaration))
+	if err != nil {
 		return fmt.Errorf("a golden's application: %w", err)
+	}
+
+	if len(a.RegistryHosts) > 0 && len(spec.Build.Registries) == 0 {
+		return errors.New("a golden's application carries registries' hosts, and its declaration names none")
+	}
+
+	if len(spec.Build.Egress)+len(a.RegistryHosts) > config.MaxEgressEntries {
+		return fmt.Errorf("a golden's application reaches %d hosts, past the %d a build may",
+			len(spec.Build.Egress)+len(a.RegistryHosts), config.MaxEgressEntries)
+	}
+
+	// NOTHING OF A HOST IS QUOTED: a command's words are the plane's, but a refusal is logged.
+	for i, h := range a.RegistryHosts {
+		e, err := config.ParseEgressEntry(h)
+		if err != nil || e.Wildcard || e.Prefix.IsValid() || e.Name != h || slices.Contains(a.RegistryHosts[:i], h) {
+			return errors.New("a golden's application carries a registry's host that is no one exact name, or one twice")
+		}
 	}
 
 	return nil
