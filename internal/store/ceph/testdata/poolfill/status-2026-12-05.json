@@ -1,0 +1,17 @@
+{
+ "pgmap": {
+  "pgs_by_state": [
+   {
+    "state_name": "active+clean",
+    "count": 65
+   }
+  ],
+  "num_pgs": 65
+ },
+ "osdmap": {
+  "num_osds": 2,
+  "num_up_osds": 2,
+  "num_in_osds": 2,
+  "num_remapped_pgs": 0
+ }
+}

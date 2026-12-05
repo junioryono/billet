@@ -254,7 +254,7 @@ func TestTheNodeCacheStoreEvictsWithTheNodesSessions(t *testing.T) {
 					}
 					// AND THE FILL ITS CONFIG SETS (#1524), which pressure evicts past.
 					if ok && namesSelector(option.Fun, "ceph", "WithPoolFillPercent") && len(option.Args) == 1 &&
-						types.ExprString(option.Args[0]) == `cfg.Node.Cache.EffectivePoolFillPercent()` {
+						types.ExprString(option.Args[0]) == `cfg.Node.CachePoolFillPercent()` {
 						withFill = true
 					}
 				}
@@ -291,7 +291,7 @@ func TestTheNodeCacheStoreEvictsWithTheNodesSessions(t *testing.T) {
 	}
 	if !withFill {
 		t.Error("nodeCacheStore builds its ceph store without " +
-			"ceph.WithPoolFillPercent(cfg.Node.Cache.EffectivePoolFillPercent()) in the options it passes ceph.New")
+			"ceph.WithPoolFillPercent(cfg.Node.CachePoolFillPercent()) in the options it passes ceph.New")
 	}
 	if !withSessions || !newWithOptions {
 		t.Fatalf("nodeCacheStore builds its ceph store without ceph.WithCacheSessions(CacheSessionNames(cfg)) "+

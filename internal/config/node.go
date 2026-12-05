@@ -349,7 +349,9 @@ func (c *NodeCacheConfig) EffectivePoolFillPercent() int {
 
 // CachePoolFillPercent is the fill of the site's Ceph cache pool past which this node
 // evicts, zero when it keeps its caches in no Ceph cache pool: one with no node.ceph, or a
-// Firecracker node on AWS metal, whose caches are in EBS and S3 beside its Ceph.
+// Firecracker node on AWS metal, whose caches are in EBS and S3 beside its Ceph. A node
+// with node.ceph and no node.cache answers the default: the pool is its site's, which
+// another node of the site may cache in, and the check and the status describe it so.
 func (n *NodeConfig) CachePoolFillPercent() int {
 	if n == nil || n.Ceph == nil || n.EBSS3 != nil {
 		return 0

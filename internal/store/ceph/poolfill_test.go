@@ -3,6 +3,7 @@ package ceph
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"math"
 	"os"
@@ -52,26 +53,29 @@ const syntheticDump = `{"full_ratio":0.95,"nearfull_ratio":0.85,` +
 const refused = "refused"
 
 // syntheticTree and syntheticMetadata are two OSDs, up and in at a reweight of 1, of one
-// size and one CRUSH weight, and a third out and drained to a CRUSH weight of zero.
+// size and one CRUSH weight, holding the 1000 bytes syntheticDF's cluster has, and a third
+// out and drained to a CRUSH weight of zero; syntheticStatus has every placement group
+// active and clean.
 const (
 	syntheticTree = `{"nodes":[{"id":-1,"type":"root"},` +
 		`{"id":0,"type":"osd","crush_weight":3.6386871337890625,"reweight":1,"status":"up"},` +
 		`{"id":1,"type":"osd","crush_weight":3.6386871337890625,"reweight":1,"status":"up"},` +
 		`{"id":2,"type":"osd","crush_weight":0,"reweight":0,"status":"down"}]}`
-	syntheticMetadata = `[{"id":0,"bluestore_bdev_size":"4000783007744"},` +
-		`{"id":1,"bluestore_bdev_size":"4000783007744"},{"id":2,"bluestore_bdev_size":"2000000000000"}]`
+	syntheticMetadata = `[{"id":0,"bluestore_bdev_size":"500"},{"id":1,"bluestore_bdev_size":"500"},` +
+		`{"id":2,"bluestore_bdev_size":"2000000000000"}]`
+	syntheticStatus = `{"pgmap":{"num_pgs":65,"pgs_by_state":[{"state_name":"active+clean","count":65}]}}`
 )
 
-// unequalTree and unequalMetadata are an OSD of 2 TB and one of 4 TB, each of Ceph's
-// default CRUSH weight for its size, and an OSD whose weight is 1.5% off its size's.
+// unequalTree and unequalMetadata are an OSD of 250 bytes and one of 750, each weighted
+// for its size, and offTree has the first 1.5% off its size's weight.
 const (
 	unequalTree = `{"nodes":[` +
-		`{"id":0,"type":"osd","crush_weight":1.8189894035458565,"reweight":1,"status":"up"},` +
-		`{"id":1,"type":"osd","crush_weight":3.637978807091713,"reweight":1,"status":"up"}]}`
-	unequalMetadata = `[{"id":0,"bluestore_bdev_size":"2000000000000"},{"id":1,"bluestore_bdev_size":"4000000000000"}]`
+		`{"id":0,"type":"osd","crush_weight":0.5,"reweight":1,"status":"up"},` +
+		`{"id":1,"type":"osd","crush_weight":1.5,"reweight":1,"status":"up"}]}`
+	unequalMetadata = `[{"id":0,"bluestore_bdev_size":"250"},{"id":1,"bluestore_bdev_size":"750"}]`
 	offTree         = `{"nodes":[` +
-		`{"id":0,"type":"osd","crush_weight":1.8462742446,"reweight":1,"status":"up"},` +
-		`{"id":1,"type":"osd","crush_weight":3.637978807091713,"reweight":1,"status":"up"}]}`
+		`{"id":0,"type":"osd","crush_weight":0.5075,"reweight":1,"status":"up"},` +
+		`{"id":1,"type":"osd","crush_weight":1.5,"reweight":1,"status":"up"}]}`
 )
 
 // THE CEILING IS THE FILL AT WHICH THE FULLEST OSD WOULD REACH NEARFULL, from `ceph df`
@@ -85,6 +89,7 @@ func TestTheCeilingIsTheFillAtWhichTheFullestOSDReachesNearfull(t *testing.T) {
 	f.osdDump = readFixture(t, "osd-dump-2026-12-05.json")
 	f.osdTree = readFixture(t, "osd-tree-2026-12-05.json")
 	f.osdMetadata = readFixture(t, "osd-metadata-2026-12-05.json")
+	f.cephStatus = readFixture(t, "status-2026-12-05.json")
 	c := evictingClient(t, f, f.run)
 
 	reading, err := c.PoolFill(t.Context())
@@ -113,7 +118,7 @@ func TestACeilingItCannotTellIsSaidAndTheTargetStands(t *testing.T) {
 	t.Parallel()
 
 	for name, tc := range map[string]struct {
-		df, dump, tree, metadata, want string
+		df, dump, tree, metadata, status, want string
 	}{
 		"the dump refused": {df: syntheticDF(300, 300, 1), want: "could not read the cluster's ratios"},
 		"two device classes": {df: syntheticDF(300, 300, 2), dump: syntheticDump,
@@ -143,7 +148,28 @@ func TestACeilingItCannotTellIsSaidAndTheTargetStands(t *testing.T) {
 			want: "does not say pool billet-cache is replicated"},
 		"no OSD in": {df: syntheticDF(300, 300, 1), dump: syntheticDump,
 			tree: `{"nodes":[{"id":2,"type":"osd","crush_weight":0,"reweight":0,"status":"down"}]}`,
-			want: "lists no OSD in with a CRUSH weight"},
+			want: "lists no OSD in"},
+		// STAGED AT NO WEIGHT, OR DRAINING TO NONE: in, its bytes in the total and in no room.
+		"an OSD in at no weight": {df: syntheticDF(300, 300, 1), dump: syntheticDump,
+			tree: strings.Replace(syntheticTree, `"crush_weight":0,"reweight":0,"status":"down"`,
+				`"crush_weight":0,"reweight":1,"status":"up"`, 1),
+			want: "osd.2 is in at no CRUSH weight"},
+		// A STRAY OSD, OR ONE UNDER ANOTHER ROOT: the total holds more than the OSDs it counts.
+		"a total the OSDs do not hold": {df: syntheticDF(300, 300, 1), dump: syntheticDump,
+			metadata: `[{"id":0,"bluestore_bdev_size":"450"},{"id":1,"bluestore_bdev_size":"450"}]`,
+			want:     "the OSDs that take data do not hold `ceph df`'s total bytes"},
+		// DATA STILL MOVING after an OSD went out, was drained or was reweighted.
+		"placement groups still moving": {df: syntheticDF(300, 300, 1), dump: syntheticDump,
+			status: `{"pgmap":{"num_pgs":65,"pgs_by_state":[{"state_name":"active+clean","count":60},` +
+				`{"state_name":"active+remapped+backfilling","count":5}]}}`,
+			want: "60 of 65 placement groups are active and clean"},
+		"the status refused": {df: syntheticDF(300, 300, 1), dump: syntheticDump, status: refused,
+			want: "could not read the cluster's status"},
+		"a fill half a point off": {df: strings.Replace(syntheticDF(300, 300, 1), `"percent_used":0.5`,
+			`"percent_used":0.505`, 1), dump: syntheticDump, want: "do not give pool billet-cache the fill it reports"},
+		"a pool the dump does not name": {df: strings.Replace(syntheticDF(300, 300, 1), `"pools":[`,
+			`"pools":[{"name":"going","stats":{"stored":1,"bytes_used":1,"max_avail":300,"percent_used":0.01}},`, 1),
+			dump: syntheticDump, want: "pool going's room is not pool billet-cache's"},
 		// OUT AND STILL WEIGHTED, as an OSD is ten minutes after it goes down: Ceph counts its
 		// weight in every pool's room and none of its bytes.
 		"an out OSD keeping its weight": {df: syntheticDF(300, 300, 1), dump: syntheticDump,
@@ -171,6 +197,10 @@ func TestACeilingItCannotTellIsSaidAndTheTargetStands(t *testing.T) {
 
 			f := newCacheFake()
 			f.dfOut, f.osdDump, f.osdTree, f.osdMetadata = tc.df, tc.dump, syntheticTree, syntheticMetadata
+			f.cephStatus = syntheticStatus
+			if tc.status != "" {
+				f.cephStatus = strings.TrimPrefix(tc.status, refused)
+			}
 			if tc.tree != "" {
 				f.osdTree = strings.TrimPrefix(tc.tree, refused)
 			}
@@ -224,6 +254,7 @@ func TestPressureEvictsPastTheTargetOrALowerCeiling(t *testing.T) {
 
 			f := newCacheFake()
 			f.dfOut, f.osdDump, f.osdTree, f.osdMetadata = tc.df, syntheticDump, syntheticTree, syntheticMetadata
+			f.cephStatus = syntheticStatus
 			if tc.size > 0 {
 				f.osdDump = strings.Replace(syntheticDump, `"size":1`, fmt.Sprintf(`"size":%d`, tc.size), 1)
 			}
@@ -324,7 +355,7 @@ func TestEvictingToAGoalStopsWithinAStepOfIt(t *testing.T) {
 	}
 
 	// TWELVE AT 0.6; A STEP OF EIGHT LEAVES FOUR, AT 0.2, which meets 0.3: no second step.
-	if !report.Met || report.Evicted != evictToStepLimit || report.Before.Fill != 0.6 || report.After.Fill != 0.2 {
+	if !report.Read || !report.Met || report.Evicted != evictToStepLimit || report.Before.Fill != 0.6 || report.After.Fill != 0.2 {
 		t.Errorf("report %+v, want the goal met by one step of %d", report, evictToStepLimit)
 	}
 
@@ -621,9 +652,9 @@ func TestUnequalOSDsWeightedForTheirSizesGiveACeiling(t *testing.T) {
 
 	f := newCacheFake()
 	f.dfOut = strings.Replace(syntheticDF(300, 300, 1), `"pools":[`,
-		`"pools":[{"name":"billet-images","stats":{"stored":10,"bytes_used":20,"max_avail":150,"percent_used":0.0625}},`, 1)
+		`"pools":[{"name":"billet-images","stats":{"stored":10,"bytes_used":20,"max_avail":151,"percent_used":0.0621}},`, 1)
 	f.osdDump = strings.Replace(syntheticDump, `"pools":[`, `"pools":[{"pool_name":"billet-images","type":1,"size":2},`, 1)
-	f.osdTree, f.osdMetadata = unequalTree, unequalMetadata
+	f.osdTree, f.osdMetadata, f.cephStatus = unequalTree, unequalMetadata, syntheticStatus
 	c := evictingClient(t, f, f.run)
 
 	reading, err := c.PoolFill(t.Context())
@@ -656,5 +687,27 @@ func TestAGoalOfBytesStopsWhenTheBytesStopComing(t *testing.T) {
 	if err == nil || !strings.Contains(err.Error(), "stopped giving the cache pool's bytes stored") || report.Met ||
 		report.Evicted != evictToStepLimit || report.Stopped != "`ceph df` stopped saying how many bytes the pool stores" {
 		t.Errorf("EvictTo = %+v, %v; want one step, then a stop that says the bytes stopped coming", report, err)
+	}
+}
+
+// A STEP WHOSE LOCK'S RELEASE FAILED ENDS THE EVICTION: the lock may still be held, every
+// writer waits on it, and no further step takes it.
+func TestAnEvictionStopsWhenItsLockMayStillBeHeld(t *testing.T) {
+	t.Parallel()
+
+	_, c, _ := evictToFake(t, 12)
+	run := c.run
+	c.run = func(ctx context.Context, bin string, args []string) ([]byte, error) {
+		if slices.Contains(args, "lock") && slices.Contains(args, "rm") {
+			return nil, errors.New("rbd: lock rm timed out")
+		}
+
+		return run(ctx, bin, args)
+	}
+
+	report, err := c.EvictTo(t.Context(), EvictGoal{Fill: 0})
+	if !errors.Is(err, errCacheLockMayBeHeld) || report.Stopped != "the cache lock may still be held" ||
+		report.Evicted != evictToStepLimit {
+		t.Errorf("EvictTo = %+v, %v; want one step, then a stop that says the lock may still be held", report, err)
 	}
 }

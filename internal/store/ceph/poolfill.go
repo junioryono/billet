@@ -203,7 +203,19 @@ func (c *Client) poolCeiling(ctx context.Context, df cephDF, i int) (float64, er
 		return 0, fmt.Errorf("`ceph osd dump` does not say pool %s is replicated", c.cfg.CachePool)
 	}
 
-	if err := c.osdsShareByBytes(ctx); err != nil {
+	counted, err := c.osdsShareByBytes(ctx)
+	if err != nil {
+		return 0, err
+	}
+
+	// THE TOTAL IS THE OSDS THE RULE SPREADS OVER: on the reference cluster the in OSDs'
+	// devices summed to `ceph df`'s total to the byte, and a stray OSD, one under another
+	// root or one in at no weight would put bytes in the total and in no pool's room.
+	if total := float64(*df.Stats.TotalBytes); math.Abs(counted-total) > total*weightAgreement {
+		return 0, errors.New("the OSDs that take data do not hold `ceph df`'s total bytes")
+	}
+
+	if err := c.placementSettled(ctx); err != nil {
 		return 0, err
 	}
 
@@ -243,27 +255,28 @@ func (c *Client) poolCeiling(ctx context.Context, df cephDF, i int) (float64, er
 }
 
 // osdsShareByBytes says every OSD in takes data in proportion to its bytes: up, at a
-// reweight of 1, its CRUSH weight per byte the others'. An answer it cannot read, or an
-// OSD it cannot judge, is an error.
-func (c *Client) osdsShareByBytes(ctx context.Context) error {
+// reweight of 1, its CRUSH weight per byte the others', and answers the bytes of those
+// OSDs' devices together. An answer it cannot read, or an OSD it cannot judge, is an
+// error.
+func (c *Client) osdsShareByBytes(ctx context.Context) (float64, error) {
 	out, err := c.cephCmd(ctx, true, "osd", "tree")
 	if err != nil {
-		return fmt.Errorf("could not read the OSDs' weights: %w", err)
+		return 0, fmt.Errorf("could not read the OSDs' weights: %w", err)
 	}
 
 	var tree cephOSDTree
 	if err := json.Unmarshal(out, &tree); err != nil {
-		return errors.New("`ceph osd tree` did not answer as json")
+		return 0, errors.New("`ceph osd tree` did not answer as json")
 	}
 
 	out, err = c.cephCmd(ctx, true, "osd", "metadata")
 	if err != nil {
-		return fmt.Errorf("could not read the OSDs' sizes: %w", err)
+		return 0, fmt.Errorf("could not read the OSDs' sizes: %w", err)
 	}
 
 	var metadata []cephOSDMetadata
 	if err := json.Unmarshal(out, &metadata); err != nil {
-		return errors.New("`ceph osd metadata` did not answer as json")
+		return 0, errors.New("`ceph osd metadata` did not answer as json")
 	}
 
 	sizes := make(map[int]float64, len(metadata))
@@ -273,7 +286,7 @@ func (c *Client) osdsShareByBytes(ctx context.Context) error {
 		}
 	}
 
-	lowest, highest, in := math.Inf(1), 0.0, 0
+	lowest, highest, counted, in := math.Inf(1), 0.0, 0.0, 0
 	for _, osd := range tree.Nodes {
 		if osd.Type != "osd" {
 			continue
@@ -281,35 +294,78 @@ func (c *Client) osdsShareByBytes(ctx context.Context) error {
 
 		switch {
 		case osd.Reweight == nil || osd.CrushWeight == nil:
-			return fmt.Errorf("`ceph osd tree` gives osd.%d no weight", osd.ID)
-		case *osd.CrushWeight == 0:
-			// NO WEIGHT: CRUSH maps nothing to it, in or out.
+			return 0, fmt.Errorf("`ceph osd tree` gives osd.%d no weight", osd.ID)
+		case *osd.Reweight == 0 && *osd.CrushWeight == 0:
+			// OUT AND DRAINED: neither the total nor any room counts it, and whether its
+			// data has landed elsewhere is placementSettled's to say.
 			continue
 		case *osd.Reweight == 0:
 			// OUT WITH ITS CRUSH WEIGHT: Ceph counts the weight in each pool's room and
 			// not its bytes, so the room is no longer the total's share of the fullest.
-			return fmt.Errorf("osd.%d is out and keeps its CRUSH weight, so the room Ceph gives counts what it "+
-				"cannot hold", osd.ID)
+			return 0, fmt.Errorf("osd.%d is out and keeps its CRUSH weight, so the room Ceph gives counts what "+
+				"it cannot hold", osd.ID)
+		case *osd.CrushWeight == 0:
+			// IN AT NO WEIGHT, staged or draining: its bytes are in the total and in no room.
+			return 0, fmt.Errorf("osd.%d is in at no CRUSH weight, so its bytes are in the total and in no "+
+				"pool's room", osd.ID)
 		case *osd.Reweight != 1:
-			return fmt.Errorf("osd.%d is reweighted from 1, so its share of the data is not its share of "+
+			return 0, fmt.Errorf("osd.%d is reweighted from 1, so its share of the data is not its share of "+
 				"the bytes", osd.ID)
 		case osd.Status != "up":
-			return fmt.Errorf("osd.%d is in and not up, so its statistics are not its own now", osd.ID)
+			return 0, fmt.Errorf("osd.%d is in and not up, so its statistics are not its own now", osd.ID)
 		case sizes[osd.ID] == 0:
-			return fmt.Errorf("`ceph osd metadata` gives osd.%d no size", osd.ID)
+			return 0, fmt.Errorf("`ceph osd metadata` gives osd.%d no size", osd.ID)
 		}
 
 		perByte := *osd.CrushWeight / sizes[osd.ID]
-		lowest, highest, in = min(lowest, perByte), max(highest, perByte), in+1
+		lowest, highest, counted, in = min(lowest, perByte), max(highest, perByte), counted+sizes[osd.ID], in+1
 	}
 
 	if in == 0 {
-		return errors.New("`ceph osd tree` lists no OSD in with a CRUSH weight")
+		return 0, errors.New("`ceph osd tree` lists no OSD in")
 	}
 
 	if highest > lowest*(1+weightAgreement) {
-		return errors.New("the OSDs' CRUSH weights are not in proportion to their sizes, so each one's share of " +
-			"the data is not its share of the bytes")
+		return 0, errors.New("the OSDs' CRUSH weights are not in proportion to their sizes, so each one's share " +
+			"of the data is not its share of the bytes")
+	}
+
+	return counted, nil
+}
+
+// placementSettled says every placement group is active and clean, as `ceph status`
+// gives them: data still moving after an OSD went out, was drained or was reweighted is
+// counted in no pool's room. `ceph pg stat` is refused the node's identity (it needs mgr
+// caps) where `ceph status` is not (2026-12-05).
+func (c *Client) placementSettled(ctx context.Context) error {
+	out, err := c.cephCmd(ctx, true, "status")
+	if err != nil {
+		return fmt.Errorf("could not read the cluster's status: %w", err)
+	}
+
+	var status struct {
+		PGMap struct {
+			NumPGs     *int `json:"num_pgs"`
+			PGsByState []struct {
+				Name  string `json:"state_name"`
+				Count int    `json:"count"`
+			} `json:"pgs_by_state"`
+		} `json:"pgmap"`
+	}
+	if err := json.Unmarshal(out, &status); err != nil || status.PGMap.NumPGs == nil {
+		return errors.New("`ceph status` did not say how many placement groups there are")
+	}
+
+	clean := 0
+	for _, state := range status.PGMap.PGsByState {
+		if state.Name == "active+clean" {
+			clean += state.Count
+		}
+	}
+
+	if *status.PGMap.NumPGs == 0 || clean != *status.PGMap.NumPGs {
+		return fmt.Errorf("%d of %d placement groups are active and clean, so data is still moving",
+			clean, *status.PGMap.NumPGs)
 	}
 
 	return nil
@@ -399,31 +455,23 @@ func (c *Client) EvictTo(ctx context.Context, goal EvictGoal) (EvictToReport, er
 		return report, errors.New("ceph: `ceph df` gave the cache pool no bytes stored, so a goal of bytes cannot be told")
 	}
 
-	// EVERY STEP'S FAILURES ARE KEPT, once each, as a pass's are.
-	var failures evictionFailures
+	// EVERY STEP'S ANSWER IS KEPT WHOLE, once each: a step's own stop reason comes first in
+	// it and must survive (errors.Is), and its failures are already capped by the step.
+	var failures []error
 	seen := map[string]bool{}
-	var keep func(err error)
-	keep = func(err error) {
-		// LEAF BY LEAF, since each step's are joined.
-		if joined, ok := err.(interface{ Unwrap() []error }); ok {
-			for _, leaf := range joined.Unwrap() {
-				keep(leaf)
-			}
-
-			return
-		}
-
+	keep := func(err error) {
 		if err != nil && !seen[err.Error()] {
 			seen[err.Error()] = true
-			failures.add(err)
+			failures = append(failures, err)
 		}
 	}
+	failed := func() error { return errors.Join(failures...) }
 
 	for range evictToSteps {
 		if goal.Met(reading) {
 			report.Met = true
 
-			return report, failures.err()
+			return report, failed()
 		}
 
 		c.prunePressureDeferred()
@@ -434,6 +482,14 @@ func (c *Client) EvictTo(ctx context.Context, goal EvictGoal) (EvictToReport, er
 		report.Evicted += removed
 		keep(err)
 		stepErr := err
+
+		// A RELEASE THAT FAILED MAY LEAVE THE LOCK HELD, and every writer waits on it, so no
+		// further step takes it; its stale age recovers it.
+		if errors.Is(err, errCacheLockMayBeHeld) {
+			report.Stopped = "the cache lock may still be held"
+
+			return report, failed()
+		}
 
 		// THE TRASHED WRITERS A STEP'S GENERATIONS LEAVE HOLD MOST OF THEIR BYTES, and a
 		// round purges only before itself, so a step that reached its limit is purged here,
@@ -452,13 +508,13 @@ func (c *Client) EvictTo(ctx context.Context, goal EvictGoal) (EvictToReport, er
 		if ctx.Err() != nil || !sleepFor(ctx, settle) {
 			report.Stopped = "it was cancelled"
 
-			return report, errors.Join(ctx.Err(), failures.err())
+			return report, errors.Join(ctx.Err(), failed())
 		}
 
 		if reading, err = c.PoolFill(ctx); err != nil {
 			report.Stopped = "the pool could not be read again"
 
-			return report, errors.Join(failures.err(), err)
+			return report, errors.Join(failed(), err)
 		}
 
 		report.After = reading
@@ -466,7 +522,7 @@ func (c *Client) EvictTo(ctx context.Context, goal EvictGoal) (EvictToReport, er
 		if goal.Stored > 0 && !reading.StoredRead {
 			report.Stopped = "`ceph df` stopped saying how many bytes the pool stores"
 
-			return report, errors.Join(failures.err(),
+			return report, errors.Join(failed(),
 				errors.New("ceph: `ceph df` stopped giving the cache pool's bytes stored, so a goal of bytes cannot be told"))
 		}
 
@@ -483,7 +539,7 @@ func (c *Client) EvictTo(ctx context.Context, goal EvictGoal) (EvictToReport, er
 					"within the hour, or waits for the node's purge of its trashed writers"
 			}
 
-			return report, failures.err()
+			return report, failed()
 		}
 	}
 
@@ -492,7 +548,7 @@ func (c *Client) EvictTo(ctx context.Context, goal EvictGoal) (EvictToReport, er
 		report.Stopped = fmt.Sprintf("its %d steps ran out", evictToSteps)
 	}
 
-	return report, failures.err()
+	return report, failed()
 }
 
 // PlannedGeneration is a generation pressure would consider, as the index alone says.

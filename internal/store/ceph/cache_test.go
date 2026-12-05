@@ -121,6 +121,8 @@ type cacheFake struct {
 	// "" for a refusal.
 	osdTree     string
 	osdMetadata string
+	// cephStatus is what `ceph status` answers, "" for a refusal.
+	cephStatus string
 }
 
 type cacheExitError struct {
@@ -162,6 +164,17 @@ func (f *cacheFake) run(ctx context.Context, _ string, args []string) ([]byte, e
 	// THE CEPH COMMAND ANSWERS JSON ONLY WHEN IT IS ASKED FOR, and plain text otherwise.
 	if (slices.Contains(args, "df") || slices.Contains(args, "dump")) && !slices.Contains(args, "json") {
 		return []byte("--- RAW STORAGE ---\nCLASS  SIZE  AVAIL\n"), nil
+	}
+
+	if len(args) > 0 && args[len(args)-1] == "status" {
+		if !slices.Contains(args, "json") {
+			return []byte("  cluster:\n    health: HEALTH_OK\n"), nil
+		}
+		if f.cephStatus == "" {
+			return nil, cacheExitError{code: 13, message: "Error EACCES: access denied"}
+		}
+
+		return []byte(f.cephStatus), nil
 	}
 
 	if slices.Contains(args, "osd") && (slices.Contains(args, "tree") || slices.Contains(args, "metadata")) {

@@ -211,7 +211,7 @@ func nodeCacheStore(
 		// mapping this node's rather than another identity's on the same host.
 		options := []ceph.Option{ceph.WithCacheSessions(CacheSessionNames(cfg)),
 			ceph.WithMapOwner(deployment + "/" + cfg.Node.Name),
-			ceph.WithPoolFillPercent(cfg.Node.Cache.EffectivePoolFillPercent())}
+			ceph.WithPoolFillPercent(cfg.Node.CachePoolFillPercent())}
 		if path := GenerationMapLockPath(cfg); path != "" {
 			options = append(options, ceph.WithGenerationMapLock(path))
 		}
