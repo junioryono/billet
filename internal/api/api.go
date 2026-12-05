@@ -122,6 +122,14 @@ func baseRoutes() []Route {
 			Response: WorkspaceResponse{}, PathParameter: "id", Status: http.StatusAccepted,
 			Refusals: []int{http.StatusNotFound, http.StatusConflict, http.StatusNotImplemented,
 				http.StatusTooManyRequests}},
+		{Method: http.MethodPost, Pattern: "/api/v1/workspaces/{id}/agent/start", OperationID: "startWorkspaceAgent",
+			Summary: "Start the coding agent of one of the caller's running workspaces, or one shared with them as " +
+				"a collaborator, again on its conversation; with restart, end a running one's session first. Its " +
+				"guest carries it out after this answer, and the workspace's agent shows what became of it",
+			Response: StartAgentResponse{}, PathParameter: "id", Status: http.StatusAccepted,
+			Request: StartAgentRequest{}, Refusals: []int{http.StatusBadRequest, http.StatusForbidden,
+				http.StatusNotFound, http.StatusConflict, http.StatusNotImplemented, http.StatusTooManyRequests,
+				http.StatusServiceUnavailable}},
 		{Method: http.MethodPut, Pattern: "/api/v1/workspaces/{id}/shares", OperationID: "shareWorkspace",
 			Summary: "Share one of the caller's workspaces with a person, or with everyone who may write its " +
 				"repository, as viewer or collaborator; a collaborator drives its agent on the caller's sign-in",
@@ -356,6 +364,7 @@ func (a *API) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	mux.HandleFunc("POST /api/v1/workspaces/{id}/fork", person(on(a.forkWorkspace)))
 	mux.HandleFunc("POST /api/v1/workspaces/{id}/suspend", person(on(a.requestWorkspace(ops.Suspend))))
 	mux.HandleFunc("POST /api/v1/workspaces/{id}/resume", person(on(a.requestWorkspace(ops.Resume))))
+	mux.HandleFunc("POST /api/v1/workspaces/{id}/agent/start", person(on(a.startAgent)))
 	mux.HandleFunc("PUT /api/v1/workspaces/{id}/shares", person(on(a.shareWorkspace)))
 	mux.HandleFunc("DELETE /api/v1/workspaces/{id}/shares", person(on(a.unshareWorkspace)))
 	mux.HandleFunc("GET /api/v1/schedules", person(on(a.listSchedules)))

@@ -121,6 +121,11 @@ type fakeEdge struct {
 	unshared   string
 	shareLogin string
 	shareRole  string
+	// started is the last agent's start's body as the edge read it, startAnswer what it answers
+	// (#1462); readAgent, when set, is the agent a read shows.
+	started     apiwire.StartAgentRequest
+	startAnswer apiwire.StartAgentResponse
+	readAgent   *apiwire.AgentState
 }
 
 func newFakeEdge(t *testing.T) *fakeEdge {
@@ -265,8 +270,28 @@ func newFakeEdge(t *testing.T) *fakeEdge {
 		if readState != "" {
 			state = readState
 		}
+		e.mu.Lock()
+		agent := e.readAgent
+		e.mu.Unlock()
 		writeJSON(w, http.StatusOK, apiwire.WorkspaceResponse{ID: id, Name: "feature-one", State: state,
-			Storage: readStorage, Request: readRequest, RemovalRefusal: removalRefusal, Recovery: recovery})
+			Storage: readStorage, Request: readRequest, RemovalRefusal: removalRefusal, Recovery: recovery,
+			Agent: agent})
+	})
+	mux.HandleFunc("POST /api/v1/workspaces/{id}/agent/start", func(w http.ResponseWriter, r *http.Request) {
+		if !e.authorised(w, r) {
+			return
+		}
+		var body apiwire.StartAgentRequest
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			http.Error(w, "unreadable", http.StatusBadRequest)
+
+			return
+		}
+		e.mu.Lock()
+		e.started = body
+		answer := e.startAnswer
+		e.mu.Unlock()
+		writeJSON(w, http.StatusAccepted, answer)
 	})
 	mux.HandleFunc("DELETE /api/v1/workspaces/{id}", func(w http.ResponseWriter, r *http.Request) {
 		if !e.authorised(w, r) {

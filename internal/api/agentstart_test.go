@@ -1,0 +1,155 @@
+package api_test
+
+import (
+	"context"
+	"encoding/json"
+	"net/http"
+	"strings"
+	"sync"
+	"testing"
+
+	"github.com/junioryono/billet/internal/api"
+	"github.com/junioryono/billet/internal/webauth"
+	"github.com/junioryono/billet/internal/workspace"
+)
+
+// startingWorkspaces is the backend with an owner's start of an agent, which records whom it
+// was asked about and answers what a test sets.
+type startingWorkspaces struct {
+	*fakeWorkspaces
+
+	mu     sync.Mutex
+	asked  []string
+	answer string
+	err    error
+}
+
+func (s *startingWorkspaces) StartAgent(_ context.Context, ws workspace.Workspace, shared, restart bool,
+) (string, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	s.asked = append(s.asked, ws.ID+map[bool]string{true: " shared", false: ""}[shared]+
+		map[bool]string{true: " restart", false: ""}[restart])
+
+	return s.answer, s.err
+}
+
+func (s *startingWorkspaces) askedOf() []string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	return append([]string(nil), s.asked...)
+}
+
+const startRequest = "5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e"
+
+// AN OWNER'S START OF ITS WORKSPACE'S AGENT IS AUTHORISED AS A TERMINAL IS (#1462): the owner's own
+// running workspace, and one shared with a collaborator, GitHub asked again now; a viewer is told
+// it is not theirs, a stranger and another's workspace answer as none, one that does not run is
+// refused; and the backend is asked only for those it may start, said shared for a collaborator.
+// An accepted start is 202 and names the identity its guest gave it.
+func TestAnOwnersStartIsAuthorisedAsATerminalIs(t *testing.T) {
+	t.Parallel()
+
+	collaborator := sharedBackend(workspace.RoleCollaborator)
+	viewer := sharedBackend(workspace.RoleViewer)
+	suspended := backend()
+	row := suspended.rows[wsID(1)]
+	row.State = workspace.StateSuspended
+	suspended.rows[wsID(1)] = row
+
+	for name, tc := range map[string]struct {
+		backend *fakeWorkspaces
+		as      string
+		id      string
+		body    string
+		want    int
+		asked   string
+	}{
+		"the owner":                {backend: backend(), as: "octocat", id: wsID(1), want: http.StatusAccepted, asked: wsID(1)},
+		"the owner, a restart":     {backend: backend(), as: "octocat", id: wsID(1), body: `{"restart":true}`, want: http.StatusAccepted, asked: wsID(1) + " restart"},
+		"the owner, an empty body": {backend: backend(), as: "octocat", id: wsID(1), body: "{}", want: http.StatusAccepted, asked: wsID(1)},
+		"a collaborator":           {backend: collaborator, as: "hubot", id: wsID(1), want: http.StatusAccepted, asked: wsID(1) + " shared"},
+		"a viewer":                 {backend: viewer, as: "hubot", id: wsID(1), want: http.StatusForbidden},
+		"a stranger":               {backend: collaborator, as: "monalisa", id: wsID(1), want: http.StatusNotFound},
+		"another's workspace":      {backend: backend(), as: "octocat", id: wsID(2), want: http.StatusNotFound},
+		"one from before ids":      {backend: backend(), as: "octocat", id: wsID(3), want: http.StatusNotFound},
+		"one that does not run":    {backend: suspended, as: "octocat", id: wsID(1), want: http.StatusConflict},
+		"a body naming another":    {backend: backend(), as: "octocat", id: wsID(1), body: `{"restart":true,"new":true}`, want: http.StatusBadRequest},
+		"a body of the wrong type": {backend: backend(), as: "octocat", id: wsID(1), body: `{"restart":"yes"}`, want: http.StatusBadRequest},
+		"a body naming it twice":   {backend: backend(), as: "octocat", id: wsID(1), body: `{"restart":false,"restart":true}`, want: http.StatusBadRequest},
+		"a body of two values":     {backend: backend(), as: "octocat", id: wsID(1), body: `{} {}`, want: http.StatusBadRequest},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			ws := &startingWorkspaces{fakeWorkspaces: tc.backend, answer: startRequest}
+			a := workspacesAPI(t, ws)
+
+			grant := map[string]func(*testing.T) *webauth.Grant{"octocat": theOwner, "hubot": hubot,
+				"monalisa": monalisa}[tc.as](t)
+
+			code, body := send(t, a, grant, http.MethodPost, "/api/v1/workspaces/{id}/agent/start",
+				"/api/v1/workspaces/"+tc.id+"/agent/start", tc.body)
+			if code != tc.want {
+				t.Fatalf("answered %d, want %d: %s", code, tc.want, body)
+			}
+
+			asked := ws.askedOf()
+
+			if tc.asked == "" {
+				if len(asked) != 0 {
+					t.Fatalf("a start refused before its backend asked it of %v", asked)
+				}
+
+				return
+			}
+
+			if len(asked) != 1 || asked[0] != tc.asked {
+				t.Fatalf("the backend was asked %v, want %q", asked, tc.asked)
+			}
+
+			var got api.StartAgentResponse
+			if err := json.Unmarshal(body, &got); err != nil || got.Workspace != tc.id || got.Request != startRequest ||
+				got.Restart != strings.Contains(tc.asked, "restart") {
+				t.Fatalf("answered %+v (%v)", got, err)
+			}
+		})
+	}
+}
+
+// WHAT THE BACKEND REFUSES IS ANSWERED IN ITS WORDS, anything else as could-not-tell, and a
+// backend that starts no agent says so.
+func TestAnOwnersStartIsAnsweredAsItsBackendSays(t *testing.T) {
+	t.Parallel()
+
+	conflict := &api.Refusal{Status: http.StatusConflict, Code: api.CodeConflict, Message: "already under way"}
+
+	for name, tc := range map[string]struct {
+		ws   api.Workspaces
+		want int
+		says string
+	}{
+		"refused":           {ws: &startingWorkspaces{fakeWorkspaces: backend(), err: conflict}, want: http.StatusConflict, says: "already under way"},
+		"could not tell":    {ws: &startingWorkspaces{fakeWorkspaces: backend(), err: context.DeadlineExceeded}, want: http.StatusServiceUnavailable},
+		"no agent's starts": {ws: backend(), want: http.StatusNotImplemented, says: "starts no workspace's agent"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			code, body := send(t, workspacesAPI(t, tc.ws), theOwner(t), http.MethodPost,
+				"/api/v1/workspaces/{id}/agent/start", "/api/v1/workspaces/"+wsID(1)+"/agent/start", "")
+			if code != tc.want || !strings.Contains(string(body), tc.says) {
+				t.Fatalf("answered %d %s, want %d saying %q", code, body, tc.want, tc.says)
+			}
+		})
+	}
+}
+
+// theOwner is GitHub user 1001's session, the owner of wsID(1).
+func theOwner(t *testing.T) *webauth.Grant {
+	t.Helper()
+
+	return person(t, "")
+}

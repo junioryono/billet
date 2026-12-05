@@ -249,8 +249,8 @@ type agentSupervisor struct {
 	// whose end was decided, settled one whose end was first seen while a settle held, and
 	// fresh the owner's attempt whose count was recorded as none.
 	seen, judged, settled, fresh string
-	up                    bool
-	upSince               time.Time
+	up                           bool
+	upSince                      time.Time
 	// restarts is how many times in a row the supervisor has started the agent again, and
 	// pending the restart it is waiting to ask, or asked.
 	restarts int

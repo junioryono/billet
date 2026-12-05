@@ -160,6 +160,16 @@ func (r *agentReader) read(ctx context.Context, ws workspace.Workspace) api.Agen
 	}
 }
 
+// forget drops compute's answer kept, so its next read asks its guest (#1462): a start its guest
+// has just accepted is never shown as what the agent did before it. A read under way keeps its
+// own answer for its readers.
+func (r *agentReader) forget(compute string) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+
+	delete(r.answered, compute)
+}
+
 // ask reads compute's agent once, by its deadline, records the answer for its readers, and
 // lets them go. AN ANSWER FOUND AFTER THE DEADLINE IS NOBODY'S: every reader was answered
 // unknown at it, and it is not given; unreachable is kept in its place, so a guest that
@@ -270,7 +280,8 @@ func (r *agentReader) readOnce(ctx context.Context, compute string) api.AgentSta
 
 	return api.AgentState{Read: apiwire.AgentRead, ReportedBy: apiwire.AgentReportedByGuest,
 		Session: string(answer.Session), State: string(answer.State), Event: answer.Event, At: answer.At,
-		Exit: answer.Exit, Restarts: answer.Restarts}
+		Exit: answer.Exit, Restarts: answer.Restarts, StartRequest: answer.StartRequest,
+		StartOutcome: answer.StartOutcome}
 }
 
 // agentStreamWhy is a relay open's refusal in the read's closed words.
