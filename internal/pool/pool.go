@@ -87,9 +87,9 @@ type Choice struct {
 	// has not measured, for which demand grows the pool one host at a time.
 	VCPU   int
 	Memory config.ByteSize
-	// WholeVCPU and WholeMemory are the type's own size, where billet knows it and its
-	// share is not measured (a .metal type): no host of it could place a shape larger,
-	// whatever its share turns out to be. Zero is a size billet does not know.
+	// WholeVCPU and WholeMemory are the type's own size, where billet's table lists it:
+	// no host of it could place a shape larger, whatever its share, which is what bounds
+	// an unsized .metal type. Zero is a size billet does not know.
 	WholeVCPU   int
 	WholeMemory config.ByteSize
 }
@@ -131,9 +131,12 @@ type Config struct {
 type Pool struct {
 	ledger Ledger
 	cfg    Config
-	now    func() time.Time
-	newID  func() (string, error)
-	log    *slog.Logger
+	// unplaceable is each architecture with work waiting no choice's host could place,
+	// as the last step found it, so that is said as it begins and ends, not every step.
+	unplaceable map[config.Arch]bool
+	now         func() time.Time
+	newID       func() (string, error)
+	log         *slog.Logger
 }
 
 // Option configures a Pool.
@@ -166,7 +169,10 @@ func New(ledger Ledger, cfg Config, opts ...Option) (*Pool, error) {
 	if cfg.DemandFreshness <= 0 {
 		cfg.DemandFreshness = DefaultDemandFreshness
 	}
-	p := &Pool{ledger: ledger, cfg: cfg, now: time.Now, newID: newOrderID, log: slog.Default()}
+	p := &Pool{
+		ledger: ledger, cfg: cfg, now: time.Now, newID: newOrderID, log: slog.Default(),
+		unplaceable: map[config.Arch]bool{},
+	}
 	for _, o := range opts {
 		o(p)
 	}
@@ -230,8 +236,10 @@ func (p *Pool) Step(ctx context.Context) error {
 	demand, quiet, err := p.demand(ctx)
 	if err != nil {
 		// COULD-NOT-TELL IS NOT NO DEMAND, and it is not demand either: the floor is
-		// still kept, and growth for demand waits for a reading.
+		// still kept, and growth for demand waits for a reading, whatever the tiers that
+		// could be read say.
 		errs = append(errs, err)
+		demand = nil
 	}
 	settling, serr := p.settling(ctx, orders)
 	if serr != nil {
@@ -251,60 +259,48 @@ func (p *Pool) Step(ctx context.Context) error {
 		// its way counts as serving: it was ordered for this.
 		serving := c.active - c.leaving
 		short := demand[arch]
+		if short == nil && err == nil && serr == nil {
+			p.sayUnplaceable(arch, false)
+		}
 		if c.active >= a.Max || (short == nil && serving >= a.Floor) {
 			continue
 		}
-		choice, ok := p.firstChoice(a, orders, short)
-		if !ok && short != nil {
-			// NO CHOICE NOT PASSED OVER HOLDS ANY OF THE WORK WAITING, and a host that
-			// cannot place it would join and be ordered again, up to the maximum: the
-			// floor is kept, and the work waits for a choice that holds it.
-			p.log.Warn("no choice for this architecture holds the work waiting, or every one that does was "+
-				"refused recently; growing for it waits", "arch", arch)
-			choice, ok = p.firstChoice(a, orders, nil)
-		}
-		// THE WORK THIS CHOICE'S HOSTS COULD PLACE, and no other: a tier wider than it
-		// (one the deployment's own hosts run, say) is no reason to order for the rest,
-		// nor one it could ever serve.
-		if short != nil {
-			short = short.only(choice)
-		}
-		if !ok {
-			p.log.Warn("every choice for this architecture was refused recently; ordering nothing until the "+
-				"backoff passes", "arch", arch, "backoff", p.cfg.RefusalBackoff)
-
-			continue
-		}
-		want := a.Floor
 		// A HOST JOINED TOO RECENTLY FOR THE DEMAND READ TO HAVE SEEN IT is still coming
 		// for the work it was ordered for, as one on its way is: its listener judges a
 		// shortage again only at its next purchase, and until then the report counts the
 		// work it will take.
 		coming := slices.Concat(c.coming, settling[arch])
-		if short != nil {
-			if need, sized := p.stillNeeds(a, short, coming, choice); sized {
-				// AS MANY HOSTS AS THE WORK WAITING NEEDS once the hosts coming for it
-				// take what each offers, beside the hosts joined, which it is waiting for
-				// because they are full or cannot place it (#1030).
-				want = max(want, serving+need)
-			} else if len(coming) == 0 {
-				// A SIZE BILLET HAS NOT MEASURED, or work whose count is not in hand: one
-				// host at a time while one is coming, since a host takes minutes to join
-				// and only then says how much it serves.
-				want = max(want, serving+1)
+		plan := p.plan(arch, a, orders, short, coming)
+		// THE FLOOR COUNTS WHAT DEMAND ORDERS, and is ordered from the first choice not
+		// passed over for what demand leaves of it.
+		total := 0
+		for _, o := range plan {
+			total += o.n
+		}
+		if extra := a.Floor - serving - total; extra > 0 {
+			if choice, ok := p.firstChoice(a, orders); ok {
+				plan = append(plan, planned{choice, extra})
+			} else {
+				p.log.Warn("every choice for this architecture was refused recently; ordering nothing until the "+
+					"backoff passes", "arch", arch, "backoff", p.cfg.RefusalBackoff)
 			}
 		}
-		for n := min(want-serving, a.Max-c.active); n > 0; n-- {
-			// EVERY ORDER IS COMMITTED BEFORE IT IS SENT, and the next is sent only once
-			// this one's source answered with its host: a refusal passes the choice over
-			// at the next step, and an answer not known makes the next step read it back
-			// before anything more is ordered on this architecture.
-			placed, err := p.order(ctx, arch, choice)
-			if err != nil {
-				errs = append(errs, err)
-			}
-			if err != nil || !placed {
-				break
+		budget := a.Max - c.active
+	ordering:
+		for _, o := range plan {
+			for n := min(o.n, budget); n > 0; n-- {
+				// EVERY ORDER IS COMMITTED BEFORE IT IS SENT, and the next is sent only once
+				// this one's source answered with its host: a refusal passes the choice over
+				// at the next step, and an answer not known makes the next step read it back
+				// before anything more is ordered on this architecture.
+				placed, err := p.order(ctx, arch, o.choice)
+				if err != nil {
+					errs = append(errs, err)
+				}
+				if err != nil || !placed {
+					break ordering
+				}
+				budget--
 			}
 		}
 	}
@@ -444,25 +440,85 @@ type counts struct {
 // shape is the source and shape an order was placed as.
 type shape struct{ source, shape string }
 
-// stillNeeds is how many hosts of choice the waiting work needs once the hosts coming
-// for it take what each offers, and whether that can be told: a host coming of a size
-// billet has not measured, or of a shape no choice names now, says nothing of what it
-// takes.
-func (p *Pool) stillNeeds(a Policy, short *shortfall, coming []shape, choice Choice) (int, bool) {
+// planned is a number of hosts of one choice a step orders.
+type planned struct {
+	choice Choice
+	n      int
+}
+
+// plan is the hosts of each choice the waiting work needs, in the order of the choices:
+// the hosts coming for it take what each offers first, from all of it, and each tier's
+// work left is then the first choice's not passed over whose host could place it, so a
+// tier only a later choice could place is ordered for beside one an earlier choice can,
+// and a tier no choice could place (one the deployment's own hosts run) holds none back.
+// What cannot be told (a host coming of a size billet has not measured or a shape no
+// choice names, a choice unsized, a tier uncounted) is one host at a time, while nothing
+// is coming, for the first part it touches.
+func (p *Pool) plan(arch config.Arch, a Policy, orders []alloc.PoolOrder, short *shortfall, coming []shape,
+) []planned {
+	if short == nil {
+		return nil
+	}
+	left, told := short, true
 	offers := make([]Choice, 0, len(coming))
 	for _, s := range coming {
 		i := slices.IndexFunc(a.Choices, func(c Choice) bool { return c.Source == s.source && c.Shape == s.shape })
 		if i < 0 {
-			return 0, false
+			told = false
+
+			break
 		}
 		offers = append(offers, a.Choices[i])
 	}
-	left, ok := short.after(offers)
-	if !ok {
-		return 0, false
+	if told {
+		left, told = short.after(offers)
+	}
+	if !told {
+		left = short
+	}
+	rest := slices.Clone(left.work)
+	var out []planned
+	oneAtATime, passed := false, true
+	for _, c := range a.Choices {
+		if p.refusedRecently(c, orders) {
+			continue
+		}
+		passed = false
+		var part shortfall
+		rest = slices.DeleteFunc(rest, func(w waiting) bool {
+			if !fits(c, w) {
+				return false
+			}
+			if !w.counted || w.jobs > 0 {
+				part.work = append(part.work, w)
+			}
+
+			return true
+		})
+		if len(part.work) == 0 {
+			continue
+		}
+		if need, sized := part.hosts(c); told && sized {
+			if need > 0 {
+				out = append(out, planned{c, need})
+			}
+
+			continue
+		}
+		if len(coming) == 0 && !oneAtATime {
+			out, oneAtATime = append(out, planned{c, 1}), true
+		}
+	}
+	waiting := slices.ContainsFunc(rest, func(w waiting) bool { return !w.counted || w.jobs > 0 })
+	switch {
+	case passed:
+		p.log.Warn("every choice for this architecture was refused recently; ordering nothing until the "+
+			"backoff passes", "arch", arch, "backoff", p.cfg.RefusalBackoff)
+	default:
+		p.sayUnplaceable(arch, waiting)
 	}
 
-	return left.hosts(choice)
+	return out
 }
 
 func count(orders []alloc.PoolOrder, arch config.Arch) counts {
@@ -528,22 +584,6 @@ func fits(c Choice, w waiting) bool {
 	default:
 		return true
 	}
-}
-
-// only is the waiting work a host of a choice could place, each tier judged apart: a
-// counted tier with nothing left to buy for is none of it. Nil when there is none.
-func (s *shortfall) only(c Choice) *shortfall {
-	var work []waiting
-	for _, w := range s.work {
-		if fits(c, w) && (!w.counted || w.jobs > 0) {
-			work = append(work, w)
-		}
-	}
-	if len(work) == 0 {
-		return nil
-	}
-
-	return &shortfall{work: work}
 }
 
 // hosts is how many hosts of a choice the waiting work needs, each tier packed on hosts
@@ -683,13 +723,8 @@ func (p *Pool) demand(ctx context.Context) (map[config.Arch]*shortfall, map[conf
 			notQuiet(t)
 		}
 	}
-	// WORK THE CEILING LEAVES NOTHING TO BUY FOR is no shortage: a host ordered for it
-	// would join and hold nothing.
-	for arch, s := range out {
+	for _, s := range out {
 		s.ceiling(p.cfg.CeilingVCPU, p.cfg.CeilingMemory)
-		if s.only(Choice{}) == nil {
-			delete(out, arch)
-		}
 	}
 	if len(unknown) > 0 {
 		return out, nil, fmt.Errorf("%w: no fresh report for %v", ErrDemandUnknown, unknown)
@@ -784,28 +819,39 @@ func (p *Pool) order(ctx context.Context, arch config.Arch, choice Choice) (bool
 	return p.send(ctx, o, true)
 }
 
-// firstChoice skips a choice whose source refused it inside the backoff.
-func (p *Pool) firstChoice(a Policy, orders []alloc.PoolOrder, short *shortfall) (Choice, bool) {
-	for _, c := range a.Choices {
-		if short != nil && short.only(c) == nil {
-			continue
-		}
-		refusedRecently := false
-		for i := range orders {
-			o := &orders[i]
-			if o.State == alloc.PoolRefused && o.Source == c.Source && o.Shape == c.Shape &&
-				o.Location == c.Location && p.now().Sub(o.Updated) < p.cfg.RefusalBackoff {
-				refusedRecently = true
+// sayUnplaceable says once, as it begins and as it ends, that an architecture has work
+// waiting no choice's host could place: a tier the deployment's own hosts run may wait
+// beside the pool for as long as they are full.
+func (p *Pool) sayUnplaceable(arch config.Arch, waiting bool) {
+	if waiting != p.unplaceable[arch] {
+		p.log.Info("work waiting on this architecture that no choice's host could place is not ordered for",
+			"arch", arch, "waiting", waiting)
+	}
+	p.unplaceable[arch] = waiting
+}
 
-				break
-			}
-		}
-		if !refusedRecently {
+// firstChoice is the first choice its source has not refused inside the backoff.
+func (p *Pool) firstChoice(a Policy, orders []alloc.PoolOrder) (Choice, bool) {
+	for _, c := range a.Choices {
+		if !p.refusedRecently(c, orders) {
 			return c, true
 		}
 	}
 
 	return Choice{}, false
+}
+
+// refusedRecently reports whether a choice's source refused it inside the backoff.
+func (p *Pool) refusedRecently(c Choice, orders []alloc.PoolOrder) bool {
+	for i := range orders {
+		o := &orders[i]
+		if o.State == alloc.PoolRefused && o.Source == c.Source && o.Shape == c.Shape &&
+			o.Location == c.Location && p.now().Sub(o.Updated) < p.cfg.RefusalBackoff {
+			return true
+		}
+	}
+
+	return false
 }
 
 // send asks the source for an order already committed, with a fresh join token, and

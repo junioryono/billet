@@ -169,7 +169,7 @@ func TestDecommissionRefusesAMetalSiteWithComputeLeft(t *testing.T) {
 			want: "0 job instance(s), 1 pool host(s) and 0 configured node host(s) of this deployment are not terminated"},
 		"a job instance left": {jobs: []*provider.Instance{{ID: "i-0fedcba987654321f", Name: "billet-l1"}},
 			want: "1 job instance(s), 0 pool host(s) and 0 configured node host(s) of this deployment are not terminated"},
-		"a configured node left": {hosts: []ec2.HostRecord{{ID: "i-0aaaabbbbccccdddd", State: "running"}},
+		"a configured node left": {hosts: []ec2.HostRecord{{ID: "i-0aaaabbbbccccdddd", State: "stopped"}},
 			want: "0 job instance(s), 0 pool host(s) and 1 configured node host(s) of this deployment are not " +
 				"terminated"},
 		"a list that failed": {err: errors.New("UnauthorizedOperation"),
@@ -188,7 +188,7 @@ func TestDecommissionRefusesAMetalSiteWithComputeLeft(t *testing.T) {
 			t.Errorf("%s: decommission answered %v; want a refusal saying %q", name, err, tc.want)
 		}
 		for _, h := range tc.hosts {
-			if h.Order == "" && !strings.Contains(out, h.ID+" (running, a configured node's own, tagged "+
+			if h.Order == "" && !strings.Contains(out, h.ID+" ("+h.State+", a configured node's own, tagged "+
 				ec2.NodeOwnerTagKey+")") {
 				t.Errorf("%s: the configured node's instance %s was not named:\n%s", name, h.ID, out)
 			}
@@ -429,8 +429,8 @@ func TestLiveComputeListsAConfiguredNodesOwnInstance(t *testing.T) {
 		_, hosts, err := liveCompute(t.Context(), "dep-1", "us-west-2", srv.URL,
 			awscreds.Static{AccessKeyID: "AKID", SecretAccessKey: "s"})
 		switch {
-		case failed && err == nil:
-			t.Errorf("%s: answered %+v and no error", name, hosts)
+		case failed && (err == nil || !strings.Contains(err.Error(), "UnauthorizedOperation")):
+			t.Errorf("%s: answered %+v, %v; want the node-owner listing's refusal", name, hosts, err)
 		case !failed && (err != nil || len(hosts) != 1 || hosts[0].ID != "i-0aaaabbbbccccdddd" || hosts[0].Order != ""):
 			t.Errorf("%s: answered %+v, %v; want the configured node's instance, with no order", name, hosts, err)
 		}

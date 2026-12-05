@@ -419,13 +419,21 @@ func TestEveryPoolChoiceCarriesItsMeasuredOffer(t *testing.T) {
 	}
 	// THE NESTED TYPE AT WHAT IT WAS MEASURED TO OFFER; the metal type, whose own share
 	// was never measured, unsized; and a phoenixNAP shape unsized whatever its name.
+	// AND EACH TYPE BILLET LISTS CARRIES ITS WHOLE SIZE, which bounds the metal one.
 	for i, want := range []struct {
-		vcpu   int
-		memory config.ByteSize
-	}{{3, 10 * config.GiB}, {0, 0}, {0, 0}, {0, 0}} {
-		if c := got.Choices[i]; c.VCPU != want.vcpu || c.Memory != want.memory {
-			t.Errorf("choice %d (%s) offers %d vCPU and %s, want %d and %s", i, c.Shape, c.VCPU, c.Memory,
-				want.vcpu, want.memory)
+		vcpu, wholeVCPU     int
+		memory, wholeMemory config.ByteSize
+	}{
+		{3, 4, 10 * config.GiB, 16 * config.GiB},
+		{0, 48, 0, 384 * config.GiB},
+		{0, 0, 0, 0},
+		{0, 0, 0, 0},
+	} {
+		c := got.Choices[i]
+		if c.VCPU != want.vcpu || c.Memory != want.memory || c.WholeVCPU != want.wholeVCPU ||
+			c.WholeMemory != want.wholeMemory {
+			t.Errorf("choice %d (%s) offers %d vCPU and %s of %d and %s, want %d and %s of %d and %s", i, c.Shape,
+				c.VCPU, c.Memory, c.WholeVCPU, c.WholeMemory, want.vcpu, want.memory, want.wholeVCPU, want.wholeMemory)
 		}
 	}
 }

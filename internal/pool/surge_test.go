@@ -673,3 +673,121 @@ func TestAHostComingIsCountedAtItsOwnShape(t *testing.T) {
 		t.Fatalf("a host coming of a shape no choice names: ordered %d hosts, want 0", got)
 	}
 }
+
+// A TIER ONLY A LATER CHOICE COULD PLACE IS ORDERED FOR BESIDE ONE AN EARLIER CHOICE CAN,
+// in the same step: each tier's work goes to the first choice whose host could place it.
+func TestEachTiersWorkGoesToTheFirstChoiceThatCouldPlaceIt(t *testing.T) {
+	t.Parallel()
+	nested := Choice{Source: "first", Shape: "m8id.xlarge", VCPU: 3, Memory: 10 * config.GiB,
+		WholeVCPU: 4, WholeMemory: 16 * config.GiB}
+	bigger := Choice{Source: "second", Shape: "s2.c2.small", Location: "PHX", VCPU: 16, Memory: 64 * config.GiB}
+	narrow := firecrackerTier("narrow")
+	narrow.VCPU, narrow.Memory = 2, 8*config.GiB
+	wide := firecrackerTier("wide")
+	wide.VCPU, wide.Memory = 8, 32*config.GiB
+	r := newRig(t, Policy{Max: 20, Choices: []Choice{nested, bigger}}, narrow, wide)
+	r.reportShort("narrow", jobs(3))
+	r.reportShort("wide", jobs(4))
+	step(t, r)
+	if first, second := len(r.first.requests()), len(r.second.requests()); first != 3 || second != 2 {
+		t.Fatalf("three narrow jobs and four wide: ordered %d of the small choice and %d of the large, want 3 and 2",
+			first, second)
+	}
+	// THE MAXIMUM IS SHARED by the choices a step orders from.
+	r = newRig(t, Policy{Max: 4, Choices: []Choice{nested, bigger}}, narrow, wide)
+	r.reportShort("narrow", jobs(3))
+	r.reportShort("wide", jobs(4))
+	step(t, r)
+	if first, second := len(r.first.requests()), len(r.second.requests()); first != 3 || second != 1 {
+		t.Fatalf("a maximum of four: ordered %d of the small choice and %d of the large, want 3 and 1", first, second)
+	}
+}
+
+// WORK NO CHOICE COULD PLACE IS SAID ONCE, as it begins and as it ends, not every step: a
+// tier the deployment's own hosts run may wait beside the pool for hours.
+func TestWorkNoChoiceCouldPlaceIsSaidOnce(t *testing.T) {
+	t.Parallel()
+	var logs bytes.Buffer
+	wide := firecrackerTier("wide")
+	wide.VCPU, wide.Memory = 64, 256*config.GiB
+	r := newRig(t, Policy{Max: 20, Choices: []Choice{sizedChoice()}}, wide)
+	r.pool.log = slog.New(slog.NewTextHandler(&logs, nil))
+	r.reportShort("wide", jobs(4))
+	step(t, r)
+	step(t, r)
+	if got := strings.Count(logs.String(), "no choice's host could place"); got != 1 {
+		t.Fatalf("said %d times over two steps, want once:\n%s", got, logs.String())
+	}
+	r.reportQuiet("wide", 0)
+	step(t, r)
+	if got := strings.Count(logs.String(), "no choice's host could place"); got != 2 || !strings.Contains(logs.String(), "waiting=false") {
+		t.Fatalf("its end was not said once:\n%s", logs.String())
+	}
+}
+
+// A DEMAND READ THAT FAILED FOR ONE TIER GROWS FOR NONE, whatever the tiers that could be
+// read say: the floor is kept and nothing more ordered.
+func TestADemandReadThatFailedForOneTierGrowsForNone(t *testing.T) {
+	t.Parallel()
+	r := newRig(t, Policy{Max: 20, Choices: []Choice{sizedChoice()}}, shapedTier("short"), shapedTier("stale"))
+	r.reportShort("short", jobs(8))
+	r.report("stale", false, 2*DefaultDemandFreshness, "")
+	if err := r.pool.Step(t.Context()); !errors.Is(err, ErrDemandUnknown) {
+		t.Fatalf("a step with one tier's report stale answered %v", err)
+	}
+	if got := len(r.first.requests()); got != 0 {
+		t.Fatalf("ordered %d hosts for the tier that could be read, want 0", got)
+	}
+}
+
+// A CHOICE'S MEASURED OFFER DECIDES BEFORE ITS TYPE'S SIZE: a shape within the type but
+// past what its host offers its guests is not one it could place.
+func TestAChoicesOfferDecidesBeforeItsSize(t *testing.T) {
+	t.Parallel()
+	nested := Choice{Source: "first", Shape: "m8id.xlarge", VCPU: 3, Memory: 10 * config.GiB,
+		WholeVCPU: 4, WholeMemory: 16 * config.GiB}
+	r := newRig(t, Policy{Max: 20, Choices: []Choice{nested}}, shapedTier("t"))
+	r.reportShort("t", jobs(4))
+	step(t, r)
+	step(t, r)
+	if got := len(r.first.requests()); got != 0 {
+		t.Fatalf("a 4-vCPU, 16 GiB tier on a choice offering 3 and 10: ordered %d hosts, want 0", got)
+	}
+}
+
+// AN UNSIZED TYPE'S SIZE BOUNDS IT ON EITHER DIMENSION, and a shape exactly its size is
+// one it could place.
+func TestAnUnsizedTypesSizeBoundsEitherDimension(t *testing.T) {
+	t.Parallel()
+	for name, c := range map[string]struct {
+		vcpu   int
+		memory config.ByteSize
+		want   int
+	}{
+		"past its vCPU":    {64, 16 * config.GiB, 0},
+		"past its memory":  {4, 512 * config.GiB, 0},
+		"exactly its size": {48, 384 * config.GiB, 1},
+	} {
+		tier := firecrackerTier("t")
+		tier.VCPU, tier.Memory = c.vcpu, c.memory
+		r := newRig(t, Policy{Max: 20, Choices: []Choice{metalChoice()}}, tier)
+		r.reportShort("t", jobs(2))
+		step(t, r)
+		if got := len(r.first.requests()); got != c.want {
+			t.Errorf("%s: ordered %d hosts, want %d", name, got, c.want)
+		}
+	}
+}
+
+// THE CEILING'S MEMORY IS SHARED BY THE TIERS AS ITS vCPU IS.
+func TestTheCeilingsMemoryIsSharedByTheTiers(t *testing.T) {
+	t.Parallel()
+	r := newRig(t, Policy{Max: 20, Choices: []Choice{sizedChoice()}}, shapedTier("a"), shapedTier("b"))
+	r.pool.cfg.CeilingVCPU, r.pool.cfg.CeilingMemory = 1024, 80*config.GiB
+	r.reportShort("a", jobs(8))
+	r.reportShort("b", jobs(8))
+	step(t, r)
+	if got := len(r.first.requests()); got != 2 {
+		t.Fatalf("two tiers of eight under a ceiling of 80 GiB: ordered %d hosts, want 2 (five jobs)", got)
+	}
+}

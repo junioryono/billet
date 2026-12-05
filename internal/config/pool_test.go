@@ -295,8 +295,12 @@ func TestAProbedNestedShapeLoadsSizedAndAMetalOneUnsized(t *testing.T) {
 		"- {type: z1d.metal, arch: x64}", "- {type: m6id.metal, arch: x64}",
 		"{source: aws-metal, shape: z1d.metal}", "{source: aws-metal, shape: m6id.metal}",
 	).Replace(poolConfig(poolBlock))
-	if _, err := loadServer(t, unlisted); err != nil {
+	cfg, err = loadServer(t, unlisted)
+	if err != nil {
 		t.Fatalf("a .metal type billet has not measured: %v", err)
+	}
+	if _, known := KnownHostType("m6id.metal"); known || cfg.Server.Pool.Architectures[ArchX64].Order[0].Shape != "m6id.metal" {
+		t.Fatal("the case is not of a .metal type billet does not list")
 	}
 }
 
