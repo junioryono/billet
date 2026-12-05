@@ -314,7 +314,8 @@ func TestTheToolsSayWhatTheyDo(t *testing.T) {
 	readOnly := map[string]bool{"list_workspaces": true, "get_workspace": true, "list_schedules": true,
 		"get_schedule": true, "list_schedule_runs": true, "get_schedule_run": true}
 	destructives := map[string]bool{"remove_workspace": true, "share_workspace": true, "unshare_workspace": true,
-		"delete_schedule": true, "create_schedule": true,
+		"start_workspace_agent": true,
+		"delete_schedule":       true, "create_schedule": true,
 		"update_schedule": true}
 
 	for _, name := range []string{"list_workspaces", "get_workspace", "create_workspace", "fork_workspace",

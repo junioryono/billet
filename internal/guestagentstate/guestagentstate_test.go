@@ -421,4 +421,13 @@ func TestAnOwnersStartIsHeldToItsShape(t *testing.T) {
 	if err != nil || got != longest {
 		t.Fatalf("the longest answer read back as %+v (%v)", got, err)
 	}
+
+	// NAMED EMPTY IS NONE NAMED, and is refused.
+	for _, raw := range []string{`{"session":"up","state":"none","start_request":""}`,
+		`{"session":"up","state":"none","start_request":"","start_outcome":""}`,
+		`{"session":"up","state":"none","start_outcome":""}`} {
+		if _, err := ReadAnswer(strings.NewReader(raw + "\n")); !errors.Is(err, ErrMalformed) {
+			t.Errorf("%s was read (%v)", raw, err)
+		}
+	}
 }

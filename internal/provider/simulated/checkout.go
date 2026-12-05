@@ -69,7 +69,17 @@ func (p *Provider) OpenAgentStart(ctx context.Context, instance string, restart 
 		return nil, err
 	}
 
-	if _, err := io.WriteString(stream, request+"\n"); err != nil {
+	// A WRITE THAT BLOCKS ENDS WITH ITS ASKER'S CONTEXT, the stream closed under it.
+	stop := context.AfterFunc(ctx, func() { _ = stream.Close() })
+
+	_, err = io.WriteString(stream, request+"\n")
+
+	if !stop() {
+		return nil, errors.Join(fmt.Errorf("simulated: ask %s for its agent's start: %w", instance, context.Cause(ctx)),
+			stream.Close())
+	}
+
+	if err != nil {
 		return nil, errors.Join(fmt.Errorf("simulated: ask %s for its agent's start: %w", instance, err),
 			stream.Close())
 	}

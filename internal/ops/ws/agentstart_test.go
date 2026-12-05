@@ -40,7 +40,12 @@ func TestAgentStartSaysWhatBecameOfTheStart(t *testing.T) {
 		"still under way": {args: []string{"agent", "start", id, "--timeout", "1s"},
 			answer: apiwire.StartAgentResponse{Workspace: id, Request: request}, agent: &apiwire.AgentState{
 				Read: apiwire.AgentRead, Session: "up", State: "none", StartRequest: request,
-				StartOutcome: apiwire.AgentStartStarting}, says: "still being started"},
+				StartOutcome: apiwire.AgentStartStarting}, says: "was not said in time"},
+		"could not tell": {args: []string{"agent", "start", id}, answer: apiwire.StartAgentResponse{Workspace: id,
+			Request: request}, agent: &apiwire.AgentState{Read: apiwire.AgentRead, Session: "up", State: "none",
+			StartRequest: request, StartOutcome: apiwire.AgentStartUnknown}, says: "could not be told"},
+		"another ask's answer": {args: []string{"agent", "start", id, "--restart"}, answer: apiwire.StartAgentResponse{
+			Workspace: id, Request: request}, restart: true, says: "whether it was asked is not known"},
 		"another workspace's": {args: []string{"agent", "start", id}, answer: apiwire.StartAgentResponse{
 			Workspace: strings.Repeat("2", 32), Request: request}, says: "whether it was asked is not known"},
 		"no start's identity": {args: []string{"agent", "start", id}, answer: apiwire.StartAgentResponse{
@@ -73,11 +78,15 @@ func TestAgentStartSaysWhatBecameOfTheStart(t *testing.T) {
 			}
 
 			e.mu.Lock()
-			sent := e.started
+			sent, sentFor := e.started, e.startedFor
 			e.mu.Unlock()
 
 			if sent.Restart != tc.restart {
 				t.Errorf("the edge was sent %+v, want restart %t", sent, tc.restart)
+			}
+
+			if tc.answer.Request != "" && sentFor != id {
+				t.Errorf("the start was asked of workspace %q, want %q", sentFor, id)
 			}
 		})
 	}

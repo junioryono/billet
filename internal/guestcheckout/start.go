@@ -25,10 +25,12 @@ type Starter interface {
 }
 
 // Admission is an owner's start admitted or refused: Why, one of the unsettled reasons, refuses
-// it; otherwise Start carries it out under Request.
+// it; otherwise Start carries it out under Request once its answer has been written, and Abandon,
+// when set, records that it never will be, its answer never having reached its asker.
 type Admission struct {
 	Request string
 	Start   func(ctx context.Context) error
+	Abandon func()
 	Why     string
 }
 
@@ -58,13 +60,14 @@ func (s *Server) takeSlot(ctx context.Context) (func(), error) {
 	}
 }
 
-// startAgent answers an owner's start: refused at once while another start holds the slot, or
-// as its Starter judges; admitted, carried out after the answer, holding the slot, within
-// AgentStartBound and the service's own life, never the connection's, which ends with the
-// answer.
-func (s *Server) startAgent(ctx context.Context, restart bool) Report {
+// startAgent judges an owner's start: refused at once while another start holds the slot, or as
+// its Starter judges; admitted, answered Accepted, and then, by what it answers, carried out
+// holding the slot, within AgentStartBound and the service's own life, never the connection's,
+// which ends with the answer. The caller writes the answer first, and launches the start only once
+// it was written: a start whose asker never heard it accepted is abandoned, never carried out.
+func (s *Server) startAgent(ctx context.Context, restart bool) (Report, func(answered bool)) {
 	if s.Starter == nil {
-		return unsettled(WhyNoAgent)
+		return unsettled(WhyNoAgent), nil
 	}
 
 	slot := s.slot()
@@ -72,7 +75,7 @@ func (s *Server) startAgent(ctx context.Context, restart bool) Report {
 	select {
 	case slot <- struct{}{}:
 	default:
-		return unsettled(WhyStarting)
+		return unsettled(WhyStarting), nil
 	}
 
 	admitCtx, cancel := context.WithTimeout(ctx, AnswerBound-requestBound)
@@ -80,35 +83,46 @@ func (s *Server) startAgent(ctx context.Context, restart bool) Report {
 
 	cancel()
 
-	switch {
-	case a.Why != "" || a.Start == nil || !IsStartRequest(a.Request):
+	if a.Why != "" || a.Start == nil || !IsStartRequest(a.Request) {
 		<-slot
 
 		// A REFUSAL OUTSIDE THE SET, or an admission without a start, is could-not-tell.
 		if !unsettledWhys[a.Why] {
-			return unsettled(WhyAgent)
+			return unsettled(WhyAgent), nil
 		}
 
-		return unsettled(a.Why)
+		return unsettled(a.Why), nil
 	}
 
-	// TRACKED BEFORE IT IS ANSWERED, so the service never ends with a start it admitted still
-	// running unseen.
-	s.started.Add(1)
+	// HELD FROM THE ADMISSION TO THE START'S END, its answer's write among it, so no other start
+	// comes between.
+	return Report{State: Accepted, Request: a.Request}, func(answered bool) {
+		if !answered {
+			if a.Abandon != nil {
+				a.Abandon()
+			}
 
-	go func() {
-		defer s.started.Done()
-		defer func() { <-slot }()
+			<-slot
 
-		startCtx, cancel := context.WithTimeout(ctx, AgentStartBound)
-		defer cancel()
-
-		if err := a.Start(startCtx); err != nil {
-			s.logf("an owner's start of the coding agent did not start it", err)
+			return
 		}
-	}()
 
-	return Report{State: Accepted, Request: a.Request}
+		// TRACKED BEFORE IT RUNS, so the service never ends with a start it admitted still running
+		// unseen.
+		s.started.Add(1)
+
+		go func() {
+			defer s.started.Done()
+			defer func() { <-slot }()
+
+			startCtx, cancel := context.WithTimeout(ctx, AgentStartBound)
+			defer cancel()
+
+			if err := a.Start(startCtx); err != nil {
+				s.logf("an owner's start of the coding agent did not start it", err)
+			}
+		}()
+	}
 }
 
 // WaitStarts returns once every owner's start the server admitted has ended.

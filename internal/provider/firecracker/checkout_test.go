@@ -901,3 +901,39 @@ func TestARefusedPauseWhoseResumeDidNotTakeIsCouldNotTell(t *testing.T) {
 		t.Fatal("a pause left in place lost its intent, or was marked")
 	}
 }
+
+// A REQUEST WHOSE WRITE BLOCKS ENDS WITH ITS ASKER'S CONTEXT (#1462): the stream is closed under
+// it and the ask refused, never left holding its asker; one written in time is handed back open.
+func TestARequestWriteEndsWithItsAsker(t *testing.T) {
+	t.Parallel()
+
+	near, far := net.Pipe()
+	t.Cleanup(func() { _ = far.Close() })
+
+	ctx, cancel := context.WithTimeout(t.Context(), 50*time.Millisecond)
+	defer cancel()
+
+	if stream, err := writeRequest(ctx, near, theInstance, guestcheckout.RequestStartAgent); err == nil ||
+		stream != nil || !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("a write nobody read answered %v, %v; want refused at its context's end", stream, err)
+	}
+
+	if _, err := near.Write([]byte("x")); !errors.Is(err, io.ErrClosedPipe) {
+		t.Fatalf("the stream of a refused write is still open: %v", err)
+	}
+
+	near, far = net.Pipe()
+	t.Cleanup(func() { _ = near.Close(); _ = far.Close() })
+
+	read := make(chan string, 1)
+
+	go func() {
+		line, _ := bufio.NewReader(far).ReadString('\n')
+		read <- line
+	}()
+
+	stream, err := writeRequest(t.Context(), near, theInstance, guestcheckout.RequestRestartAgent)
+	if err != nil || stream != near || <-read != guestcheckout.RequestRestartAgent+"\n" {
+		t.Fatalf("a write read in time answered %v, %v", stream, err)
+	}
+}

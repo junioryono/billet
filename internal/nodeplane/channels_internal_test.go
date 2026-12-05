@@ -2252,3 +2252,63 @@ func TestANodeThatNeverDialledLeavesNoRecord(t *testing.T) {
 		t.Error("a node that never dialled left its record behind")
 	}
 }
+
+// AN OWNER'S START WHOSE ANSWER IS LOST IS OPENED ONCE (#1462): a node that resets the stream
+// before answering it is could-not-tell, and the plane never opens it again for the same ask, since
+// the open changes the guest.
+func TestAnAgentStartWhoseAnswerIsLostIsOpenedOnce(t *testing.T) {
+	t.Parallel()
+
+	p := aPlaneWithNode()
+	p.nodes["n1"].wireVersion = nodeapi.VersionAgentStart
+	p.publishRegistration(p.nodes["n1"])
+
+	planeEnd, nodeEnd := net.Pipe()
+	session := mux.Open(t.Context(), planeEnd, mux.Options{})
+
+	t.Cleanup(func() {
+		_ = session.Close()
+		_ = nodeEnd.Close()
+	})
+
+	var frames atomic.Int32
+
+	// THE NODE, BY HAND: it counts every frame it is sent and resets the first stream it is opened.
+	go func() {
+		for {
+			head := make([]byte, 9)
+			if _, err := io.ReadFull(nodeEnd, head); err != nil {
+				return
+			}
+
+			if _, err := io.CopyN(io.Discard, nodeEnd, int64(binary.BigEndian.Uint32(head[5:]))); err != nil {
+				return
+			}
+
+			if frames.Add(1) == 1 {
+				reset := []byte{7, head[1], head[2], head[3], head[4], 0, 0, 0, 1, mux.ResetLost}
+				if _, err := nodeEnd.Write(reset); err != nil {
+					return
+				}
+			}
+		}
+	}()
+
+	c := &channel{incarnation: "incarnation-1", session: session, admit: func(context.Context) error { return nil },
+		dial: dials.Add(1)}
+	if !p.channels.install(t.Context(), interactive, c, p.registrationOf("n1")) {
+		t.Fatal("the channel was not taken")
+	}
+
+	_, err := p.OpenNodeStream(t.Context(), "n1", nodeapi.StreamOpen{Kind: nodeapi.StreamWorkspaceAgentRestart,
+		Compute: "compute-1"})
+	if !errors.Is(err, ErrStreamUnavailable) {
+		t.Fatalf("an agent's start the node reset before answering answered %v, want ErrStreamUnavailable", err)
+	}
+
+	_ = session.Close()
+
+	if n := frames.Load(); n != 1 {
+		t.Fatalf("one ask of an agent's start sent the node %d frames, want its one open", n)
+	}
+}

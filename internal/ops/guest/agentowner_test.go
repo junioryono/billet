@@ -1,6 +1,7 @@
 package guest
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -8,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"syscall"
 	"testing"
 	"time"
@@ -16,19 +18,21 @@ import (
 	"github.com/junioryono/billet/internal/guestcheckout"
 )
 
-// owned is an agentOwner over a served agent: its unit in state, its reloads and starts counted,
-// each doing what onJob does and answering jobErr.
+// owned is an agentOwner over a served agent: its unit in states, answered in turn (the last
+// repeated), its reloads and starts counted, each doing what onJob does and answering jobErr.
 type owned struct {
 	o   agentOwner
 	c   agentServeConfig
 	dir string
 
-	state    string
+	states   []string
 	stateErr error
-	reloads  int
-	starts   int
-	onJob    func()
-	jobErr   error
+	// onState, when set, runs as the unit's state is asked, before it is answered.
+	onState func()
+	reloads int
+	starts  int
+	onJob   func()
+	jobErr  error
 }
 
 func newOwned(t *testing.T) *owned {
@@ -36,7 +40,7 @@ func newOwned(t *testing.T) *owned {
 
 	c := served(t)
 	dir := filepath.Dir(c.state)
-	ow := &owned{c: c, dir: dir, state: unitActive}
+	ow := &owned{c: c, dir: dir, states: []string{unitActive}}
 
 	job := func(count *int) func(context.Context) error {
 		return func(context.Context) error {
@@ -51,10 +55,22 @@ func newOwned(t *testing.T) *owned {
 
 	ow.o = agentOwner{settle: agentSettle{attempt: c.attempt, state: c.state,
 		ticket: filepath.Join(dir, "agent-restart"), note: filepath.Join(dir, "agent-settle-ended"),
-		rootOnly: c.rootOnly, unitState: func(context.Context) (string, error) { return ow.state, ow.stateErr },
+		rootOnly: c.rootOnly, unitState: func(context.Context) (string, error) {
+			if ow.onState != nil {
+				ow.onState()
+			}
+
+			state := ow.states[0]
+			if len(ow.states) > 1 {
+				ow.states = ow.states[1:]
+			}
+
+			return state, ow.stateErr
+		},
 		reload: job(&ow.reloads)},
 		serve: c, request: filepath.Join(dir, "agent-start.json"), marker: filepath.Join(dir, "agent-settled"),
-		record: filepath.Join(dir, "agent-owner-start"), startUnit: job(&ow.starts), now: time.Now}
+		record: filepath.Join(dir, "agent-owner-start"), lineage: filepath.Join(dir, "agent-lineage"),
+		startUnit: job(&ow.starts), now: time.Now}
 
 	raw, err := json.Marshal(agentRequest{Checkout: "/work/acme/web", Name: "nightly", Conversation: conversation})
 	if err != nil {
@@ -66,6 +82,20 @@ func newOwned(t *testing.T) *owned {
 	}
 
 	return ow
+}
+
+// begin begins an attempt as a start does, its lineage named first: an owner's under request where
+// one is given, and any other start's where none is.
+func (ow *owned) begin(t *testing.T, request string) agentAttempt {
+	t.Helper()
+
+	a, err := beginAttempt(t.Context(), agentStartConfig{state: ow.c.state, attempt: ow.c.attempt,
+		conversation: conversation, lineage: ow.o.lineage, owner: request != "", ownerRequest: request}, io.Discard)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	return a
 }
 
 // outcome is the owner's start recorded now.
@@ -81,11 +111,13 @@ func (ow *owned) outcome(t *testing.T) agentOwnerStart {
 }
 
 // AN OWNER'S START IS JUDGED AT ONCE (#1462), each refusal for its own reason: a settle that holds
-// the agent or a marker that cannot be read; no request to start an agent from, or one that
-// cannot be read; a start under way, systemd's or a start's lock; a unit whose state cannot be told
-// or is none an owner's start acts on; an agent its supervisor is starting again; a session that
-// cannot be told; and, unless a restart was asked, a session up. Anything else is admitted, its
-// start recorded as starting under the identity its answer names, and a refusal records nothing.
+// the agent or a marker that cannot be read; no request to start an agent from, or one that cannot
+// be read; a start under way (systemd's, a start's lock, an attempt recorded as it was judged, or a
+// workspace's start yet to ask its unit's); a unit whose state cannot be told or is none an owner's
+// start acts on; an agent its supervisor is starting again; a session that cannot be told; and,
+// unless a restart was asked, a session up. Anything else is admitted, its start recorded as
+// starting under the identity its answer names and bounded by its asker's; a refusal records
+// nothing.
 func TestAnOwnersStartIsJudgedAtOnce(t *testing.T) {
 	t.Parallel()
 
@@ -96,15 +128,20 @@ func TestAnOwnersStartIsJudgedAtOnce(t *testing.T) {
 		restart bool
 		why     string
 	}{
-		"exited, its unit active": {setup: func(t *testing.T, ow *owned) { ended(t, ow, unitActive) }},
-		"down, its unit inactive": {setup: func(t *testing.T, ow *owned) { ow.state = unitInactive }},
-		"its unit failed":         {setup: func(t *testing.T, ow *owned) { ow.state = unitFailed }},
-		"up, a restart":           {setup: func(t *testing.T, ow *owned) { up(t, ow) }, restart: true},
+		"exited, its unit active":  {setup: func(t *testing.T, ow *owned) { ended(t, ow, unitActive) }},
+		"exited, its unit stopped": {setup: func(t *testing.T, ow *owned) { ended(t, ow, unitInactive) }},
+		"its unit failed": {setup: func(t *testing.T, ow *owned) {
+			ow.states = []string{unitFailed}
+		}},
+		"up, a restart": {setup: func(t *testing.T, ow *owned) { up(t, ow) }, restart: true},
 		"up, its unit not active, a start": {setup: func(t *testing.T, ow *owned) {
 			up(t, ow)
-			ow.state = unitInactive
+			ow.states = []string{unitInactive}
 		}},
 		"up": {setup: func(t *testing.T, ow *owned) { up(t, ow) }, why: guestcheckout.WhyRunning},
+		"its workspace's start yet to ask": {setup: func(t *testing.T, ow *owned) {
+			ow.states = []string{unitInactive}
+		}, restart: true, why: guestcheckout.WhyStarting},
 		"a settle holds it": {setup: func(t *testing.T, ow *owned) {
 			if err := os.WriteFile(ow.o.marker, []byte(future), 0o644); err != nil {
 				t.Fatal(err)
@@ -125,12 +162,23 @@ func TestAnOwnersStartIsJudgedAtOnce(t *testing.T) {
 				t.Fatal(err)
 			}
 		}, why: guestcheckout.WhyAgent},
-		"its unit moving": {setup: func(t *testing.T, ow *owned) { ow.state = "reloading" }, why: guestcheckout.WhyStarting},
-		"its unit untold": {setup: func(t *testing.T, ow *owned) { ow.stateErr = errors.New("no answer") }, why: guestcheckout.WhyAgent},
-		"its unit in maintenance": {setup: func(t *testing.T, ow *owned) { ow.state = "maintenance" },
+		"its unit moving": {setup: func(t *testing.T, ow *owned) { ow.states = []string{"reloading"} },
+			why: guestcheckout.WhyStarting},
+		"its unit untold": {setup: func(t *testing.T, ow *owned) { ow.stateErr = errors.New("no answer") },
 			why: guestcheckout.WhyAgent},
-		"a start holds its lock": {setup: func(t *testing.T, ow *owned) { holdStartLock(t, ow.c.attempt) },
-			restart: true, why: guestcheckout.WhyStarting},
+		"its unit in maintenance": {setup: func(t *testing.T, ow *owned) { ow.states = []string{"maintenance"} },
+			why: guestcheckout.WhyAgent},
+		"a start holds its lock": {setup: func(t *testing.T, ow *owned) {
+			ended(t, ow, unitActive)
+			holdStartLock(t, ow.c.attempt)
+		}, restart: true, why: guestcheckout.WhyStarting},
+		"an attempt recorded as it was judged": {setup: func(t *testing.T, ow *owned) {
+			ended(t, ow, unitActive)
+			ow.onState = func() {
+				ow.onState = nil
+				ow.begin(t, "")
+			}
+		}, restart: true, why: guestcheckout.WhyStarting},
 		"restarting by its supervisor": {setup: func(t *testing.T, ow *owned) {
 			a := ended(t, ow, unitActive)
 			if err := writeRootRecord(ow.c.supervision, agentSupervision{Attempt: a, Phase: phaseRestarting,
@@ -139,7 +187,7 @@ func TestAnOwnersStartIsJudgedAtOnce(t *testing.T) {
 			}
 		}, restart: true, why: guestcheckout.WhyRestarting},
 		"its session untold": {setup: func(t *testing.T, ow *owned) {
-			started(t, ow.c)
+			ow.begin(t, "")
 			withEvents(t, ow.c, "populated 2\n")
 		}, restart: true, why: guestcheckout.WhyAgent},
 	} {
@@ -163,7 +211,7 @@ func TestAnOwnersStartIsJudgedAtOnce(t *testing.T) {
 				return
 			}
 
-			if a.Why != "" || a.Start == nil || !guestcheckout.IsStartRequest(a.Request) {
+			if a.Why != "" || a.Start == nil || a.Abandon == nil || !guestcheckout.IsStartRequest(a.Request) {
 				t.Fatalf("admitted %+v, want a start under an identity", a)
 			}
 
@@ -174,6 +222,15 @@ func TestAnOwnersStartIsJudgedAtOnce(t *testing.T) {
 			if ow.reloads+ow.starts != 0 {
 				t.Fatalf("an admission started the agent (%d reloads, %d starts)", ow.reloads, ow.starts)
 			}
+
+			// ABANDONED, ITS ANSWER NEVER HEARD: not started, and nothing asked.
+			a.Abandon()
+
+			if r := ow.outcome(t); r.Request != a.Request || r.Outcome != guestagentstate.StartNotStarted ||
+				ow.reloads+ow.starts != 0 {
+				t.Fatalf("an abandoned start is recorded %+v after %d jobs, want not started", r,
+					ow.reloads+ow.starts)
+			}
 		})
 	}
 }
@@ -183,7 +240,7 @@ func TestAnOwnersStartIsJudgedAtOnce(t *testing.T) {
 func ended(t *testing.T, ow *owned, state string) string {
 	t.Helper()
 
-	a := started(t, ow.c)
+	a := ow.begin(t, "")
 	if err := writeAgentExit(ow.c.state, agentExit{Attempt: a.id, Code: 143, Stopped: true}); err != nil {
 		t.Fatal(err)
 	}
@@ -194,7 +251,7 @@ func ended(t *testing.T, ow *owned, state string) string {
 	}
 
 	withEvents(t, ow.c, "populated 0\n")
-	ow.state = state
+	ow.states = []string{state}
 
 	return a.id
 }
@@ -203,7 +260,7 @@ func ended(t *testing.T, ow *owned, state string) string {
 func up(t *testing.T, ow *owned) string {
 	t.Helper()
 
-	a := started(t, ow.c)
+	a := ow.begin(t, "")
 	withEvents(t, ow.c, "populated 1\n")
 
 	return a.id
@@ -225,44 +282,55 @@ func holdStartLock(t *testing.T, attempt string) {
 	}
 }
 
-// AN OWNER'S START IS CARRIED OUT BY ITS UNIT'S STATE AND JUDGED BY THE ATTEMPT IT BEGAN: an active
-// unit's reload and an inactive one's start, each on an owner's ticket of the attempt recorded when
-// it was asked (a stop only for a restart of an active unit), an earlier answer removed first; and
-// its outcome is started only for a new attempt that runs and a start that answered done, ended for
-// one whose agent recorded its end, not started for no new attempt, and could-not-tell for a new
-// attempt whose start failed.
+// AN OWNER'S START IS CARRIED OUT BY ITS UNIT'S STATE AND JUDGED BY THE ATTEMPT IT BEGAN (#1462): an
+// active unit's reload and an inactive or failed one's start, each on an owner's ticket of the
+// attempt recorded when it was admitted (a stop only for a restart of an active unit), another
+// asker's answer beside the ticket left as it is. Its outcome is this start's only by the lineage
+// of the attempt recorded after: ended where its agent recorded its end, started where its start
+// answered done, could-not-tell where it did not; another start's attempt, or none, is not started,
+// unless the start was cut short or its unit is still moving, which is could-not-tell.
 func TestAnOwnersStartIsCarriedOutByItsUnitsState(t *testing.T) {
 	t.Parallel()
 
 	for name, c := range map[string]struct {
 		state   string
 		restart bool
-		// begins is the job's new attempt, its end what that attempt's agent records.
-		begins  bool
-		end     *agentExit
-		jobErr  error
+		// begins is who begins an attempt as the job runs ("owner", "other" or none), and end what
+		// that attempt's agent records.
+		begins string
+		end    *agentExit
+		jobErr error
+		// after is the unit's state once the job has answered; cancel ends the start's context first.
+		after   string
+		cancel  bool
 		reloads int
 		starts  int
 		stop    bool
 		outcome string
 	}{
-		"active, started": {state: unitActive, begins: true, reloads: 1,
+		"active, started": {state: unitActive, begins: "owner", reloads: 1, outcome: guestagentstate.StartStarted},
+		"active, a restart": {state: unitActive, restart: true, begins: "owner", reloads: 1, stop: true,
 			outcome: guestagentstate.StartStarted},
-		"active, a restart": {state: unitActive, restart: true, begins: true, reloads: 1, stop: true,
+		"inactive, started": {state: unitInactive, begins: "owner", starts: 1, outcome: guestagentstate.StartStarted},
+		"inactive, a restart is a start": {state: unitInactive, restart: true, begins: "owner", starts: 1,
 			outcome: guestagentstate.StartStarted},
-		"inactive, started": {state: unitInactive, begins: true, starts: 1,
-			outcome: guestagentstate.StartStarted},
-		"inactive, a restart is a start": {state: unitInactive, restart: true, begins: true, starts: 1,
-			outcome: guestagentstate.StartStarted},
-		"failed, started": {state: unitFailed, begins: true, starts: 1, outcome: guestagentstate.StartStarted},
-		"ended as it started": {state: unitActive, begins: true, end: &agentExit{Code: 1}, reloads: 1,
-			jobErr: errors.New("the session ended as it started"), outcome: guestagentstate.StartEnded},
-		"no new attempt": {state: unitActive, reloads: 1, jobErr: errors.New("refused"),
-			outcome: guestagentstate.StartNotStarted},
-		"no new attempt, its start answered done": {state: unitInactive, starts: 1,
-			outcome: guestagentstate.StartNotStarted},
-		"a new attempt, its start failed": {state: unitActive, begins: true, reloads: 1,
+		"failed, started": {state: unitFailed, begins: "owner", starts: 1, outcome: guestagentstate.StartStarted},
+		"ended as it started, its start failing": {state: unitActive, begins: "owner", end: &agentExit{Code: 1},
+			reloads: 1, jobErr: errors.New("the session ended as it started"), outcome: guestagentstate.StartEnded},
+		"ended as it started, its start answering done": {state: unitActive, begins: "owner",
+			end: &agentExit{Signal: 11}, reloads: 1, outcome: guestagentstate.StartEnded},
+		"its attempt begun, its start failing": {state: unitActive, begins: "owner", reloads: 1,
 			jobErr: errors.New("could not tell"), outcome: guestagentstate.StartUnknown},
+		"another start's attempt": {state: unitActive, begins: "other", reloads: 1, after: unitActive,
+			outcome: guestagentstate.StartNotStarted},
+		"no new attempt": {state: unitActive, reloads: 1, jobErr: errors.New("refused"), after: unitActive,
+			outcome: guestagentstate.StartNotStarted},
+		"no new attempt, its start answering done": {state: unitInactive, starts: 1, after: unitActive,
+			outcome: guestagentstate.StartNotStarted},
+		"no new attempt, its unit still moving": {state: unitActive, reloads: 1, after: "reloading",
+			outcome: guestagentstate.StartUnknown},
+		"no new attempt, its start cut short": {state: unitActive, reloads: 1, after: unitActive, cancel: true,
+			jobErr: context.Canceled, outcome: guestagentstate.StartUnknown},
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
@@ -270,11 +338,25 @@ func TestAnOwnersStartIsCarriedOutByItsUnitsState(t *testing.T) {
 			ow := newOwned(t)
 			before := ended(t, ow, c.state)
 
+			// ANOTHER ASKER'S ANSWER BESIDE THE TICKET is its own to read, and stays.
 			if err := os.WriteFile(heldPath(ow.o.settle.ticket), []byte("{}"), 0o644); err != nil {
 				t.Fatal(err)
 			}
 
+			a := ow.o.Admit(t.Context(), c.restart)
+			if a.Start == nil {
+				t.Fatalf("not admitted: %+v", a)
+			}
+
+			// THE ATTEMPT IT ACTS ON IS THE ONE ADMITTED, whatever is recorded once it runs.
+			ow.begin(t, "")
+
+			admitted := before
+
 			var ticket agentRestart
+
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
 
 			ow.jobErr = c.jobErr
 			ow.onJob = func() {
@@ -285,12 +367,9 @@ func TestAnOwnersStartIsCarriedOutByItsUnitsState(t *testing.T) {
 
 				ticket = r
 
-				if _, err := os.Stat(heldPath(ow.o.settle.ticket)); !errors.Is(err, os.ErrNotExist) {
-					t.Errorf("an earlier answer stood as the job ran (%v)", err)
-				}
-
-				if c.begins {
-					a := started(t, ow.c)
+				switch c.begins {
+				case "owner":
+					a := ow.begin(t, r.Request)
 
 					if c.end != nil {
 						end := *c.end
@@ -300,24 +379,29 @@ func TestAnOwnersStartIsCarriedOutByItsUnitsState(t *testing.T) {
 							t.Error(err)
 						}
 					}
+				case "other":
+					ow.begin(t, "")
+				}
+
+				if c.after != "" {
+					ow.states = []string{c.after}
+				}
+
+				if c.cancel {
+					cancel()
 				}
 			}
 
-			a := ow.o.Admit(t.Context(), c.restart)
-			if a.Start == nil {
-				t.Fatalf("not admitted: %+v", a)
-			}
-
-			err := a.Start(t.Context())
-			if (err != nil) != (c.jobErr != nil) {
-				t.Errorf("the start answered %v, want an error only for its job's", err)
+			err := a.Start(ctx)
+			if !errors.Is(err, c.jobErr) || (err == nil) != (c.jobErr == nil) {
+				t.Errorf("the start answered %v, want its job's %v", err, c.jobErr)
 			}
 
 			if ow.reloads != c.reloads || ow.starts != c.starts {
 				t.Errorf("%d reloads and %d starts, want %d and %d", ow.reloads, ow.starts, c.reloads, c.starts)
 			}
 
-			want := agentRestart{Attempt: before, Request: a.Request, Owner: true, Stop: c.stop}
+			want := agentRestart{Attempt: admitted, Request: a.Request, Owner: true, Stop: c.stop}
 			if ticket != want {
 				t.Errorf("the job's ticket is %+v, want %+v", ticket, want)
 			}
@@ -325,56 +409,82 @@ func TestAnOwnersStartIsCarriedOutByItsUnitsState(t *testing.T) {
 			if r := ow.outcome(t); r.Request != a.Request || r.Outcome != c.outcome {
 				t.Errorf("the owner's start is recorded %+v, want %s %s", r, a.Request, c.outcome)
 			}
+
+			if raw, err := os.ReadFile(heldPath(ow.o.settle.ticket)); err != nil || string(raw) != "{}" {
+				t.Errorf("another asker's answer was touched: %q (%v)", raw, err)
+			}
 		})
 	}
 }
 
 // AN OWNER'S TICKET IS A RESUME OF ITS CONVERSATION (#1462), never its prompt again, of the attempt
-// recorded when it was asked: a begin's resume said to be begun here; no conversation started as
-// its request says, its prompt dropped; a start that never recorded an attempt as its request says;
-// a begin whose agent never recorded a hook with its prompt, never asked; an attempt replaced
-// meanwhile refused; and an exit its owner chose no bar, the owner asking. Its attempts are the
-// owner's.
+// recorded when it was asked: a begin's resume said to be begun here; a start that never recorded
+// an attempt as its request says; a begin whose agent never recorded a hook, its lineage saying it
+// was the begin given the prompt, with its prompt, never asked; a resume that sat idle, recording no
+// hook either, resumed without it; an attempt replaced meanwhile spent; no conversation refused; and
+// an exit its owner chose no bar, the owner asking. Its attempts are the owner's, under its request.
 func TestAnOwnersTicketResumesItsConversation(t *testing.T) {
 	t.Parallel()
 
 	const prompt = "Fix the flaky test."
 
 	for name, c := range map[string]struct {
-		cfg     agentStartConfig
-		attempt int // 0 none recorded, 1 the ticket's, 2 another since
-		hook    bool
-		chose   bool
-		refused bool
-		want    agentStartConfig
+		cfg agentStartConfig
+		// attempt is 0 none recorded, 1 the ticket's, 2 another since; begunWith the ticket
+		// attempt's lineage: "prompt", "resume" or none.
+		attempt   int
+		begunWith string
+		hook      bool
+		chose     bool
+		spent     bool
+		refused   bool
+		want      agentStartConfig
 	}{
 		"a begin": {cfg: agentStartConfig{conversation: conversation}, attempt: 1,
 			want: agentStartConfig{conversation: conversation, resume: true, beganHere: true}},
 		"a resume": {cfg: agentStartConfig{conversation: conversation, resume: true}, attempt: 1,
 			want: agentStartConfig{conversation: conversation, resume: true}},
 		"a scheduled run's begin": {cfg: agentStartConfig{conversation: conversation, prompt: prompt,
-			permissionMode: "acceptEdits"}, attempt: 1, hook: true,
+			permissionMode: "acceptEdits"}, attempt: 1, begunWith: "prompt", hook: true,
 			want: agentStartConfig{conversation: conversation, resume: true, beganHere: true,
 				permissionMode: "acceptEdits"}},
-		"a scheduled run's begin that never ran": {cfg: agentStartConfig{conversation: conversation, prompt: prompt},
-			attempt: 1, want: agentStartConfig{conversation: conversation, prompt: prompt}},
-		"no conversation": {cfg: agentStartConfig{prompt: prompt}, attempt: 1, want: agentStartConfig{}},
+		"a scheduled run's begin that never ran": {cfg: agentStartConfig{conversation: conversation,
+			prompt: prompt}, attempt: 1, begunWith: "prompt",
+			want: agentStartConfig{conversation: conversation, prompt: prompt}},
+		"a scheduled run's resume that sat idle": {cfg: agentStartConfig{conversation: conversation,
+			prompt: prompt}, attempt: 1, begunWith: "resume",
+			want: agentStartConfig{conversation: conversation, resume: true, beganHere: true}},
+		"a scheduled run's begin whose lineage is unread": {cfg: agentStartConfig{conversation: conversation,
+			prompt: prompt}, attempt: 1,
+			want: agentStartConfig{conversation: conversation, resume: true, beganHere: true}},
+		"no conversation": {cfg: agentStartConfig{prompt: prompt}, attempt: 1, refused: true},
 		"no attempt recorded": {cfg: agentStartConfig{conversation: conversation, prompt: prompt},
 			want: agentStartConfig{conversation: conversation, prompt: prompt}},
 		"its owner exited it": {cfg: agentStartConfig{conversation: conversation}, attempt: 1, chose: true,
 			want: agentStartConfig{conversation: conversation, resume: true, beganHere: true}},
-		"an attempt since": {cfg: agentStartConfig{conversation: conversation}, attempt: 2, refused: true},
+		"an attempt since": {cfg: agentStartConfig{conversation: conversation}, attempt: 2, refused: true,
+			spent: true},
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
 
 			sc := served(t)
-			path := filepath.Join(filepath.Dir(sc.state), "agent-restart")
+			dir := filepath.Dir(sc.state)
+			path, lineage := filepath.Join(dir, "agent-restart"), filepath.Join(dir, "agent-lineage")
 
 			ticket := agentRestart{Request: "0123456789abcdef0123456789abcdef", Owner: true}
 
 			if c.attempt > 0 {
-				a := started(t, sc)
+				begun := agentStartConfig{state: sc.state, attempt: sc.attempt, conversation: conversation}
+				if c.begunWith != "" {
+					begun.lineage, begun.prompt, begun.resume = lineage, prompt, c.begunWith == "resume"
+				}
+
+				a, err := beginAttempt(t.Context(), begun, io.Discard)
+				if err != nil {
+					t.Fatal(err)
+				}
+
 				ticket.Attempt = a.id
 
 				if c.hook {
@@ -400,12 +510,12 @@ func TestAnOwnersTicketResumesItsConversation(t *testing.T) {
 			}
 
 			cfg := c.cfg
-			cfg.state, cfg.attempt = sc.state, sc.attempt
+			cfg.state, cfg.attempt, cfg.lineage = sc.state, sc.attempt, lineage
 
 			got, r, err := restartOf(cfg, path, sc.rootOnly)
 			if c.refused {
-				if err == nil {
-					t.Fatalf("a ticket of a replaced attempt started %+v", got)
+				if err == nil || errors.Is(err, errRestartSpent) != c.spent {
+					t.Fatalf("restartOf answered %v (%+v), want refused, spent %t", err, got, c.spent)
 				}
 
 				return
@@ -416,7 +526,8 @@ func TestAnOwnersTicketResumesItsConversation(t *testing.T) {
 			}
 
 			want := c.want
-			want.state, want.attempt, want.owner = sc.state, sc.attempt, true
+			want.state, want.attempt, want.lineage, want.owner, want.ownerRequest = sc.state, sc.attempt, lineage,
+				true, ticket.Request
 
 			if got != want {
 				t.Errorf("the start is %+v, want %+v", got, want)
@@ -426,8 +537,8 @@ func TestAnOwnersTicketResumesItsConversation(t *testing.T) {
 }
 
 // THE UNIT'S START TAKES UP AN OWNER'S TICKET ALONE (#1462), of the attempt recorded now, its stop
-// dropped: a supervisor's or a settle's ticket is a reload's, and a spent, absent or unreadable
-// one leaves the start as its request says.
+// dropped: a supervisor's or a settle's ticket is a reload's, and a spent or absent one leaves the
+// start as its request says; one there that cannot be read starts nothing.
 func TestTheUnitsStartTakesUpAnOwnersTicketAlone(t *testing.T) {
 	t.Parallel()
 
@@ -436,14 +547,15 @@ func TestTheUnitsStartTakesUpAnOwnersTicketAlone(t *testing.T) {
 		raw    string
 		spent  bool
 		taken  bool
+		failed bool
 	}{
 		"an owner's":       {ticket: &agentRestart{Owner: true, Stop: true}, taken: true},
 		"a supervisor's":   {ticket: &agentRestart{}},
 		"a settle's":       {ticket: &agentRestart{Settle: true}},
 		"a spent owner's":  {ticket: &agentRestart{Owner: true}, spent: true},
 		"none":             {},
-		"one unreadable":   {raw: "{"},
-		"settle and owner": {ticket: &agentRestart{Owner: true, Settle: true}},
+		"one unreadable":   {raw: "{", failed: true},
+		"settle and owner": {ticket: &agentRestart{Owner: true, Settle: true}, failed: true},
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
@@ -472,7 +584,11 @@ func TestTheUnitsStartTakesUpAnOwnersTicketAlone(t *testing.T) {
 
 			cfg := agentStartConfig{conversation: conversation, state: sc.state, attempt: sc.attempt}
 
-			got, r, ok := ownersStart(cfg, path, sc.rootOnly)
+			got, r, ok, err := ownersStart(cfg, path, sc.rootOnly)
+			if (err != nil) != c.failed || c.failed && !errors.Is(err, errOwnerTicketUnread) {
+				t.Fatalf("answered %v, want failed %t", err, c.failed)
+			}
+
 			if ok != c.taken {
 				t.Fatalf("taken %t (%+v), want %t", ok, r, c.taken)
 			}
@@ -485,58 +601,98 @@ func TestTheUnitsStartTakesUpAnOwnersTicketAlone(t *testing.T) {
 				return
 			}
 
-			if r.Stop || !r.Owner || !got.owner || !got.resume {
+			if r.Stop || !r.Owner || !got.owner || !got.resume || got.ownerRequest != r.Request {
 				t.Errorf("an owner's ticket was taken up as %+v, its start %+v; want an owner's resume, no stop", r, got)
 			}
 		})
 	}
 }
 
-// AN OWNER'S ATTEMPT IS NAMED FOR THE SUPERVISOR BEFORE IT IS RECORDED, and any other attempt is
-// never named: a start by hand counts on.
-func TestAnOwnersAttemptIsNamedBeforeItIsRecorded(t *testing.T) {
+// WHAT BEGAN AN ATTEMPT IS NAMED BEFORE THE ATTEMPT IS RECORDED: an owner's start, by its request,
+// and whether it was its conversation's begin with a prompt; an attempt begun after it is named
+// anew, never the owner's; and a name that cannot be written is said, the attempt still begun.
+func TestWhatBeganAnAttemptIsNamedBeforeItIsRecorded(t *testing.T) {
 	t.Parallel()
+
+	const request = "0123456789abcdef0123456789abcdef"
 
 	for _, owner := range []bool{true, false} {
 		sc := served(t)
 		lineage := filepath.Join(filepath.Dir(sc.state), "agent-lineage")
 
-		a, err := beginAttempt(t.Context(), agentStartConfig{state: sc.state, attempt: sc.attempt,
-			conversation: conversation, owner: owner, lineage: lineage}, io.Discard)
+		cfg := agentStartConfig{state: sc.state, attempt: sc.attempt, conversation: conversation,
+			prompt: "Fix the flaky test.", lineage: lineage, owner: owner}
+		if owner {
+			cfg.ownerRequest = request
+		}
+
+		a, err := beginAttempt(t.Context(), cfg, io.Discard)
 		if err != nil {
 			t.Fatal(err)
+		}
+
+		l, ok := lineageOf(lineage, a.id, sc.rootOnly)
+		if !ok || l.Owner != owner || l.Request != cfg.ownerRequest || !l.Prompt {
+			t.Errorf("an attempt begun by an owner %t is named %+v (%t)", owner, l, ok)
 		}
 
 		if got := ownersAttempt(lineage, a.id, sc.rootOnly); got != owner {
 			t.Errorf("an attempt begun by an owner %t is named the owner's: %t", owner, got)
 		}
 
-		// AN ATTEMPT BEGUN AFTER IT, BY HAND OR THE SUPERVISOR, IS NOT THE OWNER'S: the lineage names
-		// the owner's attempt alone.
+		// AN ATTEMPT BEGUN AFTER IT, BY HAND OR THE SUPERVISOR, A RESUME, IS NAMED ANEW.
 		later, err := beginAttempt(t.Context(), agentStartConfig{state: sc.state, attempt: sc.attempt,
-			conversation: conversation, lineage: lineage}, io.Discard)
+			conversation: conversation, resume: true, lineage: lineage}, io.Discard)
 		if err != nil {
 			t.Fatal(err)
 		}
 
-		if ownersAttempt(lineage, later.id, sc.rootOnly) {
-			t.Errorf("an attempt begun after an owner's (owner %t) is named the owner's", owner)
+		if l, ok := lineageOf(lineage, later.id, sc.rootOnly); !ok || l.Owner || l.Prompt || l.Request != "" {
+			t.Errorf("an attempt begun after an owner's (owner %t) is named %+v (%t)", owner, l, ok)
+		}
+
+		if _, ok := lineageOf(lineage, a.id, sc.rootOnly); ok {
+			t.Errorf("the earlier attempt is still named once a later one was begun")
 		}
 	}
 
-	// NAMED BEFORE IT IS RECORDED: a lineage that cannot be written is said, and the attempt is
-	// still begun.
+	// NAMED BEFORE IT IS RECORDED: an attempt that cannot be recorded leaves its name behind.
 	sc := served(t)
+	lineage := filepath.Join(filepath.Dir(sc.state), "agent-lineage")
+	blockedAttempt := filepath.Join(filepath.Dir(sc.state), "attempt-dir")
+
+	if err := os.MkdirAll(filepath.Join(blockedAttempt, "x"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := beginAttempt(t.Context(), agentStartConfig{state: sc.state, attempt: blockedAttempt,
+		conversation: conversation, lineage: lineage, owner: true, ownerRequest: request}, io.Discard); err == nil {
+		t.Fatal("an attempt was recorded over a directory")
+	}
+
+	var l agentLineage
+	if err := readRootRecord(lineage, sc.rootOnly, lineageMembers, &l); err != nil || !l.Owner || l.Request != request {
+		t.Errorf("an attempt that could not be recorded was not named first: %+v (%v)", l, err)
+	}
+
+	// A NAME THAT CANNOT BE WRITTEN IS SAID, AND THE ATTEMPT IS STILL BEGUN.
+	sc = served(t)
 	blocked := filepath.Join(filepath.Dir(sc.state), "blocked")
 
 	if err := os.WriteFile(blocked, nil, 0o644); err != nil {
 		t.Fatal(err)
 	}
 
+	var said bytes.Buffer
+
 	if _, err := beginAttempt(t.Context(), agentStartConfig{state: sc.state, attempt: sc.attempt,
-		conversation: conversation, owner: true, lineage: filepath.Join(blocked, "agent-lineage")},
-		io.Discard); err != nil {
+		conversation: conversation, lineage: filepath.Join(blocked, "agent-lineage"), owner: true,
+		ownerRequest: request}, &said); err != nil {
 		t.Errorf("a lineage that could not be written kept the attempt from beginning: %v", err)
+	}
+
+	if !strings.Contains(said.String(), "what began the agent's attempt was not named") {
+		t.Errorf("a lineage that could not be written was not said: %q", said.String())
 	}
 }
 
@@ -556,10 +712,18 @@ func TestTheStateServiceAnswersTheLastOwnersStart(t *testing.T) {
 		wantRequest string
 		wantOutcome string
 	}{
-		"starting":           {record: &agentOwnerStart{Request: request, At: now, Outcome: "starting"}, wantRequest: request, wantOutcome: "starting"},
-		"starting, lapsed":   {record: &agentOwnerStart{Request: request, At: now.Add(-ownerStartLapse - time.Second), Outcome: "starting"}, wantRequest: request, wantOutcome: "unknown"},
-		"started":            {record: &agentOwnerStart{Request: request, At: now.Add(-time.Hour), Outcome: "started"}, wantRequest: request, wantOutcome: "started"},
-		"not started":        {record: &agentOwnerStart{Request: request, At: now, Outcome: "not_started"}, wantRequest: request, wantOutcome: "not_started"},
+		"starting": {record: &agentOwnerStart{Request: request, At: now, Outcome: "starting"},
+			wantRequest: request, wantOutcome: "starting"},
+		"starting, lapsed": {record: &agentOwnerStart{Request: request, At: now.Add(-ownerStartLapse - time.Second),
+			Outcome: "starting"}, wantRequest: request, wantOutcome: "unknown"},
+		"started": {record: &agentOwnerStart{Request: request, At: now.Add(-time.Hour), Outcome: "started"},
+			wantRequest: request, wantOutcome: "started"},
+		"ended": {record: &agentOwnerStart{Request: request, At: now, Outcome: "ended"}, wantRequest: request,
+			wantOutcome: "ended"},
+		"not started": {record: &agentOwnerStart{Request: request, At: now, Outcome: "not_started"},
+			wantRequest: request, wantOutcome: "not_started"},
+		"unknown": {record: &agentOwnerStart{Request: request, At: now, Outcome: "unknown"}, wantRequest: request,
+			wantOutcome: "unknown"},
 		"an outcome outside": {record: &agentOwnerStart{Request: request, At: now, Outcome: "done"}},
 		"not an identity":    {record: &agentOwnerStart{Request: "x", At: now, Outcome: "started"}},
 		"unreadable":         {raw: "{"},
@@ -627,5 +791,30 @@ func TestAnOwnersTicketIsReadAsOneAskers(t *testing.T) {
 				t.Errorf("read %+v (%v), want read %t", got, err, c.ok)
 			}
 		})
+	}
+}
+
+// THE UNIT'S START IS ASKED OF SYSTEMD NEVER OVER ANOTHER JOB, and its failure is said.
+func TestTheUnitsStartIsAskedNeverOverAnotherJob(t *testing.T) {
+	t.Parallel()
+
+	for name, status := range map[string]string{"done": "0", "refused": "1"} {
+		dir := t.TempDir()
+		systemctl := filepath.Join(dir, "systemctl")
+
+		if err := forkSafeWriteFile(systemctl, []byte("#!/bin/sh\necho \"$@\" >\""+dir+"/args\"\nexit "+status+"\n"),
+			0o755); err != nil {
+			t.Fatal(err)
+		}
+
+		err := systemdUnit{systemctl: systemctl, unit: "x.service"}.start(t.Context())
+		if (err != nil) != (status != "0") {
+			t.Errorf("%s: the start answered %v", name, err)
+		}
+
+		if args, err := os.ReadFile(filepath.Join(dir, "args")); err != nil ||
+			string(args) != "start --job-mode=fail -- x.service\n" {
+			t.Errorf("%s: systemctl was asked %q (%v), want the unit's start", name, args, err)
+		}
 	}
 }

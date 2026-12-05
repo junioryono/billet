@@ -14,23 +14,39 @@ import (
 )
 
 // startingWorkspaces is the backend with an owner's start of an agent, which records whom it
-// was asked about and answers what a test sets.
+// proved and was asked about, and answers what a test sets; duringProof, when set, runs as the
+// owner is proved, as GitHub answering slowly lets the ledger move.
 type startingWorkspaces struct {
 	*fakeWorkspaces
 
-	mu     sync.Mutex
-	asked  []string
-	answer string
-	err    error
+	mu          sync.Mutex
+	proved      []string
+	asked       []string
+	answer      string
+	err         error
+	proofErr    error
+	duringProof func(s *startingWorkspaces)
 }
 
-func (s *startingWorkspaces) StartAgent(_ context.Context, ws workspace.Workspace, shared, restart bool,
-) (string, error) {
+func (s *startingWorkspaces) ProveAgentStart(_ context.Context, ws workspace.Workspace, shared bool) error {
+	s.mu.Lock()
+	s.proved = append(s.proved, ws.ID+map[bool]string{true: " shared", false: ""}[shared])
+	during, err := s.duringProof, s.proofErr
+	s.mu.Unlock()
+
+	if during != nil {
+		during(s)
+	}
+
+	return err
+}
+
+func (s *startingWorkspaces) StartAgent(_ context.Context, ws workspace.Workspace, restart bool) (string, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	s.asked = append(s.asked, ws.ID+map[bool]string{true: " shared", false: ""}[shared]+
-		map[bool]string{true: " restart", false: ""}[restart])
+	s.asked = append(s.asked, ws.ID+map[bool]string{true: " shared", false: ""}[len(s.proved) > 0 &&
+		strings.HasSuffix(s.proved[len(s.proved)-1], " shared")]+map[bool]string{true: " restart", false: ""}[restart])
 
 	return s.answer, s.err
 }
@@ -80,6 +96,8 @@ func TestAnOwnersStartIsAuthorisedAsATerminalIs(t *testing.T) {
 		"a body of the wrong type": {backend: backend(), as: "octocat", id: wsID(1), body: `{"restart":"yes"}`, want: http.StatusBadRequest},
 		"a body naming it twice":   {backend: backend(), as: "octocat", id: wsID(1), body: `{"restart":false,"restart":true}`, want: http.StatusBadRequest},
 		"a body of two values":     {backend: backend(), as: "octocat", id: wsID(1), body: `{} {}`, want: http.StatusBadRequest},
+		"a body of null":           {backend: backend(), as: "octocat", id: wsID(1), body: `null`, want: http.StatusBadRequest},
+		"a body of white space":    {backend: backend(), as: "octocat", id: wsID(1), body: " \n", want: http.StatusBadRequest},
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
@@ -132,6 +150,7 @@ func TestAnOwnersStartIsAnsweredAsItsBackendSays(t *testing.T) {
 		says string
 	}{
 		"refused":           {ws: &startingWorkspaces{fakeWorkspaces: backend(), err: conflict}, want: http.StatusConflict, says: "already under way"},
+		"its owner refused": {ws: &startingWorkspaces{fakeWorkspaces: backend(), proofErr: &api.Refusal{Status: http.StatusForbidden, Code: api.CodeForbidden, Message: "GitHub no longer lets"}}, want: http.StatusForbidden, says: "GitHub no longer lets"},
 		"could not tell":    {ws: &startingWorkspaces{fakeWorkspaces: backend(), err: context.DeadlineExceeded}, want: http.StatusServiceUnavailable},
 		"no agent's starts": {ws: backend(), want: http.StatusNotImplemented, says: "starts no workspace's agent"},
 	} {
@@ -152,4 +171,49 @@ func theOwner(t *testing.T) *webauth.Grant {
 	t.Helper()
 
 	return person(t, "")
+}
+
+// WHAT LET A PERSON IN IS READ AGAIN ONCE THE OWNER IS PROVED, and the guest is asked nothing where
+// it changed meanwhile: a collaborator's share revoked, or the workspace moved to another compute,
+// while GitHub was asked about the owner starts nothing.
+func TestAShareRevokedWhileTheOwnerIsProvedStartsNothing(t *testing.T) {
+	t.Parallel()
+
+	for name, change := range map[string]func(s *startingWorkspaces){
+		"the share revoked": func(s *startingWorkspaces) {
+			s.fakeWorkspaces.mu.Lock()
+			defer s.fakeWorkspaces.mu.Unlock()
+
+			s.sharing.shares[wsID(1)] = nil
+		},
+		"the workspace moved": func(s *startingWorkspaces) {
+			s.fakeWorkspaces.mu.Lock()
+			defer s.fakeWorkspaces.mu.Unlock()
+
+			row := s.rows[wsID(1)]
+			row.CurrentCompute = "c2"
+			s.rows[wsID(1)] = row
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			ws := &startingWorkspaces{fakeWorkspaces: sharedBackend(workspace.RoleCollaborator), answer: startRequest,
+				duringProof: change}
+
+			code, body := send(t, workspacesAPI(t, ws), hubot(t), http.MethodPost, "/api/v1/workspaces/{id}/agent/start",
+				"/api/v1/workspaces/"+wsID(1)+"/agent/start", "")
+			if code == http.StatusAccepted {
+				t.Fatalf("a start whose access changed while its owner was proved was accepted: %s", body)
+			}
+
+			ws.mu.Lock()
+			defer ws.mu.Unlock()
+
+			if len(ws.proved) != 1 || len(ws.asked) != 0 {
+				t.Fatalf("proved %v and asked %v, want the owner proved and the guest asked nothing", ws.proved,
+					ws.asked)
+			}
+		})
+	}
 }

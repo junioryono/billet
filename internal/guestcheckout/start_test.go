@@ -1,17 +1,22 @@
 package guestcheckout
 
 import (
+	"bufio"
 	"context"
 	"errors"
+	"io"
+	"net"
 	"reflect"
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
-// fakeStarter is a starter a test scripts: the admission it answers, what each Admit was asked,
-// and a start that waits until it is let go, saying when it began and how it ended.
+// fakeStarter is a starter a test scripts: the admission it answers, what each Admit was asked
+// and the bound it was given, a start that waits until it is let go, saying when it began and how
+// it ended, and whether its admission was abandoned.
 type fakeStarter struct {
 	why     string
 	request string
@@ -21,14 +26,18 @@ type fakeStarter struct {
 	began   chan struct{}
 	ended   chan error
 
-	mu       sync.Mutex
-	restarts []bool
-	deadline time.Time
+	mu            sync.Mutex
+	restarts      []bool
+	deadline      time.Time
+	admitDeadline time.Time
+	starts        int
+	abandoned     int
 }
 
 func (f *fakeStarter) Admit(ctx context.Context, restart bool) Admission {
 	f.mu.Lock()
 	f.restarts = append(f.restarts, restart)
+	f.admitDeadline, _ = ctx.Deadline()
 	f.mu.Unlock()
 
 	if f.why != "" {
@@ -44,12 +53,15 @@ func (f *fakeStarter) Admit(ctx context.Context, restart bool) Admission {
 		return Admission{Request: request}
 	}
 
-	return Admission{Request: request, Start: func(ctx context.Context) error {
-		if d, ok := ctx.Deadline(); ok {
-			f.mu.Lock()
-			f.deadline = d
-			f.mu.Unlock()
-		}
+	return Admission{Request: request, Abandon: func() {
+		f.mu.Lock()
+		f.abandoned++
+		f.mu.Unlock()
+	}, Start: func(ctx context.Context) error {
+		f.mu.Lock()
+		f.starts++
+		f.deadline, _ = ctx.Deadline()
+		f.mu.Unlock()
 
 		if f.began != nil {
 			f.began <- struct{}{}
@@ -80,10 +92,19 @@ func (f *fakeStarter) asked() []bool {
 	return append([]bool(nil), f.restarts...)
 }
 
+// counts is how many starts were carried out and abandoned.
+func (f *fakeStarter) counts() (int, int) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+
+	return f.starts, f.abandoned
+}
+
 // AN OWNER'S START IS ADMITTED OR REFUSED AS ITS STARTER JUDGES (#1462): admitted, it is answered
-// Accepted under the request it is recorded by; refused, Unsettled for its reason; a reason
-// outside the set, an admission with no start or no identity, and no starter at all are each
-// answered for, never Accepted.
+// Accepted under the request it is recorded by and carried out after; refused, Unsettled for its
+// reason; a reason outside the set, an admission with no start or no identity, and no starter at all
+// are each answered for, never Accepted, and nothing is carried out. Its admission is bounded by
+// what its asker waits for its answer.
 func TestAnOwnersStartIsAnsweredAsItsStarterJudges(t *testing.T) {
 	t.Parallel()
 
@@ -122,10 +143,15 @@ func TestAnOwnersStartIsAnsweredAsItsStarterJudges(t *testing.T) {
 				srv.Starter = tc.starter
 			}
 
-			conn, _ := serve(t, t.Context(), srv)
+			conn, done := serve(t, t.Context(), srv)
+			asked := time.Now()
 
 			if got := ask(t, conn, tc.request); !reflect.DeepEqual(got, tc.want) {
 				t.Fatalf("%s answered %+v, want %+v", tc.request, got, tc.want)
+			}
+
+			if err := <-done; err != nil {
+				t.Fatalf("the exchange ended %v", err)
 			}
 
 			srv.WaitStarts()
@@ -137,8 +163,56 @@ func TestAnOwnersStartIsAnsweredAsItsStarterJudges(t *testing.T) {
 			if got := tc.starter.asked(); len(got) != 1 || got[0] != tc.restart {
 				t.Fatalf("%s was admitted as restarts %v, want [%t]", tc.request, got, tc.restart)
 			}
+
+			// ITS ADMISSION WITHIN WHAT ITS ASKER WAITS FOR ITS ANSWER.
+			tc.starter.mu.Lock()
+			bound := tc.starter.admitDeadline
+			tc.starter.mu.Unlock()
+
+			if bound.IsZero() || bound.After(asked.Add(AnswerBound)) {
+				t.Fatalf("the admission was bounded at %v, want within AnswerBound of its asking", bound)
+			}
+
+			if starts, abandoned := tc.starter.counts(); starts != map[bool]int{true: 1, false: 0}[tc.want.State == Accepted] ||
+				abandoned != 0 {
+				t.Fatalf("%d starts carried out and %d abandoned, want one only where accepted", starts, abandoned)
+			}
 		})
 	}
+}
+
+// failingWriter is a connection whose every write fails, as one whose asker has gone does.
+type failingWriter struct{ io.Reader }
+
+func (failingWriter) Write([]byte) (int, error) { return 0, errors.New("the asker is gone") }
+
+// A START WHOSE ACCEPTANCE COULD NOT BE WRITTEN IS ABANDONED, NEVER CARRIED OUT, and lets go of the
+// one start at a time: its asker never heard it accepted.
+func TestAStartWhoseAnswerIsLostIsAbandoned(t *testing.T) {
+	t.Parallel()
+
+	starter := &fakeStarter{}
+	srv := &Server{Starter: starter}
+
+	if err := srv.Answer(t.Context(), failingWriter{strings.NewReader(RequestRestartAgent + "\n")}); err == nil {
+		t.Fatal("an answer that could not be written was not said")
+	}
+
+	srv.WaitStarts()
+
+	if starts, abandoned := starter.counts(); starts != 0 || abandoned != 1 {
+		t.Fatalf("%d starts carried out and %d abandoned, want none carried out and one abandoned", starts, abandoned)
+	}
+
+	next := &fakeStarter{}
+	srv.Starter = next
+
+	conn, _ := serve(t, t.Context(), srv)
+	if got := ask(t, conn, RequestStartAgent); got.State != Accepted {
+		t.Fatalf("a start after an abandoned one answered %+v, want accepted", got)
+	}
+
+	srv.WaitStarts()
 }
 
 // ONE START AT A TIME: a second owner's start while one is carried out is refused as starting,
@@ -174,8 +248,7 @@ func TestASecondOwnersStartIsRefusedWhileOneIsUnderWay(t *testing.T) {
 
 	srv.WaitStarts()
 
-	refusing := &fakeStarter{why: WhyRunning}
-	srv.Starter = refusing
+	srv.Starter = &fakeStarter{why: WhyRunning}
 
 	conn, _ = serve(t, t.Context(), srv)
 	if got := ask(t, conn, RequestStartAgent); got.Why != WhyRunning {
@@ -192,99 +265,202 @@ func TestASecondOwnersStartIsRefusedWhileOneIsUnderWay(t *testing.T) {
 	srv.WaitStarts()
 }
 
-// AN ADMITTED START OUTLIVES ITS CONNECTION, bounded by AgentStartBound and the service's own
-// life: the answer's connection ends at once, the start runs on, and the service's end ends it.
+// AN ADMITTED START OUTLIVES ITS CONNECTION, bounded by AgentStartBound and the service's own life:
+// the answer's connection ends at once, the start runs on, the server's WaitStarts waits for it,
+// and the service's end ends it.
 func TestAnAdmittedStartOutlivesItsConnectionWithinItsBound(t *testing.T) {
 	t.Parallel()
 
-	ctx, cancel := context.WithCancel(t.Context())
-	defer cancel()
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
 
-	starter := &fakeStarter{release: make(chan struct{}), began: make(chan struct{}, 1), ended: make(chan error, 1)}
-	srv := &Server{Checkout: &fakeCheckout{report: Report{State: Saved}}, Starter: starter}
+		starter := &fakeStarter{release: make(chan struct{}), began: make(chan struct{}, 1),
+			ended: make(chan error, 1)}
+		srv := &Server{Checkout: &fakeCheckout{report: Report{State: Saved}}, Starter: starter}
 
-	asked := time.Now()
+		asked := time.Now()
 
-	conn, done := serve(t, ctx, srv)
-	if got := ask(t, conn, RequestStartAgent); got.State != Accepted {
-		t.Fatalf("the start answered %+v, want accepted", got)
-	}
+		conn, done := serve(t, ctx, srv)
+		if got := ask(t, conn, RequestStartAgent); got.State != Accepted {
+			t.Fatalf("the start answered %+v, want accepted", got)
+		}
 
-	if err := <-done; err != nil {
-		t.Fatalf("the answer's exchange ended %v", err)
-	}
+		if err := <-done; err != nil {
+			t.Fatalf("the answer's exchange ended %v", err)
+		}
 
-	_ = conn.Close()
+		_ = conn.Close()
 
-	<-starter.began
+		<-starter.began
 
-	starter.mu.Lock()
-	deadline := starter.deadline
-	starter.mu.Unlock()
+		starter.mu.Lock()
+		deadline := starter.deadline
+		starter.mu.Unlock()
 
-	if deadline.Before(asked.Add(AgentStartBound)) || deadline.After(time.Now().Add(AgentStartBound)) {
-		t.Fatalf("the start's deadline is %v, want AgentStartBound from its admission", deadline)
-	}
+		if !deadline.Equal(asked.Add(AgentStartBound)) {
+			t.Fatalf("the start's deadline is %v, want AgentStartBound from its admission", deadline)
+		}
 
-	select {
-	case err := <-starter.ended:
-		t.Fatalf("the start ended (%v) with its connection, before the service did", err)
-	case <-time.After(50 * time.Millisecond):
-	}
+		waited := make(chan struct{})
 
-	cancel()
+		go func() {
+			srv.WaitStarts()
+			close(waited)
+		}()
 
-	if err := <-starter.ended; !errors.Is(err, context.Canceled) {
-		t.Fatalf("the service's end left its start %v, want it ended", err)
-	}
+		synctest.Wait()
 
-	srv.WaitStarts()
+		select {
+		case <-waited:
+			t.Fatal("WaitStarts returned while an admitted start ran")
+		case err := <-starter.ended:
+			t.Fatalf("the start ended (%v) with its connection, before the service did", err)
+		default:
+		}
+
+		cancel()
+
+		if err := <-starter.ended; !errors.Is(err, context.Canceled) {
+			t.Fatalf("the service's end left its start %v, want it ended", err)
+		}
+
+		<-waited
+	})
 }
 
-// A REFUSED REMOVAL'S START AGAIN WAITS FOR AN OWNER'S START UNDER WAY, never beside it, and an
-// owner's start is refused while a refused removal's runs.
-func TestAResumeAgentWaitsForAnOwnersStart(t *testing.T) {
-	t.Parallel()
+// agentHeld is an agent whose Start waits until it is let go.
+type agentHeld struct {
+	fakeAgent
 
-	starter := &fakeStarter{release: make(chan struct{}), began: make(chan struct{}, 1), ended: make(chan error, 1)}
-	agent := &fakeAgent{}
-	srv := &Server{Checkout: &fakeCheckout{report: Report{State: Saved}}, Starter: starter, Agent: agent}
+	began, release chan struct{}
+}
 
-	conn, _ := serve(t, t.Context(), srv)
-	if got := ask(t, conn, RequestStartAgent); got.State != Accepted {
-		t.Fatalf("the owner's start answered %+v, want accepted", got)
-	}
-
-	<-starter.began
-
-	resumed := make(chan Report, 1)
-
-	go func() {
-		conn, _ := serve(t, t.Context(), srv)
-		resumed <- ask(t, conn, RequestResumeAgent)
-	}()
+func (a *agentHeld) Start(ctx context.Context) error {
+	a.note("start")
+	close(a.began)
 
 	select {
-	case got := <-resumed:
-		t.Fatalf("resume-agent answered %+v while an owner's start ran", got)
-	case <-time.After(100 * time.Millisecond):
+	case <-a.release:
+	case <-ctx.Done():
+		return ctx.Err()
 	}
 
-	if got := agent.acts(); got != "" {
-		t.Fatalf("resume-agent asked the agent %q beside an owner's start", got)
-	}
+	return nil
+}
 
-	close(starter.release)
+// askOff asks request on conn from a goroutine, answering what it read or why it could not on its
+// channel: never a test's own failure off its goroutine.
+func askOff(conn net.Conn, request string) <-chan Report {
+	answered := make(chan Report, 1)
 
-	if got := <-resumed; got.State != Restarted {
-		t.Fatalf("resume-agent after the owner's start answered %+v, want restarted", got)
-	}
+	go func() {
+		if _, err := io.WriteString(conn, request+"\n"); err != nil {
+			answered <- Report{State: "write failed"}
 
-	srv.WaitStarts()
+			return
+		}
+
+		rep, err := ReadReport(bufio.NewReader(conn))
+		if err != nil {
+			rep = Report{State: "read failed"}
+		}
+
+		answered <- rep
+	}()
+
+	return answered
+}
+
+// A REFUSED REMOVAL'S START AGAIN AND AN OWNER'S ARE ONE AT A TIME, both ways: resume-agent waits
+// for an owner's start under way, never beside it, and an owner's start is refused as starting
+// while a refused removal's runs.
+func TestAResumeAgentAndAnOwnersStartAreOneAtATime(t *testing.T) {
+	t.Parallel()
+
+	t.Run("resume-agent waits for an owner's start", func(t *testing.T) {
+		t.Parallel()
+
+		synctest.Test(t, func(t *testing.T) {
+			starter := &fakeStarter{release: make(chan struct{}), began: make(chan struct{}, 1),
+				ended: make(chan error, 1)}
+			agent := &fakeAgent{}
+			srv := &Server{Checkout: &fakeCheckout{report: Report{State: Saved}}, Starter: starter, Agent: agent}
+
+			conn, _ := serve(t, t.Context(), srv)
+			if got := ask(t, conn, RequestStartAgent); got.State != Accepted {
+				t.Fatalf("the owner's start answered %+v, want accepted", got)
+			}
+
+			<-starter.began
+
+			conn, _ = serve(t, t.Context(), srv)
+			resumed := askOff(conn, RequestResumeAgent)
+
+			synctest.Wait()
+
+			select {
+			case got := <-resumed:
+				t.Fatalf("resume-agent answered %+v while an owner's start ran", got)
+			default:
+			}
+
+			if got := agent.acts(); got != "" {
+				t.Fatalf("resume-agent asked the agent %q beside an owner's start", got)
+			}
+
+			close(starter.release)
+
+			if got := <-resumed; got.State != Restarted {
+				t.Fatalf("resume-agent after the owner's start answered %+v, want restarted", got)
+			}
+
+			<-starter.ended
+			srv.WaitStarts()
+		})
+	})
+
+	t.Run("an owner's start is refused while resume-agent runs", func(t *testing.T) {
+		t.Parallel()
+
+		synctest.Test(t, func(t *testing.T) {
+			agent := &agentHeld{began: make(chan struct{}), release: make(chan struct{})}
+			starter := &fakeStarter{}
+			srv := &Server{Checkout: &fakeCheckout{report: Report{State: Saved}}, Starter: starter, Agent: agent}
+
+			conn, _ := serve(t, t.Context(), srv)
+			resumed := askOff(conn, RequestResumeAgent)
+
+			<-agent.began
+
+			conn, _ = serve(t, t.Context(), srv)
+			if got := ask(t, conn, RequestStartAgent); got.State != Unsettled || got.Why != WhyStarting {
+				t.Fatalf("an owner's start beside resume-agent answered %+v, want unsettled, starting", got)
+			}
+
+			if got := starter.asked(); len(got) != 0 {
+				t.Fatalf("an owner's start beside resume-agent was judged: %v", got)
+			}
+
+			close(agent.release)
+
+			if got := <-resumed; got.State != Restarted {
+				t.Fatalf("resume-agent answered %+v, want restarted", got)
+			}
+
+			// LET GO ONCE IT ENDED.
+			conn, _ = serve(t, t.Context(), srv)
+			if got := ask(t, conn, RequestStartAgent); got.State != Accepted {
+				t.Fatalf("an owner's start after resume-agent answered %+v, want accepted", got)
+			}
+
+			srv.WaitStarts()
+		})
+	})
 }
 
 // AN ACCEPTED ANSWER NAMES ITS START, AND ONLY IT DOES: a start's identity read back, and one
-// beside anything else, missing, or not 32 hexadecimal digits refused.
+// beside anything else, missing, named empty, or not 32 hexadecimal digits refused.
 func TestAnAcceptedAnswerIsHeldToItsShape(t *testing.T) {
 	t.Parallel()
 
@@ -312,8 +488,10 @@ func TestAnAcceptedAnswerIsHeldToItsShape(t *testing.T) {
 		}
 	}
 
-	if _, err := ReadReport(strings.NewReader(`{"state":"accepted","request":"` + request + `","Request":"x"}` +
-		"\n")); !errors.Is(err, ErrMalformed) {
-		t.Fatalf("an answer naming its request twice, in two cases, was read (%v)", err)
+	for _, raw := range []string{`{"state":"accepted","request":"` + request + `","Request":"x"}`,
+		`{"state":"saved","request":""}`} {
+		if _, err := ReadReport(strings.NewReader(raw + "\n")); !errors.Is(err, ErrMalformed) {
+			t.Fatalf("%s was read (%v)", raw, err)
+		}
 	}
 }

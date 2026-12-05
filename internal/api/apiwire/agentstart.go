@@ -2,50 +2,59 @@ package apiwire
 
 import (
 	"context"
+	"errors"
 	"time"
 )
 
+// settledStarts are the outcomes that end a start, its closed set but starting.
+var settledStarts = map[string]bool{AgentStartStarted: true, AgentStartEnded: true, AgentStartNotStarted: true,
+	AgentStartUnknown: true}
+
 // StartOutcomeOf is what became of the owner's start request as agent shows it, and whether it
-// is settled: only a read its guest answered naming that start says anything, and a start still
-// carried out is not settled.
+// is settled: only a read its guest answered naming that start says anything, and only an outcome
+// of the closed set but starting settles it.
 func StartOutcomeOf(agent *AgentState, request string) (string, bool) {
 	if agent == nil || agent.Read != AgentRead || request == "" || agent.StartRequest != request {
 		return "", false
 	}
 
-	return agent.StartOutcome, agent.StartOutcome != AgentStartStarting
+	return agent.StartOutcome, settledStarts[agent.StartOutcome]
 }
 
+// ErrStopFollowing is a show its follower may not go on asking (its person may no longer see the
+// workspace): the follow ends at once, saying nothing of what it saw before.
+var ErrStopFollowing = errors.New("apiwire: the workspace may no longer be shown")
+
 // FollowStart asks show, every every for at most forAtMost and within ctx, what a workspace's
-// agent shows, until it says what became of the start request: its outcome and the agent as last
-// shown. A show that fails, or the bound or ctx ending first, answers it starting, as nobody yet
-// said otherwise. The one follow every reader of a start (MCP, billet ws) makes.
-func FollowStart(ctx context.Context, request string, show func(context.Context) (*AgentState, bool),
+// agent shows, until it says what became of the start request: its outcome and the agent as
+// shown then. Until a show says so it is starting, and the agent is nil, so nothing a follower
+// was shown before is answered beside an outcome it did not settle: a show that fails is asked
+// again within the bound; one that fails with ErrStopFollowing ends the follow with that error.
+// The one follow every reader of a start (MCP, billet ws) makes.
+func FollowStart(ctx context.Context, request string, show func(context.Context) (*AgentState, error),
 	forAtMost, every time.Duration,
-) (string, *AgentState) {
+) (string, *AgentState, error) {
 	ctx, cancel := context.WithTimeout(ctx, forAtMost)
 	defer cancel()
 
 	tick := time.NewTicker(every)
 	defer tick.Stop()
 
-	var last *AgentState
-
 	for {
-		agent, ok := show(ctx)
-		if !ok {
-			return AgentStartStarting, last
-		}
+		agent, err := show(ctx)
 
-		last = agent
-
-		if outcome, settled := StartOutcomeOf(agent, request); settled {
-			return outcome, agent
+		switch {
+		case errors.Is(err, ErrStopFollowing):
+			return AgentStartStarting, nil, err
+		case err == nil:
+			if outcome, settled := StartOutcomeOf(agent, request); settled {
+				return outcome, agent, nil
+			}
 		}
 
 		select {
 		case <-ctx.Done():
-			return AgentStartStarting, last
+			return AgentStartStarting, nil, nil
 		case <-tick.C:
 		}
 	}

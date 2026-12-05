@@ -63,7 +63,25 @@ func (p *Provider) askCheckoutService(ctx context.Context, instance, request str
 		return nil, err
 	}
 
-	if _, err := io.WriteString(stream, request+"\n"); err != nil {
+	return writeRequest(ctx, stream, instance, request)
+}
+
+// writeRequest writes request on stream within ctx, and answers the stream once it is written: A
+// WRITE THAT BLOCKS IS ENDED WITH ITS ASKER'S CONTEXT, the stream closed under it, never left holding
+// the asker.
+func writeRequest(ctx context.Context, stream io.ReadWriteCloser, instance, request string) (io.ReadWriteCloser,
+	error,
+) {
+	stop := context.AfterFunc(ctx, func() { _ = stream.Close() })
+
+	_, err := io.WriteString(stream, request+"\n")
+
+	if !stop() {
+		return nil, errors.Join(fmt.Errorf("firecracker: ask %s's checkout service: %w", instance, context.Cause(ctx)),
+			stream.Close())
+	}
+
+	if err != nil {
 		return nil, errors.Join(fmt.Errorf("firecracker: ask %s's checkout service: %w", instance, err),
 			stream.Close())
 	}

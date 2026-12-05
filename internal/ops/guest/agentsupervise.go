@@ -300,6 +300,12 @@ func (s *agentSupervisor) load() bool {
 
 	s.restarts, s.loaded = r.Restarts, true
 
+	// A RECORD OF AN OWNER'S ATTEMPT IS ONE WRITTEN AFTER ITS COUNT WAS RESET (#1462), whichever
+	// supervisor wrote it: a successor never resets it again.
+	if ownersAttempt(s.lineage, r.Attempt, s.c.rootOnly) {
+		s.fresh = r.Attempt
+	}
+
 	switch r.Phase {
 	case phaseRestarting:
 		s.pending = &pendingRestart{attempt: r.Attempt, how: r.Exit, due: r.Due}
@@ -519,11 +525,22 @@ func (s *agentSupervisor) carry(ctx context.Context, attempt string) {
 
 	switch {
 	case attempt != p.attempt:
-		// ANOTHER ATTEMPT RUNS, under the count so far. One the reload began is up as far as its
-		// start said, so an end with nothing recorded (a start whose session never ran) is still
-		// judged.
+		// ANOTHER ATTEMPT RUNS, under the count so far, or from none where its owner's start began it
+		// (#1462). One the reload began is up as far as its start said, so an end with nothing
+		// recorded (a start whose session never ran) is still judged.
+		kept, owners := s.restarts, ownersAttempt(s.lineage, attempt, s.c.rootOnly)
+		if owners {
+			s.restarts = 0
+		}
+
 		if err := s.record(attempt, phaseRunning, "", time.Time{}); err != nil {
+			s.restarts = kept
+
 			return
+		}
+
+		if owners {
+			s.fresh = attempt
 		}
 
 		// UP AS FAR AS THIS KNOWS, whoever's it is, so an end with nothing recorded (a start whose

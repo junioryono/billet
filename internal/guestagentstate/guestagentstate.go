@@ -43,9 +43,9 @@ const ExchangeBound = 5 * time.Second
 
 // The bounds a line and the record are held to.
 const (
-	// maxLine bounds one line of the exchange's: an answer is a few short members, an owner's
-	// start's identity and outcome among them (#1462).
-	maxLine = 1024
+	// maxLine bounds one line of the exchange's: an answer is a few short members, the longest
+	// with an owner's start's identity and outcome among them (#1462) 209 bytes.
+	maxLine = 256
 	// maxRequest bounds a request's line.
 	maxRequest = 16
 	// MaxRecord bounds the hooks' record as it is read: a state, an event, a message of at
@@ -289,6 +289,11 @@ func decode(line []byte) (Answer, error) {
 		named["restarts"] && a.Restarts == 0 {
 		return Answer{}, fmt.Errorf("%w: an exit beside a session that did not end, or restarts of none",
 			ErrMalformed)
+	}
+
+	// AN OWNER'S START NAMED ONLY WHERE THERE IS ONE (#1462): named empty is none named.
+	if named["start_request"] && a.StartRequest == "" || named["start_outcome"] && a.StartOutcome == "" {
+		return Answer{}, fmt.Errorf("%w: an owner's start named empty", ErrMalformed)
 	}
 
 	return a, nil

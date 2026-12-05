@@ -60,10 +60,10 @@ func agentCmd(ctx context.Context, env cli.Env, args []string) error {
 		return err
 	}
 
-	// AN ANSWER FOR ANOTHER WORKSPACE, OR WITHOUT ITS START'S IDENTITY, is not this one's.
-	if started.Workspace != id || !startRequestRe.MatchString(started.Request) {
-		return fmt.Errorf("the control plane's answer to the start names %q; whether it was asked is not known",
-			started.Workspace)
+	// AN ANSWER FOR ANOTHER WORKSPACE, ANOTHER ASK, OR WITHOUT ITS START'S IDENTITY, is not this one's.
+	if started.Workspace != id || started.Restart != *restart || !startRequestRe.MatchString(started.Request) {
+		return fmt.Errorf("the control plane's answer to the start names %q (restart %t); whether it was asked "+
+			"is not known", started.Workspace, started.Restart)
 	}
 
 	if !*c.asJSON {
@@ -71,12 +71,14 @@ func agentCmd(ctx context.Context, env cli.Env, args []string) error {
 			map[bool]string{true: "restart", false: "start"}[*restart])
 	}
 
-	outcome, agent := apiwire.FollowStart(ctx, started.Request, func(ctx context.Context) (*apiwire.AgentState,
-		bool,
+	// A READ THAT FAILS IS ASKED AGAIN WITHIN THE BOUND, and nothing it saw before is said beside an
+	// outcome it did not settle.
+	outcome, agent, _ := apiwire.FollowStart(ctx, started.Request, func(ctx context.Context) (*apiwire.AgentState,
+		error,
 	) {
 		ws, err := cl.get(ctx, id)
 
-		return ws.Agent, err == nil
+		return ws.Agent, err
 	}, *timeout, agentFollowEvery)
 
 	return startEnded(env.Stdout, id, started, outcome, agent, *c.asJSON)
@@ -110,8 +112,10 @@ func startEnded(out io.Writer, id string, started apiwire.StartAgentResponse, ou
 	case apiwire.AgentStartStarted:
 		return nil
 	case apiwire.AgentStartStarting:
-		return fmt.Errorf("workspace %s's agent is still being started; `billet ws show %s` says what becomes of it",
-			id, id)
+		return fmt.Errorf("whether workspace %s's agent started was not said in time; `billet ws show %s` says "+
+			"what becomes of it", id, id)
+	case apiwire.AgentStartUnknown:
+		return fmt.Errorf("whether workspace %s's agent started could not be told", id)
 	default:
 		return fmt.Errorf("workspace %s's agent was not started: %s", id, startWords(outcome))
 	}
@@ -130,7 +134,7 @@ func startWords(outcome string) string {
 	case apiwire.AgentStartUnknown:
 		return "Its guest could not tell whether its agent started."
 	case apiwire.AgentStartStarting:
-		return "Its agent is still being started."
+		return "Nothing was said of what became of the start in time; it may still be under way."
 	default:
 		return "Its guest says the start " + fmt.Sprintf("%q", outcome) + "."
 	}

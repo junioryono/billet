@@ -55,8 +55,11 @@ func TestAnAgentStartStreamReachesOnlyAWorkspaceHere(t *testing.T) {
 		compute   string
 		noStarter bool
 		openErr   error
+		ledgerErr error
 		want      string
 	}{
+		"a ledger that cannot say": {kind: nodeapi.StreamWorkspaceAgentStart, compute: compute,
+			ledgerErr: errors.New("the ledger did not answer"), want: nodeapi.StreamUnavailable},
 		"a start":            {kind: nodeapi.StreamWorkspaceAgentStart, compute: compute},
 		"a restart":          {kind: nodeapi.StreamWorkspaceAgentRestart, compute: compute},
 		"a golden build":     {kind: nodeapi.StreamWorkspaceAgentStart, compute: golden, want: nodeapi.StreamNotFound},
@@ -85,7 +88,7 @@ func TestAnAgentStartStreamReachesOnlyAWorkspaceHere(t *testing.T) {
 			a, host := newAllocatorWithHost(t)
 			r := New(workspaceLedger{Allocator: a, open: map[string]workspace.Kind{
 				compute: workspace.KindWorkspace, golden: workspace.KindGoldenBuild,
-			}}, host, &fakeJIT{setID: 7}, p, nil)
+			}, err: tc.ledgerErr}, host, &fakeJIT{setID: 7}, p, nil)
 
 			stream, err := r.OpenStream(t.Context(), nodeapi.StreamOpen{Kind: tc.kind, Compute: tc.compute})
 
@@ -118,7 +121,7 @@ func TestAnAgentStartStreamReachesOnlyAWorkspaceHere(t *testing.T) {
 				t.Fatalf("the refusal quotes the backend: %v", err)
 			}
 
-			if (tc.compute == golden || tc.compute == "../x") && len(sp.opened) != 0 {
+			if (tc.compute == golden || tc.compute == "../x" || tc.ledgerErr != nil) && len(sp.opened) != 0 {
 				t.Fatalf("a compute that is no workspace here was asked: %v", sp.opened)
 			}
 		})

@@ -51,6 +51,9 @@ type agentAsk struct {
 	done     chan struct{}
 	state    api.AgentState
 	deadline time.Time
+	// stale is a read begun before its compute was forgotten (#1462): what it finds is what the agent
+	// did before a start its guest accepted, which is nobody's to keep, and no reader joins it.
+	stale bool
 }
 
 const (
@@ -124,6 +127,13 @@ func (r *agentReader) read(ctx context.Context, ws workspace.Workspace) api.Agen
 	}
 
 	ask, under := r.asking[compute]
+	if under && ask.stale {
+		// A READ FROM BEFORE A START ITS GUEST ACCEPTED answers nobody: asked again once it ends.
+		r.mu.Unlock()
+
+		return unknownAgent(apiwire.AgentWhyBusy)
+	}
+
 	if !under {
 		// AS MANY COMPUTES ASKED AT ONCE AS THE BOUND, and a reader past it is answered at
 		// once: each read holds a relay stream and a goroutine until its own bound.
@@ -161,13 +171,17 @@ func (r *agentReader) read(ctx context.Context, ws workspace.Workspace) api.Agen
 }
 
 // forget drops compute's answer kept, so its next read asks its guest (#1462): a start its guest
-// has just accepted is never shown as what the agent did before it. A read under way keeps its
-// own answer for its readers.
+// has just accepted is never shown as what the agent did before it. A read under way answers its
+// own readers, and keeps nothing for anyone after.
 func (r *agentReader) forget(compute string) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 
 	delete(r.answered, compute)
+
+	if ask, under := r.asking[compute]; under {
+		ask.stale = true
+	}
 }
 
 // ask reads compute's agent once, by its deadline, records the answer for its readers, and
@@ -197,7 +211,10 @@ func (r *agentReader) ask(ctx context.Context, compute string, ask *agentAsk) {
 	}
 
 	ask.state = state
-	r.keep(compute, state, observed)
+
+	if !ask.stale {
+		r.keep(compute, state, observed)
+	}
 
 	close(ask.done)
 }

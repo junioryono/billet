@@ -124,6 +124,7 @@ type fakeEdge struct {
 	// started is the last agent's start's body as the edge read it, startAnswer what it answers
 	// (#1462); readAgent, when set, is the agent a read shows.
 	started     apiwire.StartAgentRequest
+	startedFor  string
 	startAnswer apiwire.StartAgentResponse
 	readAgent   *apiwire.AgentState
 }
@@ -288,7 +289,7 @@ func newFakeEdge(t *testing.T) *fakeEdge {
 			return
 		}
 		e.mu.Lock()
-		e.started = body
+		e.started, e.startedFor = body, r.PathValue("id")
 		answer := e.startAnswer
 		e.mu.Unlock()
 		writeJSON(w, http.StatusAccepted, answer)

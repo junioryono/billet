@@ -5,6 +5,7 @@ import (
 	"context"
 	"io"
 	"net/http"
+	"time"
 
 	"github.com/junioryono/billet/internal/api/apiwire"
 	"github.com/junioryono/billet/internal/webauth"
@@ -26,20 +27,30 @@ type (
 )
 
 // AgentStarter is a backend that asks a running workspace's guest for its owner's start of its
-// agent: the owner proved again by GitHub's ids first (shared says a collaborator asked, who is
-// told it is the owner GitHub refused), then the guest asked, once. It answers the identity the
-// guest accepted the start under, or a *Refusal it worded, or anything else, which is
-// could-not-tell. A backend without it starts no agent.
+// agent: ProveAgentStart proves the owner again by GitHub's ids (shared says a collaborator asked,
+// who is told it is the owner GitHub refused), and StartAgent asks the guest, once, answering the
+// identity it accepted the start under. Each error is a *Refusal it worded, or anything else,
+// which is could-not-tell. A backend without it starts no agent.
 type AgentStarter interface {
-	StartAgent(ctx context.Context, ws workspace.Workspace, shared, restart bool) (string, error)
+	ProveAgentStart(ctx context.Context, ws workspace.Workspace, shared bool) error
+	StartAgent(ctx context.Context, ws workspace.Workspace, restart bool) (string, error)
 }
+
+// refuseAccessMoved is a start whose caller's access, or whose workspace's compute, changed while
+// its owner was proved again: asked again, it is judged afresh.
+var refuseAccessMoved = &Refusal{http.StatusConflict, CodeConflict,
+	"the workspace, or your access to it, changed while its agent's start was asked; try again"}
 
 // refuseNoAgentStart is a control plane whose backend starts no agent.
 var refuseNoAgentStart = &Refusal{http.StatusNotImplemented, CodeNotOffered,
 	"this control plane starts no workspace's agent"}
 
 // StartAgent asks for the start of the agent of workspace id for the grant's person, as a
-// terminal's open is authorised: their own, or one shared with them as a collaborator, running.
+// terminal's open is authorised: their own, or one shared with them as a collaborator, running,
+// and its owner proved again. WHAT LET THE PERSON IN IS READ AGAIN ONCE THE OWNER IS PROVED, and
+// the guest is asked only while it is what it was (the person's basis and share, the workspace's
+// compute) and the request and its grant still hold: a share revoked, or a workspace moved, while
+// GitHub was asked starts nothing.
 func (o *WorkspaceOps) StartAgent(ctx context.Context, g *webauth.Grant, id string, restart bool,
 ) (StartAgentResponse, *Refusal) {
 	a, refused := o.Attachable(ctx, g, id)
@@ -52,7 +63,25 @@ func (o *WorkspaceOps) StartAgent(ctx context.Context, g *webauth.Grant, id stri
 		return StartAgentResponse{}, refuseNoAgentStart
 	}
 
-	request, err := starter.StartAgent(ctx, a.Workspace, !a.Owner(), restart)
+	if err := starter.ProveAgentStart(ctx, a.Workspace, !a.Owner()); err != nil {
+		return StartAgentResponse{}, asRefusal(err)
+	}
+
+	again, refused := o.attachable(ctx, g, id, proveCached)
+	if refused != nil {
+		return StartAgentResponse{}, refused
+	}
+
+	if again.Basis != a.Basis || again.Via != a.Via || again.Version != a.Version ||
+		again.Workspace.CurrentCompute != a.Workspace.CurrentCompute {
+		return StartAgentResponse{}, refuseAccessMoved
+	}
+
+	if !stillAuthorised(ctx, g, time.Now()) {
+		return StartAgentResponse{}, afterRead(ctx, g, time.Now())
+	}
+
+	request, err := starter.StartAgent(ctx, again.Workspace, restart)
 	if err != nil {
 		return StartAgentResponse{}, asRefusal(err)
 	}
@@ -60,8 +89,8 @@ func (o *WorkspaceOps) StartAgent(ctx context.Context, g *webauth.Grant, id stri
 	return StartAgentResponse{Workspace: a.Workspace.ID, Restart: restart, Request: request}, nil
 }
 
-// startAgent is the route's handler: a body is optional, and one given is read as strictly as
-// every other route's.
+// startAgent is the route's handler: a body is optional, none at all being a start, and one given is
+// one JSON object, read as strictly as every other route's, never null.
 func (a *API) startAgent(w http.ResponseWriter, r *http.Request, g *webauth.Grant) {
 	body, err := io.ReadAll(r.Body)
 	if err != nil {
@@ -72,7 +101,14 @@ func (a *API) startAgent(w http.ResponseWriter, r *http.Request, g *webauth.Gran
 
 	var req StartAgentRequest
 
-	if len(bytes.TrimSpace(body)) > 0 {
+	if len(body) > 0 {
+		if bytes.Equal(bytes.TrimSpace(body), []byte("null")) {
+			a.writeRefusal(w, &Refusal{http.StatusBadRequest, CodeBadRequest,
+				"the body is one JSON object, or none at all"})
+
+			return
+		}
+
 		r.Body = io.NopCloser(bytes.NewReader(body))
 
 		if refused := readBody(r, &req); refused != nil {

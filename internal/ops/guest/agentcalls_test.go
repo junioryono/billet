@@ -113,11 +113,40 @@ func TestAnOwnersStartUsesItsCheckedPieces(t *testing.T) {
 	// as another account.
 	session := bodyOf(t, "agentowner.go", "func endSession(")
 
-	kill, await := strings.Index(session, `"kill-server"`), strings.Index(session,
+	kill, await := strings.Index(session, `"kill-session", "-t", "="+agentSession`), strings.Index(session,
 		"awaitAgentExit(ctx, c.state, attempt, agentStopWait); err != nil {")
 	if kill < 0 || await < 0 || kill > await || !strings.Contains(session, "account.credential()") ||
-		!strings.Contains(session, "return fmt.Errorf(\"the agent its owner restarts was not proved ended") {
-		t.Errorf("endSession does not end the session as the account and then wait for its agent's end:\n%s", session)
+		!strings.Contains(session, "return fmt.Errorf(\"the agent its owner restarts was not proved ended") ||
+		strings.Contains(session, "kill-server") || strings.Index(session, "agentRunning(") < kill {
+		t.Errorf("endSession does not end the agent's own session as the account and then wait for its agent's "+
+			"end:\n%s", session)
+	}
+
+	// AN OWNER'S TICKET IS GIVEN THE RESTART'S WAIT IN ITS BOUND.
+	if !strings.Contains(start, "if early.Owner {\n\t\tbound += agentStopWait") {
+		t.Error("agentStart does not give an owner's ticket the restart's wait in its bound")
+	}
+
+	// WHAT BEGAN AN ATTEMPT IS NAMED BEFORE THE ATTEMPT IS RECORDED.
+	begin := bodyOf(t, "agent.go", "func beginAttempt(")
+	if named, recorded := strings.Index(begin, "writeRootRecord(c.lineage, agentLineage{"),
+		strings.Index(begin, "(durablefile.Installer{}).Install(filepath.Dir(c.attempt)"); named < 0 || recorded < 0 ||
+		named > recorded {
+		t.Errorf("beginAttempt does not name what began an attempt before it records the attempt:\n%s", begin)
+	}
+
+	// THE OWNER'S START IS READ BEFORE THE SESSION IT IS ANSWERED BESIDE.
+	answer := bodyOf(t, "agent.go", "func agentAnswer(")
+	if read, session := strings.Index(answer, "ownerStartOf(c.ownerStart"), strings.Index(answer,
+		"c.answerOnce()"); read < 0 || session < 0 || read > session {
+		t.Errorf("agentAnswer does not read the owner's start before the session:\n%s", answer)
+	}
+
+	// THE START AND THE SUPERVISOR NAME AND READ WHAT BEGAN AN ATTEMPT WHERE THE STARTER LOOKS.
+	for file, decl := range map[string]string{"agent.go": "func agentStart(", "agentsupervise.go": "func agentSupervise("} {
+		if body := bodyOf(t, file, decl); !strings.Contains(body, `"lineage", defaultAgentLineage,`) {
+			t.Errorf("%s does not name what began an attempt at defaultAgentLineage:\n%s", decl, body)
+		}
 	}
 
 	serve := bodyOf(t, "checkout.go", "func checkoutServe(")
@@ -128,7 +157,9 @@ func TestAnOwnersStartUsesItsCheckedPieces(t *testing.T) {
 
 	owner := bodyOf(t, "agentowner.go", "func newAgentOwner(")
 	for _, piece := range []string{"settle: newAgentSettle(systemctl, unit)", "isCgroup2: isCgroup2",
-		"readEvents: readCgroupEvents", "rootOnly: rootOnly}", "startUnit: u.start", "now: time.Now"} {
+		"readEvents: readCgroupEvents", "rootOnly: rootOnly}", "startUnit: u.start", "now: time.Now",
+		"cgroup: filepath.Join(filepath.Dir(defaultAgentCgroup), unit)", "request: defaultAgentRequest",
+		"marker: guestcheckout.SettledMarker", "record: defaultAgentOwnerStart", "lineage: defaultAgentLineage"} {
 		if !strings.Contains(owner, piece) {
 			t.Errorf("newAgentOwner does not judge with %q:\n%s", piece, owner)
 		}

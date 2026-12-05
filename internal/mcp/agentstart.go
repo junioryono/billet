@@ -2,6 +2,7 @@ package mcp
 
 import (
 	"context"
+	"net/http"
 	"time"
 
 	sdk "github.com/modelcontextprotocol/go-sdk/mcp"
@@ -29,13 +30,15 @@ type StartAgentResult struct {
 	Agent   *apiwire.AgentState `json:"agent,omitempty"`
 }
 
-// How long, and how often, the tool follows a start: a start takes up to two minutes in its
-// guest, longer than a tool call is waited on, so the bound is a minute and past it the caller
-// reads the rest from get_workspace.
-const (
-	startFollowFor   = time.Minute
-	startFollowEvery = 2 * time.Second
-)
+// StartFollowFor is how long the tool follows a start: a start takes up to two minutes in its
+// guest, longer than a tool call's answer may take to be written (the edge's write timeout, a
+// minute, counted from the call's start, its proof and its ask among it), so the bound is half a
+// minute and past it the caller reads the rest from get_workspace. internal/app holds it, with
+// the ask's own bound, within the edge's write timeout.
+const StartFollowFor = 30 * time.Second
+
+// startFollowEvery is how often the tool reads the workspace while it follows a start.
+const startFollowEvery = 2 * time.Second
 
 // startAgentTool is the tool.
 func startAgentTool(ops *api.WorkspaceOps) tool {
@@ -45,8 +48,10 @@ func startAgentTool(ops *api.WorkspaceOps) tool {
 		"running one's session is ended first (a hung agent's among them), though what it left running in the " +
 		"background goes on. Refused while a start is under way, while its guest is starting it again after a " +
 		"crash, or while it is settled for its VM's stop. Its guest carries the start out after it accepts it; " +
-		"this follows it for up to a minute and says what became of it, and get_workspace's agent shows the rest.",
-		Annotations: &sdk.ToolAnnotations{Title: "Start a workspace's agent", DestructiveHint: boolPtr(false),
+		"this follows it for up to half a minute and says what became of it, and get_workspace's agent shows the " +
+		"rest.",
+		// A RESTART ENDS A RUNNING SESSION: one tool, said to be destructive for it.
+		Annotations: &sdk.ToolAnnotations{Title: "Start a workspace's agent", DestructiveHint: boolPtr(true),
 			OpenWorldHint: boolPtr(false)}},
 		func(ctx context.Context, g *webauth.Grant, in startAgentArgs) (StartAgentResult, *api.Refusal) {
 			started, refused := ops.StartAgent(ctx, g, in.ID, in.Restart)
@@ -54,12 +59,29 @@ func startAgentTool(ops *api.WorkspaceOps) tool {
 				return StartAgentResult{}, refused
 			}
 
-			outcome, agent := apiwire.FollowStart(ctx, started.Request,
-				func(ctx context.Context) (*apiwire.AgentState, bool) {
+			// A SHOW REFUSED AS THE PERSON'S NO LONGER, OR NOT AUTHENTICATED, ends the follow and answers
+			// that refusal, nothing it saw before; any other is asked again within the bound.
+			var stopped *api.Refusal
+
+			outcome, agent, err := apiwire.FollowStart(ctx, started.Request,
+				func(ctx context.Context) (*apiwire.AgentState, error) {
 					shown, refused := ops.Get(ctx, g, in.ID)
 
-					return shown.Agent, refused == nil
-				}, startFollowFor, startFollowEvery)
+					switch {
+					case refused == nil:
+						return shown.Agent, nil
+					case refused.Status == http.StatusNotFound || refused.Status == http.StatusForbidden ||
+						refused.Status == http.StatusUnauthorized:
+						stopped = refused
+
+						return nil, apiwire.ErrStopFollowing
+					default:
+						return nil, refused
+					}
+				}, StartFollowFor, startFollowEvery)
+			if err != nil && stopped != nil {
+				return StartAgentResult{}, stopped
+			}
 
 			return StartAgentResult{StartAgentResponse: started, Outcome: outcome, Agent: agent}, nil
 		})

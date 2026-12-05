@@ -295,9 +295,6 @@ func (r *Runner) releaseStoppedHome(ctx context.Context, cmd nodeapi.WorkspaceCo
 	return nil
 }
 
-// openWorkspaceCheckout asks a workspace's guest what its checkout holds, only for a
-// compute the ledger charges to this node as a workspace, and answers the stream the
-// guest's answer comes on, which this process never reads.
 // openWorkspaceAgentStart asks a workspace's guest for its owner's start of its coding agent
 // (#1462), a restart for StreamWorkspaceAgentRestart, only for a compute the ledger charges to
 // this node as a workspace: the provider writes the one request the kind names, once, and the
@@ -347,6 +344,9 @@ func (r *Runner) openWorkspaceAgentStart(ctx context.Context, open nodeapi.Strea
 	}
 }
 
+// openWorkspaceCheckout asks a workspace's guest what its checkout holds, only for a
+// compute the ledger charges to this node as a workspace, and answers the stream the
+// guest's answer comes on, which this process never reads.
 func (r *Runner) openWorkspaceCheckout(ctx context.Context, open nodeapi.StreamOpen) (io.ReadWriteCloser, error) {
 	instance, err := instanceOf(open.Compute)
 	if err != nil {

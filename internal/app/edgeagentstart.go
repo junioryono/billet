@@ -61,6 +61,9 @@ var (
 		Message: "the workspace is not running"}
 	refuseAgentUnreached = &api.Refusal{Status: http.StatusServiceUnavailable, Code: api.CodeUnavailable,
 		Message: "the workspace's node or guest could not be reached just now; try again"}
+	refuseAgentNoService = &api.Refusal{Status: http.StatusServiceUnavailable, Code: api.CodeUnavailable,
+		Message: "the workspace's guest serves no checkout service just now: it is still starting, or its golden " +
+			"predates the service and is rebuilt"}
 
 	refuseAgentNoProof = &api.Refusal{Status: http.StatusNotImplemented, Code: api.CodeNotOffered,
 		Message: "this control plane cannot prove a workspace's owner, so it starts no agent"}
@@ -151,6 +154,8 @@ func agentStartStreamRefusal(err error) *api.Refusal {
 		return refuseAgentNodeTooOld
 	case errors.Is(err, nodeplane.ErrStreamNotFound):
 		return refuseAgentNotRunning
+	case errors.Is(err, nodeplane.ErrStreamNoListener):
+		return refuseAgentNoService
 	default:
 		return refuseAgentUnreached
 	}
@@ -158,23 +163,32 @@ func agentStartStreamRefusal(err error) *api.Refusal {
 
 var _ api.AgentStarter = (*edgeWorkspaces)(nil)
 
-// StartAgent asks for the start of ws's agent once its owner is proved again by GitHub's ids,
-// as a terminal's open is: an agent reaches what the owner's credentials reach.
-func (e *edgeWorkspaces) StartAgent(ctx context.Context, ws workspace.Workspace, shared, restart bool,
-) (string, error) {
-	return e.startAgentProved(ctx, e.req, ws, shared, restart)
+// ProveAgentStart proves ws's owner again by GitHub's ids before its agent is started, as a
+// terminal's open does: an agent reaches what the owner's credentials reach. A control plane that
+// reaches no agent says so first, asking GitHub nothing.
+func (e *edgeWorkspaces) ProveAgentStart(ctx context.Context, ws workspace.Workspace, shared bool) error {
+	return e.proveAgentStart(ctx, e.req, ws, shared)
 }
 
-// startAgentProved is StartAgent, its owner proved by prover.
-func (e *edgeWorkspaces) startAgentProved(ctx context.Context, prover ownerProver, ws workspace.Workspace, shared,
-	restart bool,
-) (string, error) {
+// proveAgentStart is ProveAgentStart, its owner proved by prover.
+func (e *edgeWorkspaces) proveAgentStart(ctx context.Context, prover ownerProver, ws workspace.Workspace,
+	shared bool,
+) error {
 	if e.agentStart == nil {
-		return "", refuseAgentNoWire
+		return refuseAgentNoWire
 	}
 
 	if refused := proveOwner(ctx, prover, ws, shared, "start the agent of", agentStartOwnerRefusals); refused != nil {
-		return "", refused
+		return refused
+	}
+
+	return nil
+}
+
+// StartAgent asks ws's guest for its owner's start of its agent, its owner proved already.
+func (e *edgeWorkspaces) StartAgent(ctx context.Context, ws workspace.Workspace, restart bool) (string, error) {
+	if e.agentStart == nil {
+		return "", refuseAgentNoWire
 	}
 
 	return e.agentStart(ctx, ws, restart)

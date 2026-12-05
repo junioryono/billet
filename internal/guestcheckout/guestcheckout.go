@@ -425,9 +425,11 @@ func exactMembers(line []byte) bool {
 
 		seen[key] = true
 
-		// NO null: it decodes as the member's zero, which would read as a known zero.
+		// NO null: it decodes as the member's zero, which would read as a known zero. NOR A START'S
+		// IDENTITY NAMED EMPTY (#1462), which would read as none named.
 		var value json.RawMessage
-		if err := dec.Decode(&value); err != nil || bytes.Equal(bytes.TrimSpace(value), []byte("null")) {
+		if err := dec.Decode(&value); err != nil || bytes.Equal(bytes.TrimSpace(value), []byte("null")) ||
+			key == "request" && bytes.Equal(bytes.TrimSpace(value), []byte(`""`)) {
 			return false
 		}
 	}
@@ -711,7 +713,16 @@ func (s *Server) Answer(ctx context.Context, stream io.ReadWriter) error {
 	case RequestResumeAgent:
 		return s.write(stream, d, s.resumeAgent(ctx))
 	case RequestStartAgent, RequestRestartAgent:
-		return s.write(stream, d, s.startAgent(ctx, string(line) == RequestRestartAgent))
+		// CARRIED OUT ONLY ONCE ITS ACCEPTANCE IS WRITTEN: a start whose asker never heard it is
+		// abandoned (#1462).
+		rep, launch := s.startAgent(ctx, string(line) == RequestRestartAgent)
+		err := s.write(stream, d, rep)
+
+		if launch != nil {
+			launch(err == nil)
+		}
+
+		return err
 	default:
 		return s.write(stream, d, unread(WhyRequest))
 	}

@@ -62,8 +62,10 @@ type Route struct {
 	Withheld []string
 	// Status is the success's status, 200 when zero.
 	Status int
-	// Request, when set, is a value of the type the route's JSON body is.
-	Request any
+	// Request, when set, is a value of the type the route's JSON body is, and RequestOptional says
+	// the route also takes none at all.
+	Request         any
+	RequestOptional bool
 	// ApplicationKey says the route is an application's, reached only with its key:
 	// a person's session or token is refused there, so the document offers only the
 	// applicationKey scheme.
@@ -127,7 +129,7 @@ func baseRoutes() []Route {
 				"a collaborator, again on its conversation; with restart, end a running one's session first. Its " +
 				"guest carries it out after this answer, and the workspace's agent shows what became of it",
 			Response: StartAgentResponse{}, PathParameter: "id", Status: http.StatusAccepted,
-			Request: StartAgentRequest{}, Refusals: []int{http.StatusBadRequest, http.StatusForbidden,
+			Request: StartAgentRequest{}, RequestOptional: true, Refusals: []int{http.StatusBadRequest, http.StatusForbidden,
 				http.StatusNotFound, http.StatusConflict, http.StatusNotImplemented, http.StatusTooManyRequests,
 				http.StatusServiceUnavailable}},
 		{Method: http.MethodPut, Pattern: "/api/v1/workspaces/{id}/shares", OperationID: "shareWorkspace",

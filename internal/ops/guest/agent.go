@@ -120,8 +120,8 @@ type agentStartConfig struct {
 	prompt, permissionMode, promptFile, billet string
 	// owner is a start its workspace's owner asked (#1462), each of whose attempts is named in
 	// lineage, root's, before it is recorded, so the supervisor takes it up as a new lineage.
-	owner   bool
-	lineage string
+	owner                 bool
+	lineage, ownerRequest string
 }
 
 // defaultAgentPrompt is where a start leaves its scheduled run's prompt, root's, for the
@@ -548,8 +548,9 @@ func agentStart(ctx context.Context, env cli.Env, args []string) error {
 	}
 
 	// AN OWNER'S RESTART WAITS FOR THE SESSION IT ENDS (#1462), the agent's own escalation and all,
-	// beside its start's bound.
-	if early.Owner && early.Stop {
+	// beside its start's bound: given to any owner's ticket, which the one read under the lock may
+	// turn out to be.
+	if early.Owner {
 		bound += agentStopWait
 	}
 
@@ -574,12 +575,19 @@ func agentStart(ctx context.Context, env cli.Env, args []string) error {
 		if c, ticket, err = restartOf(c, *restart, startRoots); err != nil {
 			return err
 		}
-	} else if owned, taken, ok := ownersStart(c, ownerTicket, startRoots); ok {
+	} else {
 		// THE UNIT'S START AN OWNER ASKED (#1462), of a unit that was not running: taken up as the
 		// owner's ticket says, a resume of its conversation, only while the attempt it names is the
-		// one recorded. Any other ticket is a reload's alone, and a spent one names an attempt no
-		// longer recorded.
-		c, ticket = owned, taken
+		// one recorded. Any other ticket is a reload's alone, a spent one names an attempt no longer
+		// recorded, and one that cannot be read starts nothing.
+		owned, taken, ok, err := ownersStart(c, ownerTicket, startRoots)
+		if err != nil {
+			return fmt.Errorf("billet guest agent start: %w", err)
+		}
+
+		if ok {
+			c, ticket = owned, taken
+		}
 	}
 
 	// NOT WHILE ITS HOME IS SETTLED FOR A STOP (#1316): a start queued at boot that runs after
@@ -589,7 +597,9 @@ func agentStart(ctx context.Context, env cli.Env, args []string) error {
 	// marker's lock, AND UNDER THE START'S OWN (#1463): a settle that reads the agent's attempt
 	// while this start holds its lock takes the agent as starting, so no attempt this start
 	// records is ever one a settle took for ended.
-	until, held, err := guestcheckout.HoldStart(settledMarker, time.Now, *restart == "")
+	// ONLY A START QUEUED AT THE GUEST'S BOOT OWES WHAT IT IS HELD BACK FROM: an owner's start held
+	// back is answered not started, and an idle settle's marker is never made to owe it.
+	until, held, err := guestcheckout.HoldStart(settledMarker, time.Now, *restart == "" && !ticket.Owner)
 	if err != nil {
 		return fmt.Errorf("billet guest agent start: whether the home was settled for a stop: %w", err)
 	}
@@ -597,10 +607,13 @@ func agentStart(ctx context.Context, env cli.Env, args []string) error {
 	switch {
 	case held && *restart != "":
 		// A RESTART IS HELD BACK WITHOUT A WORD TO THE MARKER, and answers its asker's request
-		// beside it, so its asker asks again once the settle lets go.
+		// beside it, so its asker asks again once the settle lets go. An owner's asks nothing again,
+		// and its answer would only take the place of another asker's.
 		ticket.Held = true
-		if err := writeRootRecord(heldPath(*restart), ticket); err != nil {
-			return fmt.Errorf("billet guest agent start: answer that a settle held the restart back: %w", err)
+		if !ticket.Owner {
+			if err := writeRootRecord(heldPath(*restart), ticket); err != nil {
+				return fmt.Errorf("billet guest agent start: answer that a settle held the restart back: %w", err)
+			}
 		}
 
 		return fmt.Errorf("billet guest agent start: this workspace's home was settled for its VM's stop, so its "+
@@ -857,13 +870,16 @@ func beginAttempt(ctx context.Context, c agentStartConfig, warn io.Writer) (agen
 
 	a := agentAttempt{id: fmt.Sprintf("%x", raw), conversation: c.conversation}
 
-	// AN OWNER'S ATTEMPT IS NAMED BEFORE IT IS RECORDED (#1462), so the supervisor never sees it
-	// without knowing it began a new lineage. A name that cannot be written costs the agent
-	// nothing: its supervisor counts on, as for a start by hand.
-	if c.owner {
-		if err := writeRootRecord(c.lineage, agentLineage{Attempt: a.id, Owner: true}); err != nil {
-			_, _ = fmt.Fprintf(warn, "the owner's attempt was not named for the agent's supervisor, which "+
-				"counts its restarts on: %v\n", err)
+	// WHAT BEGAN THE ATTEMPT IS NAMED BEFORE IT IS RECORDED (#1462): an owner's start, by its
+	// request, so the supervisor never sees its attempt without knowing it began a new lineage and
+	// its start knows the attempt its own; and whether it begins its conversation with a scheduled
+	// run's prompt, the one attempt that may have been asked it. A name that cannot be written costs
+	// the agent nothing but those: its supervisor counts on, its owner's start is told nothing, and
+	// no later start takes its prompt as never asked.
+	if c.lineage != "" {
+		if err := writeRootRecord(c.lineage, agentLineage{Attempt: a.id, Owner: c.owner, Request: c.ownerRequest,
+			Prompt: c.prompt != "" && !c.resume}); err != nil {
+			_, _ = fmt.Fprintf(warn, "what began the agent's attempt was not named: %v\n", err)
 		}
 	}
 
@@ -1007,11 +1023,17 @@ func awaitAgentExit(ctx context.Context, dir, attempt string, wait time.Duration
 	}
 }
 
+// errRestartSpent is a restart whose attempt is no longer the one recorded: spent, or replaced
+// meanwhile by another start, never undone.
+var errRestartSpent = errors.New("the attempt the restart would start again is no longer the one recorded, so " +
+	"nothing is started")
+
 // restartOf is c as the restart asked at path (#1391): refused unless the attempt it names is
-// the one recorded now, which the caller's start lock holds; a resume of c's conversation, its
-// prompt dropped and its permission mode kept, said to be begun here where c began it. A
-// settle's restart of a start that names no conversation (#1463) starts as its request says, a
-// conversation of its own as before; the supervisor's starts nothing then.
+// the one recorded now, which the caller's start lock holds (errRestartSpent where it is not); a
+// resume of c's conversation, its prompt dropped and its permission mode kept, said to be begun
+// here where c began it. A settle's restart of a start that names no conversation (#1463) starts
+// as its request says, a conversation of its own as before; the supervisor's and an owner's
+// (#1462) start nothing then.
 func restartOf(c agentStartConfig, path string, roots func(iofs.FileInfo) bool) (agentStartConfig, agentRestart,
 	error,
 ) {
@@ -1020,8 +1042,11 @@ func restartOf(c agentStartConfig, path string, roots func(iofs.FileInfo) bool) 
 		return c, r, fmt.Errorf("read the agent's restart: %w", err)
 	}
 
-	// AN OWNER'S START IS THE OWNER'S, its attempts a lineage of their own (#1462).
+	// AN OWNER'S START IS THE OWNER'S, its attempts a lineage of their own (#1462), under its request.
 	c.owner = r.Owner
+	if r.Owner {
+		c.ownerRequest = r.Request
+	}
 
 	// THE ATTEMPT IT NAMES, or none where it names none and none is recorded: a settle's restart of
 	// a start the settle held back before it recorded one.
@@ -1032,9 +1057,10 @@ func restartOf(c agentStartConfig, path string, roots func(iofs.FileInfo) bool) 
 		// A START A SETTLE HELD BACK BEFORE IT RECORDED ANY: started as its request says, a
 		// scheduled run's prompt and all, which it was never asked.
 		return c, r, nil
+	case err != nil && !errors.Is(err, os.ErrNotExist):
+		return c, r, fmt.Errorf("read the attempt the restart would start again: %w", err)
 	case err != nil || now != r.Attempt:
-		return c, r, errors.New("the attempt the restart would start again is no longer the one recorded, so " +
-			"nothing is started")
+		return c, r, errRestartSpent
 	}
 
 	// AN EXIT ITS OWNER CHOSE STANDS (#1463): a settle's restart of an agent its owner exited as the
@@ -1051,17 +1077,24 @@ func restartOf(c agentStartConfig, path string, roots func(iofs.FileInfo) bool) 
 	// having ended before any hook of the agent's recorded anything, begins as its request says, a
 	// scheduled run's prompt and all: the agent was never asked it. A record that cannot be looked
 	// up may be one, and a prompt is never asked twice.
+	// ONLY OF THE ATTEMPT THAT BEGAN IT WITH ITS PROMPT, as its lineage says: a resume that sat idle
+	// records no hook either, and was never the one asked.
 	if (r.Settle || r.Owner) && r.Attempt != "" && c.conversation != "" && c.prompt != "" && !c.resume {
-		if _, err := os.Lstat(filepath.Join(c.state, recordName(r.Attempt))); errors.Is(err, os.ErrNotExist) {
+		_, err := os.Lstat(filepath.Join(c.state, recordName(r.Attempt)))
+		if l, ok := lineageOf(c.lineage, r.Attempt, roots); ok && l.Prompt && errors.Is(err, os.ErrNotExist) {
 			return c, r, nil
 		}
 	}
 
 	switch {
-	case c.conversation == "" && (r.Settle || r.Owner):
+	case c.conversation == "" && r.Settle:
 		c.prompt = ""
 
 		return c, r, nil
+	case c.conversation == "" && r.Owner:
+		// AN OWNER'S START IS OF ITS CONVERSATION, never a new one (#1526).
+		return c, r, errors.New("the agent's start names no conversation to start it again on, so it is not " +
+			"started")
 	case c.conversation == "":
 		return c, r, errors.New("the agent's start names no conversation to resume, so it is not started again")
 	}

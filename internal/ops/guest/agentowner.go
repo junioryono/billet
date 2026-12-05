@@ -8,6 +8,7 @@ import (
 	iofs "io/fs"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"syscall"
 	"time"
 
@@ -48,74 +49,106 @@ const agentStopWait = stopGrace + killGrace + 2*time.Second
 // service never finished recording (killed as it carried it out) reads as could-not-tell.
 const ownerStartLapse = guestcheckout.AgentStartBound + time.Minute
 
-// agentLineage names an attempt an owner's start began.
+// agentLineage is what began an attempt, named by every start before it records the attempt: an
+// owner's start (#1462), by the request its ticket carried, whose attempts the supervisor counts
+// restarts from none for; and whether the attempt was its conversation's begin with a scheduled
+// run's prompt, the one attempt that may have been asked it (#1321).
 type agentLineage struct {
 	Attempt string `json:"attempt"`
 	Owner   bool   `json:"owner"`
+	Request string `json:"request"`
+	Prompt  bool   `json:"prompt"`
 }
 
-var lineageMembers = map[string]bool{"attempt": true, "owner": true}
+var lineageMembers = map[string]bool{"attempt": true, "owner": true, "request": true, "prompt": true}
+
+// lineageOf is attempt's lineage at path, and false where it names another attempt or cannot be
+// read: what it says of no other attempt is nothing.
+func lineageOf(path, attempt string, roots func(iofs.FileInfo) bool) (agentLineage, bool) {
+	var l agentLineage
+
+	if path == "" || readRootRecord(path, roots, lineageMembers, &l) != nil || !attemptRe.MatchString(l.Attempt) ||
+		l.Attempt != attempt {
+		return agentLineage{}, false
+	}
+
+	return l, true
+}
 
 // ownersAttempt says attempt is one an owner's start began, as its lineage at path records; one
 // that cannot be read says nothing.
 func ownersAttempt(path, attempt string, roots func(iofs.FileInfo) bool) bool {
-	var l agentLineage
+	l, ok := lineageOf(path, attempt, roots)
 
-	if err := readRootRecord(path, roots, lineageMembers, &l); err != nil {
-		return false
-	}
-
-	return l.Owner && attemptRe.MatchString(l.Attempt) && l.Attempt == attempt
+	return ok && l.Owner
 }
 
+// errOwnerTicketUnread is an owner's ticket the unit's start could not read: what it asks cannot
+// be told, so nothing is started on it, nor as the request says.
+var errOwnerTicketUnread = errors.New("the agent's restart could not be read, so nothing is started")
+
 // ownersStart is c as the owner's ticket at path asks it of the unit's start, true only for an
-// owner's ticket its start may act on: none, one that is not an owner's, or one spent or
-// unreadable is false, and the start goes as its request says.
+// owner's ticket its start may act on, read once: none, one that is not an owner's, or one spent
+// (its attempt no longer the one recorded) is false, and the start goes as its request says; one
+// that is there and cannot be read is an error, and nothing is started.
 func ownersStart(c agentStartConfig, path string, roots func(iofs.FileInfo) bool) (agentStartConfig,
-	agentRestart, bool,
+	agentRestart, bool, error,
 ) {
-	if r, err := readRestart(path, roots); err != nil || !r.Owner {
-		return c, agentRestart{}, false
+	switch r, err := readRestart(path, roots); {
+	case errors.Is(err, os.ErrNotExist):
+		return c, agentRestart{}, false, nil
+	case err != nil:
+		return c, agentRestart{}, false, errOwnerTicketUnread
+	case !r.Owner:
+		return c, agentRestart{}, false, nil
 	}
 
 	owned, r, err := restartOf(c, path, roots)
-	if err != nil {
-		return c, agentRestart{}, false
+
+	switch {
+	case err != nil && !errors.Is(err, errRestartSpent):
+		// READ AGAIN, AND NO LONGER ONE: what it asks now cannot be told.
+		return c, agentRestart{}, false, errOwnerTicketUnread
+	case err != nil || !r.Owner:
+		// SPENT, OR ANOTHER ASKER'S SINCE: a reload's to act on, never the unit's start.
+		return c, agentRestart{}, false, nil
 	}
 
 	// A STOP IS A RELOAD'S: a unit that is not running has no session to end.
 	r.Stop = false
 
-	return owned, r, true
+	return owned, r, true, nil
 }
 
-// endSession ends the agent's session for an owner's restart of attempt, and answers only once
-// its agent is proved ended, by the end its own command recorded, within agentStopWait: its tmux
-// server is ended, as the account whose server it is, which hangs up the agent; its command passes
-// a stop on and kills it past its time. A session that is not there is nothing to end.
+// endSession ends the agent's session for an owner's restart of attempt, and answers only once its
+// agent is proved ended, by the end its own command recorded, within agentStopWait: its own tmux
+// session, by its exact name, as the account whose server it is, which hangs the agent up, and its
+// command passes a stop on and kills it past its time. Nothing else on that server is ended. THE
+// AGENT'S RECORDED END IS THE PROOF, WHATEVER TMUX SAYS: a session renamed, or one gone while its
+// agent still ends, is no agent proved ended, and nothing is started over it.
 func endSession(ctx context.Context, c agentStartConfig, account agentUser, environment []string,
 	attempt string,
 ) error {
-	running, err := agentRunning(ctx, c, account, environment)
-	if err != nil || !running {
-		return err
-	}
-
-	//nolint:gosec // G204: the image's own tmux, and the agent's own socket.
-	cmd := exec.CommandContext(ctx, c.tmux, "-S", c.socket(), "kill-server")
+	//nolint:gosec // G204: the image's own tmux, its socket and a fixed session name.
+	cmd := exec.CommandContext(ctx, c.tmux, "-S", c.socket(), "kill-session", "-t", "="+agentSession)
 	cmd.Env = environment
 	cmd.SysProcAttr = &syscall.SysProcAttr{Credential: account.credential()}
 
-	// NOTHING TMUX SAYS IS READ, as at the start; a server already gone is no failure.
+	// NOTHING TMUX SAYS IS READ, as at the start; no server or no such session is no failure here,
+	// the recorded end deciding.
 	if err := cmd.Run(); err != nil {
 		if exit, ok := errors.AsType[*exec.ExitError](err); !ok || exit.ExitCode() != 1 {
 			return fmt.Errorf("end the agent's session for its owner's restart: %w", err)
 		}
 	}
 
-	// ITS AGENT'S END, AS ITS COMMAND RECORDED IT: a session gone says nothing of an agent its
-	// command still waits on. An attempt never recorded has no agent to wait for.
+	// NO ATTEMPT RECORDED, NO AGENT EVER STARTED: an attempt is recorded before its session is. Its
+	// session up all the same is an agent nothing accounts for, and nothing is started over it.
 	if attempt == "" {
+		if running, err := agentRunning(ctx, c, account, environment); err != nil || running {
+			return errors.New("an agent's session runs with no attempt recorded, so nothing is started over it")
+		}
+
 		return nil
 	}
 
@@ -167,8 +200,9 @@ type agentOwner struct {
 	settle agentSettle
 	// serve is the state service's own reading of the agent, the one judge of its session.
 	serve agentServeConfig
-	// request is the agent's start's request, marker a settle's, and record the last owner's start.
-	request, marker, record string
+	// request is the agent's start's request, marker a settle's, record the last owner's start, and
+	// lineage what began the attempt recorded now.
+	request, marker, record, lineage string
 	// startUnit starts the agent's unit, which is not running.
 	startUnit func(ctx context.Context) error
 	now       func() time.Time
@@ -177,23 +211,25 @@ type agentOwner struct {
 
 var _ guestcheckout.Starter = agentOwner{}
 
-// newAgentOwner is the guest's agentOwner, of unit by systemctl.
+// newAgentOwner is the guest's agentOwner, of unit by systemctl: its session read from that unit's
+// own cgroup, as systemd places it.
 func newAgentOwner(systemctl, unit string, log io.Writer) agentOwner {
 	u := systemdUnit{systemctl: systemctl, unit: unit}
 
 	return agentOwner{settle: newAgentSettle(systemctl, unit),
-		serve: agentServeConfig{state: defaultAgentState, cgroup: defaultAgentCgroup, attempt: defaultAgentAttempt,
-			supervision: defaultAgentSupervision, isCgroup2: isCgroup2, readEvents: readCgroupEvents,
-			rootOnly: rootOnly},
+		serve: agentServeConfig{state: defaultAgentState, cgroup: filepath.Join(filepath.Dir(defaultAgentCgroup), unit),
+			attempt: defaultAgentAttempt, supervision: defaultAgentSupervision, isCgroup2: isCgroup2,
+			readEvents: readCgroupEvents, rootOnly: rootOnly},
 		request: defaultAgentRequest, marker: guestcheckout.SettledMarker, record: defaultAgentOwnerStart,
-		startUnit: u.start, now: time.Now, log: log}
+		lineage: defaultAgentLineage, startUnit: u.start, now: time.Now, log: log}
 }
 
 // Admit judges an owner's start, in this order: a settle that holds the agent (or whose marker
-// cannot be read), no agent to start, a start systemd is carrying out, and the agent's session as
-// the state service would answer it: one being started again by its supervisor, one that cannot be
-// told, or, unless restart, one that is up. Admitted, the start's identity is recorded, root's,
-// before it is answered.
+// cannot be read), no agent to start, a start systemd is carrying out or one its workspace's start
+// has yet to ask, and the agent's session as the state service would answer it: one being started
+// again by its supervisor, one that cannot be told, or, unless restart, one that is up. ALL OF IT OF
+// ONE ATTEMPT: the attempt recorded is read before and after, and one recorded meanwhile is a start
+// under way. Admitted, the start's identity is recorded, root's, before it is answered.
 func (o agentOwner) Admit(ctx context.Context, restart bool) guestcheckout.Admission {
 	refuse := func(why string) guestcheckout.Admission { return guestcheckout.Admission{Why: why} }
 
@@ -208,6 +244,16 @@ func (o agentOwner) Admit(ctx context.Context, restart bool) guestcheckout.Admis
 		return refuse(guestcheckout.WhyAgent)
 	}
 
+	// THE ATTEMPT IT ACTS ON, the one recorded now or none.
+	attempt, err := readAttempt(o.settle.attempt, o.settle.rootOnly)
+
+	switch {
+	case errors.Is(err, os.ErrNotExist):
+		attempt = ""
+	case err != nil:
+		return refuse(guestcheckout.WhyAgent)
+	}
+
 	state, err := o.settle.unitState(ctx)
 
 	switch {
@@ -217,6 +263,10 @@ func (o agentOwner) Admit(ctx context.Context, restart bool) guestcheckout.Admis
 		return refuse(guestcheckout.WhyStarting)
 	case state != unitActive && state != unitInactive && state != unitFailed:
 		return refuse(guestcheckout.WhyAgent)
+	case state == unitInactive && attempt == "":
+		// NEVER STARTED, AND NEVER FAILED: its workspace's start, which writes its request first, has
+		// yet to ask the unit's, and would end an owner's start it came after.
+		return refuse(guestcheckout.WhyStarting)
 	}
 
 	// A START OF THE AGENT UNDER WAY, by hand or the supervisor's, holds its lock.
@@ -237,14 +287,17 @@ func (o agentOwner) Admit(ctx context.Context, restart bool) guestcheckout.Admis
 		}
 	}
 
-	// THE ATTEMPT IT ACTS ON, the one recorded now or none.
-	attempt, err := readAttempt(o.settle.attempt, o.settle.rootOnly)
-
-	switch {
-	case errors.Is(err, os.ErrNotExist):
-		attempt = ""
+	// THE SAME ATTEMPT STILL: one recorded meanwhile is another start's, under way.
+	switch now, err := readAttempt(o.settle.attempt, o.settle.rootOnly); {
+	case errors.Is(err, os.ErrNotExist) && attempt == "":
 	case err != nil:
+		if errors.Is(err, os.ErrNotExist) {
+			return refuse(guestcheckout.WhyStarting)
+		}
+
 		return refuse(guestcheckout.WhyAgent)
+	case now != attempt:
+		return refuse(guestcheckout.WhyStarting)
 	}
 
 	request, err := newRequest()
@@ -258,13 +311,20 @@ func (o agentOwner) Admit(ctx context.Context, restart bool) guestcheckout.Admis
 
 	return guestcheckout.Admission{Request: request, Start: func(ctx context.Context) error {
 		return o.carry(ctx, request, attempt, state, restart)
+	}, Abandon: func() {
+		// NEVER CARRIED OUT, its asker never having heard it accepted.
+		if err := o.recordOutcome(request, guestagentstate.StartNotStarted); err != nil {
+			o.say(fmt.Sprintf("an owner's start abandoned was not recorded so: %v", err))
+		}
 	}}
 }
 
 // carry carries an admitted start out: its ticket, then the unit's reload where it was active or
-// its start where it was not; and records what became of it, judged by the attempt recorded after:
-// none new is not started, a new one whose agent recorded its end ended as it started, and a new
-// one that runs started, only where its start answered done.
+// its start where it was not; and records what became of it, judged by the attempt recorded after
+// AND WHAT BEGAN IT: only an attempt its lineage says this start began is this start's, ended as it
+// started where its agent recorded its end, and started where its start answered done; none of
+// this start's, with nothing still under way, is not started; and a start cut short (its context
+// ended, systemd's job perhaps still carried out) or still moving is could-not-tell.
 func (o agentOwner) carry(ctx context.Context, request, attempt, state string, restart bool) error {
 	outcome := guestagentstate.StartUnknown
 
@@ -277,11 +337,7 @@ func (o agentOwner) carry(ctx context.Context, request, attempt, state string, r
 	active := state == unitActive
 	ticket := agentRestart{Attempt: attempt, Request: request, Owner: true, Stop: restart && active}
 
-	// AN EARLIER ANSWER NEVER STANDS FOR THIS START: removed first.
-	if err := os.Remove(heldPath(o.settle.ticket)); err != nil && !errors.Is(err, os.ErrNotExist) {
-		return fmt.Errorf("clear an earlier start's answer: %w", err)
-	}
-
+	// ITS TICKET ALONE: the answer a held restart leaves beside it is its own asker's to read.
 	if err := writeRootRecord(o.settle.ticket, ticket); err != nil {
 		return fmt.Errorf("ask the owner's start of the agent: %w", err)
 	}
@@ -294,18 +350,24 @@ func (o agentOwner) carry(ctx context.Context, request, attempt, state string, r
 	}
 
 	now, end, err := o.settle.recordedEnd()
+	lineage, began := lineageOf(o.lineage, now, o.settle.rootOnly)
+	ours := began && lineage.Owner && lineage.Request == request
 
 	switch {
 	case err != nil:
 		return errors.Join(started, fmt.Errorf("read the attempt the owner's start began: %w", err))
-	case now == "" || now == attempt:
-		// NO NEW ATTEMPT: nothing was started, whatever held it back (a settle, a stop meanwhile, a
-		// session that would not end, its attempt replaced first).
-		outcome = guestagentstate.StartNotStarted
-	case end != nil:
+	case ours && end != nil:
 		outcome = guestagentstate.StartEnded
-	case started == nil:
+	case ours && started == nil:
 		outcome = guestagentstate.StartStarted
+	case ours:
+		// ITS ATTEMPT BEGUN, ITS START NOT ANSWERED DONE: could-not-tell.
+	case ctx.Err() != nil || o.moving(ctx):
+		// CUT SHORT, OR STILL MOVING: systemd's job may yet begin this start's attempt.
+	default:
+		// NOTHING OF THIS START'S, AND NOTHING UNDER WAY: whatever held it back (a settle, a stop
+		// meanwhile, a session that would not end, its attempt replaced first, another's start).
+		outcome = guestagentstate.StartNotStarted
 	}
 
 	if started != nil {
@@ -315,6 +377,17 @@ func (o agentOwner) carry(ctx context.Context, request, attempt, state string, r
 	o.say("started the agent again at its owner's asking")
 
 	return nil
+}
+
+// moving says systemd is still moving the agent's unit, or could not say, asked within its own
+// bound whatever ctx says: a start still under way may yet record an attempt.
+func (o agentOwner) moving(ctx context.Context) bool {
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), unitAskBound)
+	defer cancel()
+
+	state, err := o.settle.unitState(ctx)
+
+	return err != nil || transitional[state]
 }
 
 // recordOutcome records request's outcome, root's, whole.
