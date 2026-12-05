@@ -124,7 +124,9 @@ func TestAFollowWhoseCallerStopsAskingSaysSo(t *testing.T) {
 
 				got, agent, err := FollowStart(ctx, request, func(context.Context) (*AgentState, error) {
 					said := AgentStartStarting
-					if shows++; shows == 2 {
+
+					shows++
+					if shows == 2 {
 						cancel()
 
 						said = outcome

@@ -314,7 +314,9 @@ func newFakeEdge(t *testing.T) *fakeEdge {
 		if raw != "" {
 			w.Header().Set("Content-Type", "application/json")
 			w.WriteHeader(http.StatusAccepted)
-			_, _ = io.WriteString(w, raw)
+			if _, err := io.WriteString(w, raw); err != nil {
+				e.t.Errorf("write the start's answer: %v", err)
+			}
 
 			return
 		}

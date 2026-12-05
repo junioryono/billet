@@ -202,11 +202,13 @@ func (e *edgeWorkspaces) proveAgentStart(ctx context.Context, prover ownerProver
 		return refuseAgentNoWire
 	}
 
-	if refused := proveOwner(ctx, prover, ws, shared, "start the agent of", agentStartOwnerRefusals); refused != nil {
-		return refused
+	// A *api.Refusal THAT IS NIL IS NO ERROR, and is never returned as one.
+	refused := proveOwner(ctx, prover, ws, shared, "start the agent of", agentStartOwnerRefusals)
+	if refused == nil {
+		return nil
 	}
 
-	return nil
+	return refused
 }
 
 // StartAgent asks ws's guest for its owner's start of its agent, its owner proved already.

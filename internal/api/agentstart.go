@@ -26,6 +26,19 @@ type (
 	StartAgentResponse = apiwire.StartAgentResponse
 )
 
+// AgentStartStarting is a start whose guest has not said what became of it, apiwire's.
+const AgentStartStarting = apiwire.AgentStartStarting
+
+// ErrStopFollowing ends a start's follow at once, apiwire's.
+var ErrStopFollowing = apiwire.ErrStopFollowing
+
+// FollowStart is apiwire's one follow of a start, for a reader that links the API alone.
+func FollowStart(ctx context.Context, request string, show func(context.Context) (*AgentState, error),
+	forAtMost, every time.Duration,
+) (string, *AgentState, error) {
+	return apiwire.FollowStart(ctx, request, show, forAtMost, every)
+}
+
 // AgentStarter is a backend that asks a running workspace's guest for its owner's start of its
 // agent: ProveAgentStart proves the owner again by GitHub's ids (shared says a collaborator asked,
 // who is told it is the owner GitHub refused), and StartAgent asks the guest, once, answering the

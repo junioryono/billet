@@ -928,7 +928,11 @@ func TestARequestWriteEndsWithItsAsker(t *testing.T) {
 	read := make(chan string, 1)
 
 	go func() {
-		line, _ := bufio.NewReader(far).ReadString('\n')
+		line, err := bufio.NewReader(far).ReadString('\n')
+		if err != nil {
+			t.Errorf("read the request: %v", err)
+		}
+
 		read <- line
 	}()
 

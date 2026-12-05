@@ -132,56 +132,104 @@ func TestAnOwnersStartIsJudgedAtOnce(t *testing.T) {
 		restart bool
 		why     string
 	}{
-		"exited, its unit active":  {setup: func(t *testing.T, ow *owned) { ended(t, ow, unitActive) }},
-		"exited, its unit stopped": {setup: func(t *testing.T, ow *owned) { ended(t, ow, unitInactive) }},
+		"exited, its unit active": {setup: func(t *testing.T, ow *owned) {
+			t.Helper()
+
+			ended(t, ow, unitActive)
+		}},
+		"exited, its unit stopped": {setup: func(t *testing.T, ow *owned) {
+			t.Helper()
+
+			ended(t, ow, unitInactive)
+		}},
 		"its unit failed": {setup: func(t *testing.T, ow *owned) {
+			t.Helper()
+
 			ow.states = []string{unitFailed}
 		}},
-		"up, a restart": {setup: func(t *testing.T, ow *owned) { up(t, ow) }, restart: true},
+		"up, a restart": {setup: func(t *testing.T, ow *owned) {
+			t.Helper()
+
+			up(t, ow)
+		}, restart: true},
 		"up, its unit not active, a start": {setup: func(t *testing.T, ow *owned) {
+			t.Helper()
+
 			up(t, ow)
 			ow.states = []string{unitInactive}
 		}},
-		"up": {setup: func(t *testing.T, ow *owned) { up(t, ow) }, why: guestcheckout.WhyRunning},
+		"up": {setup: func(t *testing.T, ow *owned) {
+			t.Helper()
+
+			up(t, ow)
+		}, why: guestcheckout.WhyRunning},
 		// AN AGENT UP WITH NO ATTEMPT RECORDED IS ONE NOTHING ACCOUNTS FOR, a restart's above all.
 		"up with no attempt recorded, a restart": {setup: func(t *testing.T, ow *owned) {
+			t.Helper()
+
 			ow.states = []string{unitActive}
 			withEvents(t, ow.c, "populated 1\n")
 		}, restart: true, why: guestcheckout.WhyAgent},
 		"its workspace's start yet to ask": {setup: func(t *testing.T, ow *owned) {
+			t.Helper()
+
 			ow.states = []string{unitInactive}
 		}, restart: true, why: guestcheckout.WhyStarting},
 		"a settle holds it": {setup: func(t *testing.T, ow *owned) {
+			t.Helper()
+
 			if err := os.WriteFile(ow.o.marker, []byte(future), 0o644); err != nil {
 				t.Fatal(err)
 			}
 		}, restart: true, why: guestcheckout.WhySettling},
 		"a settle's marker unread": {setup: func(t *testing.T, ow *owned) {
+			t.Helper()
+
 			if err := os.Mkdir(ow.o.marker, 0o755); err != nil {
 				t.Fatal(err)
 			}
 		}, why: guestcheckout.WhySettling},
 		"no request": {setup: func(t *testing.T, ow *owned) {
+			t.Helper()
+
 			if err := os.Remove(ow.o.request); err != nil {
 				t.Fatal(err)
 			}
 		}, why: guestcheckout.WhyNoAgent},
 		"a request unread": {setup: func(t *testing.T, ow *owned) {
+			t.Helper()
+
 			if err := os.WriteFile(ow.o.request, []byte("{"), 0o644); err != nil {
 				t.Fatal(err)
 			}
 		}, why: guestcheckout.WhyAgent},
-		"its unit moving": {setup: func(t *testing.T, ow *owned) { ow.states = []string{"reloading"} },
+		"its unit moving": {setup: func(t *testing.T, ow *owned) {
+			t.Helper()
+
+			ow.states = []string{"reloading"}
+		},
 			why: guestcheckout.WhyStarting},
-		"its unit untold": {setup: func(t *testing.T, ow *owned) { ow.stateErr = errors.New("no answer") },
+		"its unit untold": {setup: func(t *testing.T, ow *owned) {
+			t.Helper()
+
+			ow.stateErr = errors.New("no answer")
+		},
 			why: guestcheckout.WhyAgent},
-		"its unit in maintenance": {setup: func(t *testing.T, ow *owned) { ow.states = []string{"maintenance"} },
+		"its unit in maintenance": {setup: func(t *testing.T, ow *owned) {
+			t.Helper()
+
+			ow.states = []string{"maintenance"}
+		},
 			why: guestcheckout.WhyAgent},
 		"a start holds its lock": {setup: func(t *testing.T, ow *owned) {
+			t.Helper()
+
 			ended(t, ow, unitActive)
 			holdStartLock(t, ow.c.attempt)
 		}, restart: true, why: guestcheckout.WhyStarting},
 		"an attempt recorded as it was judged": {setup: func(t *testing.T, ow *owned) {
+			t.Helper()
+
 			ended(t, ow, unitActive)
 			ow.onState = func() {
 				ow.onState = nil
@@ -189,6 +237,8 @@ func TestAnOwnersStartIsJudgedAtOnce(t *testing.T) {
 			}
 		}, restart: true, why: guestcheckout.WhyStarting},
 		"restarting by its supervisor": {setup: func(t *testing.T, ow *owned) {
+			t.Helper()
+
 			a := ended(t, ow, unitActive)
 			if err := writeRootRecord(ow.c.supervision, agentSupervision{Attempt: a, Phase: phaseRestarting,
 				Exit: guestagentstate.ExitCrashed, Restarts: 1, Due: time.Now(), At: time.Now()}); err != nil {
@@ -196,6 +246,8 @@ func TestAnOwnersStartIsJudgedAtOnce(t *testing.T) {
 			}
 		}, restart: true, why: guestcheckout.WhyRestarting},
 		"its session untold": {setup: func(t *testing.T, ow *owned) {
+			t.Helper()
+
 			ow.begin(t, "")
 			withEvents(t, ow.c, "populated 2\n")
 		}, restart: true, why: guestcheckout.WhyAgent},
@@ -855,7 +907,8 @@ func TestAnOwnersTicketReplacedBetweenItsReadsIsNotTakenUp(t *testing.T) {
 	// THE FIRST READ HOLDS THE OWNER'S, ITS FILE OPEN, AS THE SUPERVISOR'S TAKES ITS PLACE.
 	reads := 0
 	roots := func(os.FileInfo) bool {
-		if reads++; reads == 1 {
+		reads++
+		if reads == 1 {
 			if err := writeRootRecord(path, agentRestart{Attempt: a.id,
 				Request: "fedcba9876543210fedcba9876543210"}); err != nil {
 				t.Error(err)

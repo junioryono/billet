@@ -117,7 +117,7 @@ func TestAnOwnersStartUsesItsCheckedPieces(t *testing.T) {
 		"awaitAgentExit(ctx, c.state, attempt, agentStopWait); err != nil {")
 	if kill < 0 || await < 0 || kill > await || !strings.Contains(session, "account.credential()") ||
 		!strings.Contains(session, "return fmt.Errorf(\"the agent its owner restarts was not proved ended") ||
-		strings.Contains(session, "kill-server") || strings.Index(session, "agentRunning(") < 0 ||
+		strings.Contains(session, "kill-server") || !strings.Contains(session, "agentRunning(") ||
 		strings.Index(session, "agentRunning(") > kill {
 		t.Errorf("endSession does not end the agent's own session as the account and then wait for its agent's "+
 			"end:\n%s", session)

@@ -8,7 +8,6 @@ import (
 	sdk "github.com/modelcontextprotocol/go-sdk/mcp"
 
 	"github.com/junioryono/billet/internal/api"
-	"github.com/junioryono/billet/internal/api/apiwire"
 	"github.com/junioryono/billet/internal/webauth"
 )
 
@@ -25,9 +24,9 @@ type startAgentArgs struct {
 // workspace's agent shows it once the tool stopped following it: outcome is started, ended (it
 // ended as it started), not_started, unknown, or starting where the tool's bound passed first.
 type StartAgentResult struct {
-	apiwire.StartAgentResponse
+	api.StartAgentResponse
 	Outcome string              `json:"outcome"`
-	Agent   *apiwire.AgentState `json:"agent,omitempty"`
+	Agent   *api.AgentState `json:"agent,omitempty"`
 }
 
 // StartCallFor bounds the tool's call, from its start: a start takes up to two minutes in its
@@ -73,15 +72,15 @@ func startAgentTool(ops *api.WorkspaceOps) tool {
 			// WHAT IS LEFT OF THE CALL'S BOUND, its proofs and its ask spent: none is a start not followed.
 			left := time.Until(deadline)
 			if left <= 0 {
-				return StartAgentResult{StartAgentResponse: started, Outcome: apiwire.AgentStartStarting}, nil
+				return StartAgentResult{StartAgentResponse: started, Outcome: api.AgentStartStarting}, nil
 			}
 
 			// A SHOW REFUSED AS THE PERSON'S NO LONGER, OR NOT AUTHENTICATED, ends the follow and answers
 			// that refusal, nothing it saw before; any other is asked again within the bound.
 			var stopped *api.Refusal
 
-			outcome, agent, err := apiwire.FollowStart(ctx, started.Request,
-				func(ctx context.Context) (*apiwire.AgentState, error) {
+			outcome, agent, err := api.FollowStart(ctx, started.Request,
+				func(ctx context.Context) (*api.AgentState, error) {
 					shown, refused := ops.Get(ctx, g, in.ID)
 
 					switch {
@@ -91,7 +90,7 @@ func startAgentTool(ops *api.WorkspaceOps) tool {
 						refused.Status == http.StatusUnauthorized:
 						stopped = refused
 
-						return nil, apiwire.ErrStopFollowing
+						return nil, api.ErrStopFollowing
 					default:
 						return nil, refused
 					}

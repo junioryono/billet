@@ -485,10 +485,9 @@ func (o agentOwner) carry(ctx context.Context, request, attempt, state string, s
 		return fmt.Errorf("the owner's start of the agent: %w", started)
 	}
 
-	switch {
-	case outcome == guestagentstate.StartStarted:
+	if outcome == guestagentstate.StartStarted {
 		o.say("started the agent again at its owner's asking")
-	default:
+	} else {
 		o.say("the owner's start of the agent was carried out, and what became of it is " + outcome)
 	}
 
