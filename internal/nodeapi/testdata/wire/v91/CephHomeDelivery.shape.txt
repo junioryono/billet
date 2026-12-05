@@ -1,0 +1,8 @@
+CephHomeDelivery.fsid string
+CephHomeDelivery.monitors slice
+CephHomeDelivery.monitors[] string
+CephHomeDelivery.fs string
+CephHomeDelivery.path string
+CephHomeDelivery.entity string
+CephHomeDelivery.key pointer
+CephHomeDelivery.key string

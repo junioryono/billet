@@ -85,10 +85,6 @@
           "digest": "CommandResult.workspace.saved.profile.digest"
         }
       },
-      "probed": {
-        "answer": "CommandResult.workspace.probed.answer",
-        "reason": "CommandResult.workspace.probed.reason"
-      },
       "secrets_held": {
         "epoch": 2134452322,
         "sequence": 1934863907
@@ -193,10 +189,6 @@
           "size": 555827399,
           "digest": "CommandResult.workspace.saved.profile.digest"
         }
-      },
-      "probed": {
-        "answer": "CommandResult.workspace.probed.answer",
-        "reason": "CommandResult.workspace.probed.reason"
       },
       "secrets_held": {
         "epoch": 2134452322,
@@ -303,10 +295,6 @@
           "digest": "CommandResult.workspace.saved.profile.digest"
         }
       },
-      "probed": {
-        "answer": "CommandResult.workspace.probed.answer",
-        "reason": "CommandResult.workspace.probed.reason"
-      },
       "secrets_held": {
         "epoch": 2134452322,
         "sequence": 1934863907
@@ -411,10 +399,6 @@
           "digest": "CommandResult.workspace.saved.profile.digest"
         }
       },
-      "probed": {
-        "answer": "CommandResult.workspace.probed.answer",
-        "reason": "CommandResult.workspace.probed.reason"
-      },
       "secrets_held": {
         "epoch": 2134452322,
         "sequence": 1934863907
@@ -518,10 +502,6 @@
           "size": 555827399,
           "digest": "CommandResult.workspace.saved.profile.digest"
         }
-      },
-      "probed": {
-        "answer": "CommandResult.workspace.probed.answer",
-        "reason": "CommandResult.workspace.probed.reason"
       },
       "secrets_held": {
         "epoch": 2134452322,
@@ -628,10 +608,6 @@
           "digest": "CommandResult.workspace.saved.profile.digest"
         }
       },
-      "probed": {
-        "answer": "CommandResult.workspace.probed.answer",
-        "reason": "CommandResult.workspace.probed.reason"
-      },
       "secrets_held": {
         "epoch": 2134452322,
         "sequence": 1934863907
@@ -737,10 +713,6 @@
           "digest": "CommandResult.workspace.saved.profile.digest"
         }
       },
-      "probed": {
-        "answer": "CommandResult.workspace.probed.answer",
-        "reason": "CommandResult.workspace.probed.reason"
-      },
       "secrets_held": {
         "epoch": 2134452322,
         "sequence": 1934863907
@@ -844,10 +816,6 @@
           "size": 555827399,
           "digest": "CommandResult.workspace.saved.profile.digest"
         }
-      },
-      "probed": {
-        "answer": "CommandResult.workspace.probed.answer",
-        "reason": "CommandResult.workspace.probed.reason"
       },
       "secrets_held": {
         "epoch": 2134452322,
@@ -954,10 +922,6 @@
           "digest": "CommandResult.workspace.saved.profile.digest"
         }
       },
-      "probed": {
-        "answer": "CommandResult.workspace.probed.answer",
-        "reason": "CommandResult.workspace.probed.reason"
-      },
       "secrets_held": {
         "epoch": 2134452322,
         "sequence": 1934863907
@@ -1062,10 +1026,6 @@
           "size": 555827399,
           "digest": "CommandResult.workspace.saved.profile.digest"
         }
-      },
-      "probed": {
-        "answer": "CommandResult.workspace.probed.answer",
-        "reason": "CommandResult.workspace.probed.reason"
       },
       "secrets_held": {
         "epoch": 2134452322,
@@ -1172,10 +1132,6 @@
           "digest": "CommandResult.workspace.saved.profile.digest"
         }
       },
-      "probed": {
-        "answer": "CommandResult.workspace.probed.answer",
-        "reason": "CommandResult.workspace.probed.reason"
-      },
       "secrets_held": {
         "epoch": 2134452322,
         "sequence": 1934863907
@@ -1281,10 +1237,6 @@
           "digest": "CommandResult.workspace.saved.profile.digest"
         }
       },
-      "probed": {
-        "answer": "CommandResult.workspace.probed.answer",
-        "reason": "CommandResult.workspace.probed.reason"
-      },
       "secrets_held": {
         "epoch": 2134452322,
         "sequence": 1934863907
@@ -1389,10 +1341,6 @@
           "size": 555827399,
           "digest": "CommandResult.workspace.saved.profile.digest"
         }
-      },
-      "probed": {
-        "answer": "CommandResult.workspace.probed.answer",
-        "reason": "CommandResult.workspace.probed.reason"
       },
       "secrets_held": {
         "epoch": 2134452322,
@@ -1500,10 +1448,6 @@
           "digest": "CommandResult.workspace.saved.profile.digest"
         }
       },
-      "probed": {
-        "answer": "CommandResult.workspace.probed.answer",
-        "reason": "CommandResult.workspace.probed.reason"
-      },
       "secrets_held": {
         "epoch": 2134452322,
         "sequence": 1934863907
@@ -1608,10 +1552,6 @@
           "size": 555827399,
           "digest": "CommandResult.workspace.saved.profile.digest"
         }
-      },
-      "probed": {
-        "answer": "CommandResult.workspace.probed.answer",
-        "reason": "CommandResult.workspace.probed.reason"
       },
       "secrets_held": {
         "epoch": 2134452322,
@@ -1718,10 +1658,6 @@
           "digest": "CommandResult.workspace.saved.profile.digest"
         }
       },
-      "probed": {
-        "answer": "CommandResult.workspace.probed.answer",
-        "reason": "CommandResult.workspace.probed.reason"
-      },
       "secrets_held": {
         "epoch": 2134452322,
         "sequence": 1934863907
@@ -1827,10 +1763,6 @@
           "digest": "CommandResult.workspace.saved.profile.digest"
         }
       },
-      "probed": {
-        "answer": "CommandResult.workspace.probed.answer",
-        "reason": "CommandResult.workspace.probed.reason"
-      },
       "secrets_held": {
         "epoch": 2134452322,
         "sequence": 1934863907
@@ -1934,10 +1866,6 @@
           "size": 555827399,
           "digest": "CommandResult.workspace.saved.profile.digest"
         }
-      },
-      "probed": {
-        "answer": "CommandResult.workspace.probed.answer",
-        "reason": "CommandResult.workspace.probed.reason"
       },
       "secrets_held": {
         "epoch": 2134452322,
@@ -2043,10 +1971,6 @@
           "size": 555827399,
           "digest": "CommandResult.workspace.saved.profile.digest"
         }
-      },
-      "probed": {
-        "answer": "CommandResult.workspace.probed.answer",
-        "reason": "CommandResult.workspace.probed.reason"
       },
       "secrets_held": {
         "epoch": 2134452322,
@@ -2154,10 +2078,6 @@
           "digest": "CommandResult.workspace.saved.profile.digest"
         }
       },
-      "probed": {
-        "answer": "CommandResult.workspace.probed.answer",
-        "reason": "CommandResult.workspace.probed.reason"
-      },
       "secrets_held": {
         "epoch": 2134452322,
         "sequence": 1934863907
@@ -2263,10 +2183,6 @@
           "digest": "CommandResult.workspace.saved.profile.digest"
         }
       },
-      "probed": {
-        "answer": "CommandResult.workspace.probed.answer",
-        "reason": "CommandResult.workspace.probed.reason"
-      },
       "secrets_held": {
         "epoch": 2134452322,
         "sequence": 1934863907
@@ -2370,10 +2286,6 @@
           "size": 555827399,
           "digest": "CommandResult.workspace.saved.profile.digest"
         }
-      },
-      "probed": {
-        "answer": "CommandResult.workspace.probed.answer",
-        "reason": "CommandResult.workspace.probed.reason"
       },
       "profile_absent": true,
       "secrets_held": {
@@ -2481,10 +2393,6 @@
           "digest": "CommandResult.workspace.saved.profile.digest"
         }
       },
-      "probed": {
-        "answer": "CommandResult.workspace.probed.answer",
-        "reason": "CommandResult.workspace.probed.reason"
-      },
       "secrets_held": {
         "epoch": 2134452322,
         "sequence": 1934863907
@@ -2590,10 +2498,6 @@
         },
         "nothing_kept": true
       },
-      "probed": {
-        "answer": "CommandResult.workspace.probed.answer",
-        "reason": "CommandResult.workspace.probed.reason"
-      },
       "secrets_held": {
         "epoch": 2134452322,
         "sequence": 1934863907
@@ -2697,10 +2601,6 @@
           "size": 555827399,
           "digest": "CommandResult.workspace.saved.profile.digest"
         }
-      },
-      "probed": {
-        "answer": "CommandResult.workspace.probed.answer",
-        "reason": "CommandResult.workspace.probed.reason"
       },
       "secrets_not_received": true,
       "secrets_held": {
@@ -2808,10 +2708,6 @@
           "digest": "CommandResult.workspace.saved.profile.digest"
         }
       },
-      "probed": {
-        "answer": "CommandResult.workspace.probed.answer",
-        "reason": "CommandResult.workspace.probed.reason"
-      },
       "secrets_held": {
         "epoch": 2134452322,
         "sequence": 1934863907
@@ -2915,10 +2811,6 @@
           "size": 555827399,
           "digest": "CommandResult.workspace.saved.profile.digest"
         }
-      },
-      "probed": {
-        "answer": "CommandResult.workspace.probed.answer",
-        "reason": "CommandResult.workspace.probed.reason"
       },
       "secrets_held": {
         "epoch": 2134452322,

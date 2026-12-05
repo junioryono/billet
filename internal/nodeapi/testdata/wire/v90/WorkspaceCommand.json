@@ -188,13 +188,7 @@
       "digest": "WorkspaceCommand.browser.profile.digest"
     },
     "launch": "WorkspaceCommand.browser.launch",
-    "save_within_ms": 1037492808,
-    "probe": {
-      "url": "WorkspaceCommand.browser.probe.url",
-      "signed_in": "WorkspaceCommand.browser.probe.signed_in",
-      "signed_out": "WorkspaceCommand.browser.probe.signed_out",
-      "within_ms": 39429009
-    }
+    "save_within_ms": 1037492808
   },
   "home_probe": {
     "efs": {

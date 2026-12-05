@@ -383,12 +383,6 @@ Command.workspace.browser.launch tag omitempty
 Command.workspace.browser.launch string
 Command.workspace.browser.save_within_ms tag omitempty
 Command.workspace.browser.save_within_ms int64
-Command.workspace.browser.probe tag omitempty
-Command.workspace.browser.probe pointer
-Command.workspace.browser.probe.url string
-Command.workspace.browser.probe.signed_in string
-Command.workspace.browser.probe.signed_out string
-Command.workspace.browser.probe.within_ms int64
 Command.workspace.home_probe tag omitempty
 Command.workspace.home_probe pointer
 Command.workspace.home_probe.efs pointer

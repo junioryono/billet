@@ -247,6 +247,12 @@ func TestBarrierVersionsAgree(t *testing.T) {
 			"would be placed a browser session it is never sent", VersionBrowserSessions, alloc.BrowserWireVersion)
 	}
 
+	if VersionBrowserPublic != alloc.BrowserPublicWireVersion {
+		t.Errorf("nodeapi.VersionBrowserPublic = %d, alloc.BrowserPublicWireVersion = %d: a host between the two "+
+			"would be placed a browser session it would refuse, or run one refused less than a workspace is",
+			VersionBrowserPublic, alloc.BrowserPublicWireVersion)
+	}
+
 	if VersionBrowserContexts != alloc.ContextWireVersion {
 		t.Errorf("nodeapi.VersionBrowserContexts = %d, alloc.ContextWireVersion = %d: a host between the two "+
 			"would be placed a context's session whose profile it is never sent", VersionBrowserContexts,

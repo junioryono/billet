@@ -103,26 +103,48 @@ func askedOf(b *nodeapi.BrowserStart, id guestbrowser.Identity) (string, error) 
 }
 
 // browserSpec is the spec a browser session's VMM is started from: its namespace, with no
-// volume and no preview port, and its egress watched.
+// volume and no preview port, and its egress a full workspace's.
 //
-// A LIST IS REFUSED, not compiled: egress.Compile adds GitHub's runner endpoints to every
-// list, which a browser session's own list must not carry unseen, so until a list of its
-// own exactly is offered a session's egress is said open, and only that. Its namespace
-// refuses every internal range either way.
+// REFUSED WHAT A WORKSPACE IS (#1469): every public destination as a listed policy, whose
+// own chain refuses the internal ranges, the host's networks, this node's own public
+// addresses and the operator's deny list, rewritten at every sweep and closed when they
+// cannot be read. A start names its network so (VersionBrowserPublic); one an older plane
+// said Open runs the same, with no deny list, which that plane never sent. A LIST IS
+// REFUSED, not compiled: egress.Compile adds GitHub's runner endpoints to every list,
+// which a browser session's own list must not carry unseen.
 func browserSpec(name string, cmd nodeapi.WorkspaceCommand) (provider.Spec, error) {
 	b := cmd.Browser
 
-	if !b.Open || cmd.Network != nil {
-		return provider.Spec{}, errors.New("a browser session's command says its egress is open and names no " +
-			"list, and this one does not")
+	policy, err := browserPolicy(b, cmd.Network)
+	if err != nil {
+		return provider.Spec{}, err
 	}
 
 	return provider.Spec{
 		Name: name, Image: cmd.Image, VCPU: cmd.VCPU, Memory: cmd.Memory, Trust: provider.TrustTrusted,
-		Workload: provider.WorkloadBrowser, Egress: egress.Observe(),
+		Workload: provider.WorkloadBrowser, Egress: policy,
 		Workspace: &provider.WorkspaceSpec{WorkspaceID: b.Session},
 		Browser:   &provider.BrowserSpec{SessionID: b.Session},
 	}, nil
+}
+
+// browserPolicy is a session's egress from what its start says: a network that is every
+// public destination, with its deny list, or Open from an older plane; nothing else.
+func browserPolicy(b *nodeapi.BrowserStart, network *nodeapi.WorkspaceNetwork) (*egress.Policy, error) {
+	switch {
+	case network == nil && b.Open:
+		return egress.Public(), nil
+	case network == nil || b.Open:
+		return nil, errors.New("a browser session's command names its network or says its egress open, and this " +
+			"one says both or neither")
+	case !network.Public || len(network.Allow) > 0:
+		return nil, errors.New("a browser session's network is every public destination, and this one names a " +
+			"list")
+	case len(network.PreviewPorts) > 0 || len(network.Previews) > 0:
+		return nil, errors.New("a browser session's network names preview ports, which only a workspace has")
+	}
+
+	return withDeny(egress.Public(), network.Deny, "browser session")
 }
 
 // browserIdentity is the identity a session's engine starts from, read as the engine

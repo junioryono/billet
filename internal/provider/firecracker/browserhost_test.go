@@ -17,11 +17,11 @@ import (
 const theSession = "fedcba9876543210fedcba9876543210"
 
 // aBrowserSpec is a browser session's launch that should succeed: a restore in a namespace
-// of its own with no volume and no port, its egress watched.
+// of its own with no volume and no port, its egress a full workspace's (#1469).
 func aBrowserSpec() provider.Spec {
 	spec := aRestoreSpec()
 	spec.Workload, spec.JITConfig = provider.WorkloadBrowser, ""
-	spec.Egress = egress.Observe()
+	spec.Egress = egress.Public()
 	spec.Workspace = &provider.WorkspaceSpec{WorkspaceID: theSession}
 	spec.Browser = &provider.BrowserSpec{SessionID: theSession}
 
@@ -236,6 +236,19 @@ func TestAnInstanceThatIsNoBrowserSessionIsLeftAlone(t *testing.T) {
 				t.Errorf("LaunchBrowser over %s = %v, want errNotThisSession", name, err)
 			}
 
+			// NOR ENDED AS A FORK NOT SERVED AS ITS START'S FULL WORKSPACE (#1469): asked with another
+			// deny list, which this process does not serve it under.
+			denied := aBrowserSpec()
+			if denied.Egress, err = egress.Public().WithDeny([]netip.Prefix{
+				netip.MustParsePrefix("198.51.100.0/24"),
+			}); err != nil {
+				t.Fatal(err)
+			}
+
+			if _, err := h.p.LaunchBrowser(t.Context(), denied, "gold-1", want); !errors.Is(err, errNotThisSession) {
+				t.Errorf("LaunchBrowser over %s with another deny list = %v, want errNotThisSession", name, err)
+			}
+
 			if err := h.p.destroyUnproved(t.Context(), theInstance, theSession); !errors.Is(err, errNotThisSession) {
 				t.Errorf("ending %s as this session's unproved fork = %v, want errNotThisSession", name, err)
 			}
@@ -298,21 +311,95 @@ func TestABrowserForkNeverProvedIsRestoredAfresh(t *testing.T) {
 	}
 }
 
+// A BROWSER SESSION'S FORK THIS PROCESS DOES NOT SERVE AS THE FULL WORKSPACE ITS START ASKS IS
+// RESTORED AFRESH (#1469): one started with another deny list, or whose rules this process does
+// not hold (an older node process's, started open), is never answered as the start a plane at
+// wire 90 asks; one it serves so is only finished.
+func TestABrowserForkNotServedAsAFullWorkspaceIsRestoredAfresh(t *testing.T) {
+	t.Parallel()
+
+	h, _ := checkoutHarness(t)
+	want := publishWorkspaceGolden(t, h)
+
+	if _, err := launchBrowser(t, h, aBrowserSpec(), want); err != nil {
+		t.Fatalf("LaunchBrowser: %v", err)
+	}
+
+	proofs := countEvents(h.hold.events(), "unique "+theInstance)
+
+	// SERVED AS A FULL WORKSPACE, IT IS FINISHED, never restored.
+	if vmm, err := launchBrowser(t, h, aBrowserSpec(), want); err != nil || vmm != nil {
+		t.Fatalf("a launch asked again of a fork served as a full workspace = %v, restored %t; want it finished",
+			err, vmm != nil)
+	}
+
+	// ASKED WITH ANOTHER DENY LIST, as a plane whose configuration changed asks it.
+	denied := aBrowserSpec()
+
+	var err error
+	if denied.Egress, err = egress.Public().WithDeny([]netip.Prefix{netip.MustParsePrefix("198.51.100.0/24")}); err != nil {
+		t.Fatal(err)
+	}
+
+	if vmm, err := launchBrowser(t, h, denied, want); err != nil || vmm == nil {
+		t.Fatalf("a launch asked again with another deny list = %v, restored %t; want it restored afresh", err,
+			vmm != nil)
+	}
+
+	if !h.p.egress.ServesPublic(theInstance, denied.Egress.Deny()) {
+		t.Error("the fork restored with the deny list does not refuse it")
+	}
+
+	h.p.egress.Detach(t.Context(), theInstance)
+
+	if vmm, err := launchBrowser(t, h, aBrowserSpec(), want); err != nil || vmm == nil {
+		t.Fatalf("a launch asked again of a fork not served as a full workspace = %v, restored %t; want it "+
+			"restored afresh", err, vmm != nil)
+	}
+
+	if got := countEvents(h.hold.events(), "unique "+theInstance); got != proofs+2 {
+		t.Errorf("the launches asked %d proofs, want the two fresh forks' one each", got-proofs)
+	}
+
+	if !h.p.egress.ServesPublic(theInstance, nil) {
+		t.Error("the fresh fork is not served as a full workspace")
+	}
+
+	// A FORK SERVED SO BY THE TIME ITS TEARDOWN HOLDS THE LOCK IS NOT ENDED, and still runs.
+	if err := h.p.destroyUnserved(t.Context(), aBrowserSpec(), theSession); !errors.Is(err, errServedSince) {
+		t.Errorf("ending a fork served as its start's full workspace = %v, want errServedSince", err)
+	}
+
+	if inst, found, err := h.p.Find(t.Context(), theInstance); err != nil || !found || !inst.Running {
+		t.Errorf("the fork is found %t, running %t (%v), want it left running", found, inst != nil && inst.Running, err)
+	}
+}
+
 // A BROWSER SESSION THAT IS NOT ONE IS REFUSED BEFORE ANYTHING IS MADE: a volume, a preview
 // port, a registration, no namespace, no session, a session and a namespace of two ids, or
-// no egress at all.
+// egress that is not a full workspace's: none, a list, open, or one reaching a storage network.
 func TestABrowserSessionThatIsNotOneIsRefusedBeforeAnythingIsMade(t *testing.T) {
 	t.Parallel()
 
 	for name, change := range map[string]func(*provider.Spec){
-		"a volume":           func(s *provider.Spec) { s.Workspace.Volume = "workspace-" + theSession },
-		"a preview port":     func(s *provider.Spec) { s.Workspace.PreviewPorts = []uint16{3000} },
-		"a registration":     func(s *provider.Spec) { s.JITConfig = "jit" },
-		"no namespace":       func(s *provider.Spec) { s.Workspace = nil },
-		"no session":         func(s *provider.Spec) { s.Browser = nil },
-		"two ids":            func(s *provider.Spec) { s.Workspace.WorkspaceID = "0123456789abcdef0123456789abcdef" },
-		"no egress at all":   func(s *provider.Spec) { s.Egress = nil },
-		"a list":             func(s *provider.Spec) { s.Egress = aList(t) },
+		"a volume":         func(s *provider.Spec) { s.Workspace.Volume = "workspace-" + theSession },
+		"a preview port":   func(s *provider.Spec) { s.Workspace.PreviewPorts = []uint16{3000} },
+		"a registration":   func(s *provider.Spec) { s.JITConfig = "jit" },
+		"no namespace":     func(s *provider.Spec) { s.Workspace = nil },
+		"no session":       func(s *provider.Spec) { s.Browser = nil },
+		"two ids":          func(s *provider.Spec) { s.Workspace.WorkspaceID = "0123456789abcdef0123456789abcdef" },
+		"no egress at all": func(s *provider.Spec) { s.Egress = nil },
+		"a list":           func(s *provider.Spec) { s.Egress = aList(t) },
+		// REFUSED WHAT A WORKSPACE IS (#1469): open egress has no refusal of its own.
+		"open egress": func(s *provider.Spec) { s.Egress = egress.Observe() },
+		"a storage network": func(s *provider.Spec) {
+			storage, err := egress.Public().WithStorage([]netip.Prefix{netip.MustParsePrefix("192.0.2.0/24")})
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			s.Egress = storage
+		},
 		"another workload":   func(s *provider.Spec) { s.Workload = provider.WorkloadWorkspace },
 		"a session on a job": func(s *provider.Spec) { s.Workload, s.Workspace = provider.WorkloadJob, nil },
 	} {

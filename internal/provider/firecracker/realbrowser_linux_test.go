@@ -30,13 +30,13 @@ import (
 //
 // A browser golden is captured from an image carrying the engine, its unit and its
 // account, Xvfb, fonts and the licensed google-chrome component, and restored as a browser
-// session: a fork in a network namespace of its own, its egress watched, proved unique and
-// released before anything reaches it. The engine is then started over its control port,
-// learning the guest's own fields, and driven over CDP on its port 5154, each through the
-// VMM's vsock exactly as the node's relay streams reach them (DialBrowser). It proves what
-// #1021's record left open: Chrome under billet's guest kernel and its sandbox, CDP over a
-// real guest's vsock, a page that loads from the network through the session's namespace,
-// and the time from a warm golden to a usable CDP endpoint, logged beside
+// session: a fork in a network namespace of its own, its egress a full workspace's, proved
+// unique and released before anything reaches it. The engine is then started over its
+// control port, learning the guest's own fields, and driven over CDP on its port 5154, each
+// through the VMM's vsock exactly as the node's relay streams reach them (DialBrowser). It
+// proves what #1021's record left open: Chrome under billet's guest kernel and its sandbox,
+// CDP over a real guest's vsock, a page that loads from the network through the session's
+// namespace, and the time from a warm golden to a usable CDP endpoint, logged beside
 // docs/reference/records/browser-sessions.md. It then destroys the session and finds it
 // gone.
 //
@@ -95,7 +95,7 @@ func requireRealBrowserHost(t *testing.T) (realHost, string, bool) {
 }
 
 // newRealBrowserGolden is a provider whose sessions draw their veths from pool, their
-// egress watched by a host of the test's own, and a browser golden it built and captured
+// egress enforced by a host of the test's own, and a browser golden it built and captured
 // from env's image as a snapshot named with prefix. The golden's builder, snapshot and
 // system disk are removed at the test's end.
 func newRealBrowserGolden(ctx context.Context, t *testing.T, env realHost, pool, prefix string) (*Provider, string,
@@ -194,7 +194,7 @@ func runRealBrowserSession(t *testing.T, p *Provider, env realHost, snapshot str
 
 	if _, err := p.LaunchBrowser(t.Context(), provider.Spec{
 		Name: name, Image: env.image, VCPU: 2, Memory: 4 * config.GiB, Trust: provider.TrustTrusted,
-		Egress: egress.Observe(), Workload: provider.WorkloadBrowser,
+		Egress: egress.Public(), Workload: provider.WorkloadBrowser,
 		Workspace: &provider.WorkspaceSpec{WorkspaceID: session},
 		Browser:   &provider.BrowserSpec{SessionID: session},
 	}, snapshot, evidence); err != nil {
