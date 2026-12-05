@@ -398,8 +398,8 @@ func (o agentOwner) Admit(ctx context.Context, restart bool) guestcheckout.Admis
 // AND WHAT BEGAN IT: only an attempt its lineage says this start began is this start's, ended as it
 // started where its agent recorded its end, and started where its start answered done with its
 // session up and its attempt still recorded; no attempt recorded since, with nothing still under
-// way, is not started; any other attempt is could-not-tell; and a start whose systemctl failed (cut
-// short among it) while its unit still moves or holds a job leaves its record starting, which
+// way, is not started; any other attempt is could-not-tell; and a start whose systemctl failed while
+// its context ended, or its unit still moves or holds a job, leaves its record starting, which
 // lapses to could-not-tell: its job may still run. A systemctl that answered done is proof its job
 // is over.
 func (o agentOwner) carry(ctx context.Context, request, attempt, state string, stop bool) error {
@@ -436,12 +436,13 @@ func (o agentOwner) carry(ctx context.Context, request, attempt, state string, s
 		started = o.startUnit(ctx)
 	}
 
-	// THIS START'S JOB MAY STILL RUN only where systemctl failed (cut short among it) while the unit
-	// still moves or holds a job: its record is then left starting, decided once, before anything
-	// else is read, so no failed read closes it. A systemctl that answered done is proof its job is
-	// over, and a unit moving after it moves for another's job: could-not-tell. Whether anything
-	// moves is asked before the attempt is read: a job that ends between the two is read as it ended.
-	moving := o.moving(ctx)
+	// THIS START'S JOB MAY STILL RUN only where systemctl failed while its context ended, or its unit
+	// still moves or systemd holds a job for it: its record is then left starting, decided once,
+	// before anything else is read, so no failed read closes it. A systemctl that answered done is
+	// proof its job is over, and a unit moving after it moves for another's job: could-not-tell, the
+	// job systemd holds then asked of nobody. Whether anything moves is asked before the attempt is
+	// read: a job that ends between the two is read as it ended.
+	moving := o.moving(ctx, started != nil)
 	if started != nil && (ctx.Err() != nil || moving) {
 		leave = true
 
@@ -485,7 +486,6 @@ func (o agentOwner) carry(ctx context.Context, request, attempt, state string, s
 	}
 
 	switch {
-	case leave:
 	case outcome == guestagentstate.StartStarted:
 		o.say("started the agent again at its owner's asking")
 	default:
@@ -508,23 +508,32 @@ func (o agentOwner) sessionUp(ctx context.Context) bool {
 }
 
 // moving says systemd is still moving the agent's unit, or could not say, asked within its own
-// bound whatever ctx says: a start still under way may yet record an attempt.
-func (o agentOwner) moving(ctx context.Context) bool {
-	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), unitAskBound)
+// bound whatever ctx says: a start still under way may yet record an attempt; and, where jobs, that
+// systemd holds a job for it, or could not say, asked within a bound of its own.
+func (o agentOwner) moving(ctx context.Context, jobs bool) bool {
+	asked, cancel := context.WithTimeout(context.WithoutCancel(ctx), unitAskBound)
 	defer cancel()
 
-	state, err := o.settle.unitState(ctx)
+	state, err := o.settle.unitState(asked)
 	if err != nil || transitional[state] {
 		return true
 	}
 
-	// A JOB QUEUED AND NOT YET RUN leaves the unit's state as it was (measured 2026-12-05, systemd
-	// 255: Job names the unit's job while it runs, and is empty once it is done).
-	if o.unitJob == nil {
+	if !jobs {
 		return false
 	}
 
-	job, err := o.unitJob(ctx)
+	// A JOB QUEUED AND NOT YET RUN leaves the unit's state as it was: Job names a job waiting
+	// behind another while the unit is still inactive, and the job while it runs, and is empty once
+	// it is done (measured 2026-12-05, systemd 255). No asker of it is could-not-tell.
+	if o.unitJob == nil {
+		return true
+	}
+
+	asked, cancelJob := context.WithTimeout(context.WithoutCancel(ctx), unitAskBound)
+	defer cancelJob()
+
+	job, err := o.unitJob(asked)
 
 	return err != nil || job != ""
 }
@@ -543,16 +552,17 @@ func (o agentOwner) say(msg string) {
 // The state of the agent's unit an owner's start acts on, beside unitActive and unitInactive.
 const unitFailed = "failed"
 
-// start starts the unit, within restartBound, never over another job.
-// job is the job systemd holds for the unit, its id, or "" where it holds none.
+// job is the job systemd holds for the unit, its id, or "" where it holds none; anything else
+// could not tell. Its caller bounds it.
 func (u systemdUnit) job(ctx context.Context) (string, error) {
-	ctx, cancel := context.WithTimeout(ctx, activeBound)
-	defer cancel()
-
 	//nolint:gosec // G204: systemctl by the absolute path the service was started with, and the unit it names.
 	out, err := exec.CommandContext(ctx, u.systemctl, "show", "--property=Job", "--value", "--", u.unit).Output()
 	if err != nil {
 		return "", fmt.Errorf("ask %s's job: %w", u.unit, err)
+	}
+
+	if len(out) > 32 {
+		return "", errors.New("systemctl's answer of the agent's unit's job is past its bound")
 	}
 
 	job := strings.TrimSpace(string(out))
@@ -563,6 +573,7 @@ func (u systemdUnit) job(ctx context.Context) (string, error) {
 	return job, nil
 }
 
+// start starts the unit, within restartBound, never over another job.
 func (u systemdUnit) start(ctx context.Context) error {
 	ctx, cancel := context.WithTimeout(ctx, restartBound)
 	defer cancel()

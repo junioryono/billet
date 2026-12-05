@@ -356,6 +356,9 @@ func TestAnOwnersStartIsCarriedOutByItsUnitsState(t *testing.T) {
 			jobErr: errors.New("the bus went away"), outcome: guestagentstate.StartStarting},
 		"its job failing, its unit's job untold": {state: unitActive, reloads: 1, after: unitActive, jobUntold: true,
 			jobErr: errors.New("the bus went away"), outcome: guestagentstate.StartStarting},
+		// A JOB HELD ONCE THIS START'S ANSWERED DONE IS ANOTHER'S, never asked: started stands.
+		"active, started, a job held after": {state: unitActive, begins: "owner", reloads: 1, after: unitActive,
+			held: true, outcome: guestagentstate.StartStarted},
 		"its job failing, none held": {state: unitActive, reloads: 1, after: unitActive,
 			jobErr: errors.New("the bus went away"), outcome: guestagentstate.StartNotStarted},
 		"inactive, started": {state: unitInactive, begins: "owner", starts: 1, outcome: guestagentstate.StartStarted},
@@ -537,6 +540,11 @@ func TestAnOwnersStartIsCarriedOutByItsUnitsState(t *testing.T) {
 			}
 
 			err := a.Start(ctx)
+			// A CANCEL THE CASE NAMES HAS FIRED, so the case is the one it says.
+			if (c.cancel || c.goneAsAsked || c.goneAsRead) && ctx.Err() == nil {
+				t.Error("the start's context was not ended as the case says")
+			}
+
 			switch {
 			case c.readErr && err == nil:
 				t.Error("a start whose attempt could not be read answered done")
@@ -1153,10 +1161,13 @@ func TestTheUnitsJobIsAskedOfSystemd(t *testing.T) {
 		said, status, want string
 		ok                 bool
 	}{
-		"one held":  {said: "19939\n", status: "0", want: "19939", ok: true},
-		"none held": {said: "\n", status: "0", ok: true},
-		"not one":   {said: "start\n", status: "0"},
-		"failed":    {said: "19939\n", status: "1"},
+		"one held":       {said: "19939\n", status: "0", want: "19939", ok: true},
+		"none held":      {said: "\n", status: "0", ok: true},
+		"not one":        {said: "start\n", status: "0"},
+		"two words":      {said: "19939 x\n", status: "0"},
+		"too long":       {said: "123456789012345678901\n", status: "0"},
+		"past its bound": {said: "1\n                                        \n", status: "0"},
+		"failed":         {said: "19939\n", status: "1"},
 	} {
 		dir := t.TempDir()
 		systemctl := filepath.Join(dir, "systemctl")
