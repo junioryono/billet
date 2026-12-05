@@ -17,6 +17,11 @@ import (
 	"github.com/junioryono/billet/internal/regularfile"
 )
 
+// agentContinuation is what a scheduled run's agent started again is told (#1464): billet's
+// words, never its owner's. Claude Code takes it as the resumed conversation's next turn
+// (2.1.331, measured 2026-12-05: its UserPromptSubmit hook fires and the request ends with it).
+const agentContinuation = "Continue the task you were given; the session was restarted."
+
 // agentRun runs the agent's command and answers how it ended (runAgentChild), passing on
 // each signal on stop.
 type agentRun func(ctx context.Context, argv, envv []string, stop <-chan os.Signal) (agentExit, error)
@@ -31,11 +36,14 @@ type agentRun func(ctx context.Context, argv, envv []string, stop <-chan os.Sign
 //
 // Where a scheduled run's conversation begins (#1321), --prompt names the prompt its start
 // left, root's, and COMMAND is run with the prompt as its last argument after "--", so no
-// shell quotes it and a prompt that begins with "-" is never read as a flag.
+// shell quotes it and a prompt that begins with "-" is never read as a flag. Where a scheduled
+// run's agent is started again (#1464), --continuation runs it with billet's own continuation
+// there instead.
 func agentExec(ctx context.Context, env cli.Env, args []string, run agentRun, roots func(iofs.FileInfo) bool) error {
 	fs := cli.NewFlagSet("billet guest agent exec", env.Stdout)
 
 	path := fs.String("prompt", "", "the prompt its start left, root's; none without it")
+	continuation := fs.Bool("continuation", false, "tell a scheduled run's agent started again to go on")
 	dir := fs.String("state", defaultAgentState, "where the agent's end is recorded, beside its hooks' record")
 
 	// THE COMMAND IS EVERYTHING AFTER THE FIRST "--", never read as this command's flags.
@@ -53,6 +61,13 @@ func agentExec(ctx context.Context, env cli.Env, args []string, run agentRun, ro
 	}
 
 	argv := append([]string{}, args[i+1:]...)
+
+	switch {
+	case *path != "" && *continuation:
+		return errors.New("a prompt and a continuation are never both given")
+	case *continuation:
+		argv = append(argv, "--", agentContinuation)
+	}
 
 	if *path != "" {
 		prompt, err := readPrompt(*path, roots)

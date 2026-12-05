@@ -431,3 +431,61 @@ func TestAnOwnersStartIsHeldToItsShape(t *testing.T) {
 		}
 	}
 }
+
+// A REPLACED ATTEMPT AND A LATCHED FINISH ARE NAMED ONLY WHERE THERE IS ONE (#1464): replaced only
+// true, a finish by its attempt and its time together, the time RFC 3339 in UTC to the second;
+// and the longest answer the service writes, every member among it, fits one line, at the length
+// maxLine's comment names, and reads back.
+func TestAReplacedAttemptAndALatchedFinishAreHeldToTheirShape(t *testing.T) {
+	t.Parallel()
+
+	attempt := strings.Repeat("4b", 16)
+
+	for _, good := range []Answer{
+		{Session: SessionUp, State: StateNone, Replaced: true},
+		{Session: SessionUp, State: StateWorking, Event: EventUserPromptSubmit, At: "2026-12-05T09:00:00Z",
+			FinishedAttempt: attempt, FinishedAt: "2026-12-05T08:59:00Z"},
+	} {
+		if err := good.Check(); err != nil {
+			t.Errorf("Check(%+v) = %v, want nil", good, err)
+		}
+	}
+
+	for _, bad := range []Answer{
+		{Session: SessionUp, State: StateNone, FinishedAttempt: attempt},
+		{Session: SessionUp, State: StateNone, FinishedAt: "2026-12-05T08:59:00Z"},
+		{Session: SessionUp, State: StateNone, FinishedAttempt: attempt[:31], FinishedAt: "2026-12-05T08:59:00Z"},
+		{Session: SessionUp, State: StateNone, FinishedAttempt: attempt, FinishedAt: "2026-12-05T08:59:00.5Z"},
+		{Session: SessionUp, State: StateNone, FinishedAttempt: attempt, FinishedAt: "2026-12-05T08:59:00+01:00"},
+	} {
+		if err := bad.Check(); !errors.Is(err, ErrMalformed) {
+			t.Errorf("Check(%+v) = %v, want ErrMalformed", bad, err)
+		}
+	}
+
+	for _, raw := range []string{`{"session":"up","state":"none","replaced":false}`,
+		`{"session":"up","state":"none","finished_attempt":""}`,
+		`{"session":"up","state":"none","finished_at":""}`} {
+		if _, err := ReadAnswer(strings.NewReader(raw + "\n")); !errors.Is(err, ErrMalformed) {
+			t.Errorf("%s was read (%v)", raw, err)
+		}
+	}
+
+	longest := Answer{Session: SessionRestarting, State: StateFinished, Event: EventUserPromptSubmit,
+		At: "2026-12-05T09:00:00Z", Exit: ExitUnknown, Restarts: MaxRestarts, StartRequest: strings.Repeat("9c", 16),
+		StartOutcome: StartNotStarted, Replaced: true, FinishedAttempt: attempt, FinishedAt: "2026-12-05T08:59:00Z"}
+
+	line, err := longest.encode()
+	if err != nil {
+		t.Fatalf("the longest answer was not written: %v", err)
+	}
+
+	if len(line) != 317 {
+		t.Errorf("the longest answer is %d bytes with its newline, not the 316 and one maxLine's comment names",
+			len(line))
+	}
+
+	if got, err := ReadAnswer(strings.NewReader(string(line))); err != nil || got != longest {
+		t.Fatalf("the longest answer read back as %+v (%v)", got, err)
+	}
+}

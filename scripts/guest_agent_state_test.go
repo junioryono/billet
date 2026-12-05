@@ -308,6 +308,7 @@ func TestTheWorkspaceStartsItsAgentStateServiceAndGoesOn(t *testing.T) {
 			restart := filepath.Join(dir, "agent-restart")
 			lineage := filepath.Join(dir, "agent-lineage")
 			ownerStart := filepath.Join(dir, "agent-owner-start")
+			finished := filepath.Join(dir, "agent-finished")
 			scoped := filepath.Join(agentDir, "state."+strings.Repeat("ab", 16)+".json")
 			exited := filepath.Join(agentDir, "exit."+strings.Repeat("ab", 16)+".json")
 			kept := filepath.Join(dir, "kept.json")
@@ -321,8 +322,8 @@ func TestTheWorkspaceStartsItsAgentStateServiceAndGoesOn(t *testing.T) {
 			}
 
 			if !tc.empty {
-				for _, f := range []string{kept, attempt, supervision, restart, lineage, ownerStart, scoped, exited, stray,
-					strayExit} {
+				for _, f := range []string{kept, attempt, supervision, restart, lineage, ownerStart, finished, scoped,
+					exited, stray, strayExit} {
 					if err := os.WriteFile(f, []byte(`{"state":"finished"}`), 0o600); err != nil {
 						t.Fatal(err)
 					}
@@ -391,7 +392,7 @@ echo after >>"$CALLS"
 			cmd.Env = append(os.Environ(), "CALLS="+calls, "GUEST_BILLET="+billet, "BILLET_AGENT_DIR="+agentDir,
 				"BILLET_AGENT_ATTEMPT_FILE="+attempt, "BILLET_AGENT_SUPERVISION_FILE="+supervision,
 				"BILLET_AGENT_RESTART_FILE="+restart, "BILLET_AGENT_LINEAGE_FILE="+lineage,
-				"BILLET_AGENT_OWNER_START_FILE="+ownerStart,
+				"BILLET_AGENT_OWNER_START_FILE="+ownerStart, "BILLET_AGENT_FINISHED_FILE="+finished,
 				"START="+map[bool]string{false: "0", true: "1"}[tc.startFails])
 
 			if out, err := cmd.CombinedOutput(); err != nil {
@@ -417,7 +418,8 @@ echo after >>"$CALLS"
 
 			cleared := !tc.noBillet && !tc.stuck && !tc.attemptStuck && !tc.supervisionStuck && !tc.empty &&
 				!tc.unlisted
-			for _, f := range []string{record, attempt, supervision, restart, lineage, ownerStart, scoped, exited} {
+			for _, f := range []string{record, attempt, supervision, restart, lineage, ownerStart, finished, scoped,
+				exited} {
 				if _, err := os.Lstat(f); cleared && !errors.Is(err, os.ErrNotExist) {
 					t.Errorf("the snapshot's %s is still there: %v", filepath.Base(f), err)
 				}

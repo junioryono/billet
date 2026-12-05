@@ -1533,3 +1533,178 @@ func TestASuspendWithNoSealingKeyIsRefusedNotAskedEveryPass(t *testing.T) {
 		t.Errorf("once a key is made the run's suspend is %q, want asked", run.Suspension)
 	}
 }
+
+// AN ATTEMPT THAT REPLACED ONE THAT ENDED AS IT BEGAN IS AN AGENT STARTED AGAIN (#1464): its start's
+// own fallback counted no restart, but the run is never failed as one whose agent did not start.
+func TestAReplacedAttemptIsNeverFailedAsNotStarted(t *testing.T) {
+	t.Parallel()
+
+	slot := time.Date(2026, 12, 3, 9, 0, 0, 0, time.UTC)
+
+	for _, replaced := range []bool{true, false} {
+		h := newHarness(t, schedule.EndKeep, 0)
+
+		h.clock.set(slot)
+		h.pass(t)
+		h.running(t, h.only(t))
+
+		h.clock.set(slot.Add(time.Minute))
+		h.pass(t)
+
+		h.agents.set(Agent{Read: true, Session: "up", State: "none", Replaced: replaced})
+		h.clock.set(slot.Add(13 * time.Minute))
+		h.pass(t)
+		h.clock.set(slot.Add(14 * time.Minute))
+		h.pass(t)
+
+		run := h.only(t)
+		if failed := run.Outcome == schedule.OutcomeFailed && run.Reason == schedule.ReasonAgentNotStarted; failed == replaced ||
+			replaced && run.State != schedule.RunRunning {
+			t.Errorf("replaced %t: the run is %s/%s/%s past the window", replaced, run.State, run.Outcome, run.Reason)
+		}
+	}
+}
+
+// A FINISH ITS GUEST LATCHED BEFORE ITS AGENT WAS STARTED AGAIN ENDS THE RUN FINISHED (#1464), though
+// the attempt that runs now has recorded nothing, or something else: a finish, a crash and a
+// restart between two reads is never lost.
+func TestAFinishLatchedAcrossARestartEndsTheRun(t *testing.T) {
+	t.Parallel()
+
+	slot := time.Date(2026, 12, 3, 9, 0, 0, 0, time.UTC)
+	finished := slot.Add(4 * time.Minute)
+
+	for name, agent := range map[string]Agent{
+		"its new attempt recorded nothing": {Read: true, Session: "up", State: "none", Restarts: 1,
+			FinishedAttempt: strings.Repeat("4b", 16), FinishedAt: finished},
+		"its new attempt is working": {Read: true, Session: "up", State: "working", Event: "UserPromptSubmit",
+			At: slot.Add(5 * time.Minute), Restarts: 1, FinishedAttempt: strings.Repeat("4b", 16), FinishedAt: finished},
+		// A FINISH, A RESTART AND A SECOND CRASH: its supervisor starting it again holds nothing back.
+		"its new attempt crashed too": {Read: true, Session: "restarting", State: "none", Restarts: 1,
+			FinishedAttempt: strings.Repeat("4b", 16), FinishedAt: finished},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			h := newHarness(t, schedule.EndKeep, 0)
+
+			h.clock.set(slot)
+			h.pass(t)
+			h.running(t, h.only(t))
+
+			h.clock.set(slot.Add(time.Minute))
+			h.pass(t)
+
+			h.agents.set(agent)
+			h.clock.set(slot.Add(6 * time.Minute))
+			h.pass(t)
+
+			run := h.only(t)
+			if run.Outcome != schedule.OutcomeFinished || run.State == schedule.RunRunning ||
+				run.AgentState != "finished" || !run.AgentAt.Equal(finished) || run.AgentRestarts != 1 {
+				t.Errorf("a run whose finish was latched is %s/%s, its agent %q at %v, %d restarts", run.State,
+					run.Outcome, run.AgentState, run.AgentAt, run.AgentRestarts)
+			}
+		})
+	}
+}
+
+// A RUN'S RECORD SAYS ITS AGENT WAS STARTED AGAIN (#1464): the most restarts its guest's supervisor
+// was seen to count, never fewer on a later read, and each start its owner asked counted once by
+// its identity, however many reads see it.
+func TestARunsRecordSaysItsAgentWasStartedAgain(t *testing.T) {
+	t.Parallel()
+
+	h := newHarness(t, schedule.EndKeep, 0)
+	slot := time.Date(2026, 12, 3, 9, 0, 0, 0, time.UTC)
+	working := Agent{Read: true, Session: "up", State: "working", Event: "UserPromptSubmit", At: slot.Add(time.Minute)}
+
+	h.clock.set(slot)
+	h.pass(t)
+	h.running(t, h.only(t))
+
+	h.clock.set(slot.Add(time.Minute))
+	h.pass(t)
+
+	steps := []struct {
+		restarts         int
+		request, outcome string
+		wantRestarts     int
+		wantOwnerStarts  int
+	}{
+		{restarts: 2, wantRestarts: 2},
+		{restarts: 1, wantRestarts: 2},
+		{restarts: 2, request: strings.Repeat("9c", 16), wantRestarts: 2, wantOwnerStarts: 1},
+		{restarts: 2, request: strings.Repeat("9c", 16), wantRestarts: 2, wantOwnerStarts: 1},
+		// MORE RESTARTS, THE SAME START: the start counted once.
+		{restarts: 3, request: strings.Repeat("9c", 16), wantRestarts: 3, wantOwnerStarts: 1},
+		{restarts: 3, request: strings.Repeat("7d", 16), wantRestarts: 3, wantOwnerStarts: 2},
+		// A NEW START BESIDE FEWER RESTARTS: the most kept.
+		{restarts: 1, request: strings.Repeat("5e", 16), wantRestarts: 3, wantOwnerStarts: 3},
+		// A START THAT STARTED NOTHING, OR IS STILL UNDER WAY, IS NO START OF IT: never counted.
+		{restarts: 3, request: strings.Repeat("6f", 16), outcome: "not_started", wantRestarts: 3,
+			wantOwnerStarts: 3},
+		{restarts: 3, request: strings.Repeat("8a", 16), outcome: "starting", wantRestarts: 3, wantOwnerStarts: 3},
+		{restarts: 3, request: strings.Repeat("8a", 16), outcome: "ended", wantRestarts: 3, wantOwnerStarts: 4},
+	}
+
+	for i, s := range steps {
+		// A CONTROLLER THAT TAKES OVER (#1464): from the fourth step on, another reads the same
+		// ledger, its memory empty, and never counts a start the first counted.
+		if i == 3 {
+			c, err := New(Deps{Alloc: h.a, Proofs: h.req, Removals: h.req, Agents: h.agents, Branches: branches{},
+				PullRequests: pulls{}, Homes: true, Settings: config.ScheduleSettings{Timezone: "UTC",
+					MaxPerOwner: 10, ConcurrentRuns: 2, RunsPerDay: 24, Grace: 15 * time.Minute}},
+				WithClock(h.clock.now))
+			if err != nil {
+				t.Fatalf("New: %v", err)
+			}
+
+			h.c = c
+		}
+
+		agent := working
+		agent.Restarts, agent.StartRequest, agent.StartOutcome = s.restarts, s.request, s.outcome
+		if s.request != "" && s.outcome == "" {
+			agent.StartOutcome = "started"
+		}
+
+		h.agents.set(agent)
+		h.clock.set(slot.Add(time.Duration(i+2) * time.Minute))
+		h.pass(t)
+
+		if run := h.only(t); run.AgentRestarts != s.wantRestarts || run.AgentOwnerStarts != s.wantOwnerStarts ||
+			s.request != "" && (s.outcome == "" || s.outcome == "ended") && run.AgentOwnerStartRequest != s.request {
+			t.Errorf("step %d: the run records %d restarts and %d owner's starts (last %q), want %d and %d", i,
+				run.AgentRestarts, run.AgentOwnerStarts, run.AgentOwnerStartRequest, s.wantRestarts, s.wantOwnerStarts)
+		}
+	}
+}
+
+// A RUN WHOSE OWN ATTEMPT RECORDED IT FINISHED IS RECORDED AS ITS HOOKS SAID (#1464), its event and
+// time kept, whatever finish was latched beside it.
+func TestAnAttemptsOwnFinishedOutranksALatch(t *testing.T) {
+	t.Parallel()
+
+	slot := time.Date(2026, 12, 3, 9, 0, 0, 0, time.UTC)
+	own := slot.Add(5 * time.Minute)
+
+	h := newHarness(t, schedule.EndKeep, 0)
+
+	h.clock.set(slot)
+	h.pass(t)
+	h.running(t, h.only(t))
+
+	h.clock.set(slot.Add(time.Minute))
+	h.pass(t)
+
+	h.agents.set(Agent{Read: true, Session: "restarting", State: "finished", Event: "Stop", At: own, Restarts: 1,
+		FinishedAttempt: strings.Repeat("4b", 16), FinishedAt: slot.Add(6 * time.Minute)})
+	h.clock.set(slot.Add(7 * time.Minute))
+	h.pass(t)
+
+	if run := h.only(t); run.Outcome != schedule.OutcomeFinished || run.AgentEvent != "Stop" || !run.AgentAt.Equal(own) {
+		t.Errorf("a run whose attempt recorded it finished is %s, its agent %q at %v, want finished, Stop at %v",
+			run.Outcome, run.AgentEvent, run.AgentAt, own)
+	}
+}
