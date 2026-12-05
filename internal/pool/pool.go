@@ -371,7 +371,7 @@ func (p *Pool) shrink(ctx context.Context, orders []alloc.PoolOrder, quiet map[c
 			// choice's host could place keeps no host of this one.
 			choice, known := Choice{}, false
 			if o := byID[h.Order]; o != nil {
-				if j := slices.IndexFunc(a.Choices, func(c Choice) bool { return c.Source == o.Source && c.Shape == o.Shape }); j >= 0 {
+				if j := slices.IndexFunc(a.Choices, shapeOf(o).is); j >= 0 {
 					choice, known = a.Choices[j], true
 				}
 			}
@@ -461,7 +461,16 @@ type counts struct {
 }
 
 // shape is the source and shape an order was placed as.
-type shape struct{ source, shape string }
+type shape struct{ source, shape, location string }
+
+// shapeOf is the source, shape and location an order was placed as.
+func shapeOf(o *alloc.PoolOrder) shape { return shape{o.Source, o.Shape, o.Location} }
+
+// is reports whether a choice is the one an order was placed as: its source, shape and
+// location, since one source's shape in two locations is two choices.
+func (sh shape) is(c Choice) bool {
+	return c.Source == sh.source && c.Shape == sh.shape && c.Location == sh.location
+}
 
 // planned is a number of hosts of one choice a step orders.
 type planned struct {
@@ -483,9 +492,10 @@ type part struct {
 // plan is the hosts of each choice the waiting work needs, in the order of the choices.
 // Each tier's work goes to the first choice not passed over whose host could place it,
 // so a tier only a later choice could place is ordered for beside one an earlier choice
-// can. Each host coming takes its offer from its own choice's part, or, where its choice
-// has none now, from the first it could serve, never from work another choice's hosts
-// were ordered for. A part whose need cannot be told (its choice unsized, a tier
+// can. Each host coming fills its own choice's part first, never taking work another
+// choice's hosts were ordered for before they could; its room left, and the room of
+// hosts whose choice has no part now, then fill any part's work it can, in part order,
+// and a part such room covers whole has something coming. A part whose need cannot be told (its choice unsized, a tier
 // uncounted, a host coming for it of a size billet does not know) grows one host at a
 // time while none is coming for it.
 func (p *Pool) plan(a Policy, orders []alloc.PoolOrder, short *shortfall, coming []shape) []planned {
@@ -515,7 +525,7 @@ func (p *Pool) plan(a Policy, orders []alloc.PoolOrder, short *shortfall, coming
 	}
 	var spare []room
 	for _, sh := range coming {
-		i := slices.IndexFunc(a.Choices, func(c Choice) bool { return c.Source == sh.source && c.Shape == sh.shape })
+		i := slices.IndexFunc(a.Choices, sh.is)
 		if i < 0 {
 			// A SHAPE NO CHOICE NAMES NOW could be serving any of it.
 			for _, pt := range parts {
@@ -557,7 +567,10 @@ func (p *Pool) plan(a Policy, orders []alloc.PoolOrder, short *shortfall, coming
 		spare = append(spare, pt.rooms...)
 	}
 	for _, pt := range parts {
-		if pt.work.fill(spare) {
+		// A BLIND PART ORDERS NOTHING while its host is coming, so it takes no room
+		// another part could use; and room that covers only part of a part's work is no
+		// reason to hold its growth.
+		if !pt.blind && pt.work.fill(spare) && !pt.work.any() {
 			pt.coming++
 		}
 	}
@@ -597,7 +610,7 @@ func count(orders []alloc.PoolOrder, arch config.Arch) counts {
 			case o.NodeName == "" && o.JoinHold == "":
 				// A HELD ORDER IS NOT ON ITS WAY: its host joins only once a person acts,
 				// and counting it would stop growth for demand until then.
-				c.coming = append(c.coming, shape{o.Source, o.Shape})
+				c.coming = append(c.coming, shapeOf(o))
 			}
 		case alloc.PoolSealed, alloc.PoolReleased:
 			c.active++
@@ -884,7 +897,7 @@ func (p *Pool) settling(ctx context.Context, orders []alloc.PoolOrder) (map[conf
 		if o == nil || h.Joined.IsZero() || !h.Since.Equal(h.Joined) || p.now().Sub(h.Joined) >= p.cfg.DemandFreshness {
 			continue
 		}
-		out[h.Arch] = append(out[h.Arch], shape{o.Source, o.Shape})
+		out[h.Arch] = append(out[h.Arch], shapeOf(o))
 	}
 
 	return out, nil

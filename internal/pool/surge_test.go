@@ -1100,3 +1100,68 @@ func TestAStepThatOrderedReleasesNothing(t *testing.T) {
 		t.Fatalf("a step that ordered asked the release of %v", got)
 	}
 }
+
+// ONE SOURCE'S SHAPE IN TWO LOCATIONS IS TWO CHOICES: a host coming from one location is
+// its own part's, not the other's, nor a part of another source's, so neither orders
+// past it.
+func TestAHostComingIsMatchedByItsLocation(t *testing.T) {
+	t.Parallel()
+	phx := Choice{Source: "second", Shape: "s2.c2.small", Location: "PHX"}
+	ash := Choice{Source: "second", Shape: "s2.c2.small", Location: "ASH"}
+	r := newRig(t, Policy{Max: 20, Choices: []Choice{sizedChoice(), phx, ash}}, shapedTier("narrow"),
+		shapedAs("wide", 32, 128*config.GiB))
+	r.ledger.orders = append(r.ledger.orders,
+		alloc.PoolOrder{ID: "o-refused", Source: "second", Scope: "second:acct", Shape: "s2.c2.small", Location: "PHX",
+			Arch: config.ArchX64, State: alloc.PoolRefused, FirstAttempt: r.now, Updated: r.now},
+		alloc.PoolOrder{ID: "o-ash", Source: "second", Scope: "second:acct", Shape: "s2.c2.small", Location: "ASH",
+			Arch: config.ArchX64, State: alloc.PoolPlaced, HostID: "host-ash", FirstAttempt: r.now, Updated: r.now})
+	r.reportShort("narrow", jobs(4))
+	r.reportShort("wide", jobs(1))
+	step(t, r)
+	if first, second := len(r.first.requests()), len(r.second.requests()); first != 1 || second != 0 {
+		t.Fatalf("an ASH host coming for the wide work, PHX refused: ordered %d sized and %d phoenixNAP, want 1 and 0",
+			first, second)
+	}
+}
+
+// ROOM THAT COVERS ONLY PART OF A PART'S WORK HOLDS NONE OF ITS GROWTH: an unsized
+// choice's part a big host coming covers by half still grows one host at a time.
+func TestRoomCoveringPartOfAPartHoldsNoneOfItsGrowth(t *testing.T) {
+	t.Parallel()
+	_, big := smallAndBig()
+	r := newRig(t, Policy{Max: 20, Choices: []Choice{metalChoice(), big}}, shapedTier("narrow"))
+	r.ledger.orders = append(r.ledger.orders, alloc.PoolOrder{
+		ID: "o-big", Source: "second", Scope: "second:acct", Shape: "s2.c2.small", Location: "PHX",
+		Arch: config.ArchX64, State: alloc.PoolPlaced, HostID: "host-big", FirstAttempt: r.now, Updated: r.now,
+	})
+	r.reportShort("narrow", jobs(8))
+	step(t, r)
+	if got := len(r.first.requests()); got != 1 {
+		t.Fatalf("eight jobs, four of which a big host coming will take: ordered %d metal hosts, want 1", got)
+	}
+}
+
+// A BLIND PART TAKES NO ROOM: a part waiting for a host of a size billet does not know
+// orders nothing anyway, so the room a refused choice's host has goes to a part it
+// covers.
+func TestABlindPartTakesNoRoom(t *testing.T) {
+	t.Parallel()
+	smallMetal := Choice{Source: "first", Shape: "z1d.metal", WholeVCPU: 8, WholeMemory: 32 * config.GiB}
+	big := Choice{Source: "second", Shape: "s2.c2.small", Location: "PHX", VCPU: 16, Memory: 64 * config.GiB}
+	refused := Choice{Source: "second", Shape: "s2.c2.small", Location: "ASH", VCPU: 16, Memory: 64 * config.GiB}
+	r := newRig(t, Policy{Max: 20, Choices: []Choice{smallMetal, big, refused}}, shapedTier("narrow"),
+		shapedAs("wide", 16, 64*config.GiB))
+	r.ledger.orders = append(r.ledger.orders,
+		alloc.PoolOrder{ID: "o-small", Source: "first", Scope: "first:us-west-2", Shape: "z1d.metal",
+			Arch: config.ArchX64, State: alloc.PoolPlaced, HostID: "host-small", FirstAttempt: r.now, Updated: r.now},
+		alloc.PoolOrder{ID: "o-refused", Source: "second", Scope: "second:acct", Shape: "s2.c2.small", Location: "ASH",
+			Arch: config.ArchX64, State: alloc.PoolRefused, FirstAttempt: r.now, Updated: r.now},
+		alloc.PoolOrder{ID: "o-ash", Source: "second", Scope: "second:acct", Shape: "s2.c2.small", Location: "ASH",
+			Arch: config.ArchX64, State: alloc.PoolPlaced, HostID: "host-ash", FirstAttempt: r.now, Updated: r.now})
+	r.reportShort("narrow", jobs(4))
+	r.reportShort("wide", jobs(1))
+	step(t, r)
+	if first, second := len(r.first.requests()), len(r.second.requests()); first != 0 || second != 0 {
+		t.Fatalf("a blind narrow part and a wide one an ASH host covers: ordered %d and %d, want none", first, second)
+	}
+}
