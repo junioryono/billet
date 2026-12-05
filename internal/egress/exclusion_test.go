@@ -345,7 +345,11 @@ func TestAClosedHostChangesNothing(t *testing.T) {
 		t.Errorf("a closed host changed the tables: %q", ran)
 	}
 
-	// AND THE EXCLUSION IS FREE FOR THE NEXT PROCESS, the closed host's guest ended.
+	// AND THE EXCLUSION IS FREE FOR THE NEXT PROCESS, the closed host's guest ended: once nothing
+	// still holds a copy of the closed host's descriptor (waitReleased), which a child another
+	// test forked meanwhile holds until its exec; a host that kept it fails the wait.
+	waitReleased(t, h.owner.path)
+
 	next2 := aHost(t, f, WithExclusionFile(h.owner.path), WithLinkProbe(func(string) (bool, error) { return false, nil }))
 	next2.Prepare(t.Context())
 

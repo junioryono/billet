@@ -248,7 +248,7 @@ func printKeyReport(out io.Writer, report app.SealingKeysReport, dir string) {
 
 		held := heldWords(k.Held, dir)
 		if k.Remote {
-			held = remoteWords(k.Held, k.Probed, k.Key.Ref)
+			held = remoteWords(k.Held, k.Probed, app.WaitedOn(k.Key), k.Key.Ref)
 		}
 
 		fmt.Fprintf(out, "key %s  %-8s  made %s by %s  %s\n", k.Key.ID, k.Key.State, k.Key.CreatedAt,
@@ -262,9 +262,11 @@ func printKeyReport(out io.Writer, report app.SealingKeysReport, dir string) {
 }
 
 // remoteWords says what this host can do with a key held in AWS KMS, as a probe
-// answered.
-func remoteWords(held error, probed bool, ref string) string {
+// answered; a key values do not wait on (waited false) is never asked.
+func remoteWords(held error, probed, waited bool, ref string) string {
 	switch {
+	case !probed && !waited:
+		return "held in AWS KMS as " + ref + "; retired and wraps nothing, so not asked"
 	case !probed:
 		return "held in AWS KMS as " + ref + "; not asked here"
 	case held == nil:

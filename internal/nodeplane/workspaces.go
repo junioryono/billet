@@ -267,6 +267,9 @@ func (p *Plane) WorkspaceCommand(
 	// deployment requires it (#1437): placement read the process registered then.
 	pend.needsOwnAddress = p.requireOwnAddress && nodeapi.LaunchesWorkspace(kind)
 
+	// A BROWSER SESSION'S START ONLY AT A SITE server.browsers.sites NAMES, as placement chose.
+	pend.needsBrowserSite = kind == nodeapi.CommandBrowserLaunch
+
 	// A BROWSER SESSION ONLY TO A PROCESS THAT KNOWS ONE (VersionBrowserSessions, #1022):
 	// an older one would ignore its Browser and start nothing it could answer for.
 	if kind == nodeapi.CommandBrowserLaunch {
@@ -293,6 +296,12 @@ func (p *Plane) WorkspaceCommand(
 	if body.Application != nil || kind == nodeapi.CommandGoldenHeld ||
 		body.Deliveries.Has(nodeapi.DeliveryGoldenBuildToken) {
 		pend.minWire = max(pend.minWire, nodeapi.VersionApplicationStarts)
+	}
+
+	// AND ONE NAMING REGISTRIES ONLY TO A PROCESS THAT READS THEM (VersionBuildRegistries, #1513):
+	// an older one refuses its declaration unread, whichever caller forgot to say so.
+	if body.Application != nil {
+		pend.minWire = max(pend.minWire, body.Application.Wire())
 	}
 
 	// A FULL EGRESS OR A DENY LIST ONLY TO A PROCESS THAT APPLIES THEM (VersionWorkspacePublic,

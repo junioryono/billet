@@ -157,7 +157,7 @@ func digestOf(body string) string {
 // casService is a cache service with one session whose tier enables the Go
 // and Bazel caches.
 func casService(
-	t *testing.T, trust provider.TrustClass, spec *config.CacheSpec, storage *fakeCacheStore,
+	t *testing.T, trust provider.TrustClass, spec *config.CacheSpec, storage storecontract.Store,
 ) (*CacheService, *deviceVolumes, string, string) {
 	t.Helper()
 

@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 
@@ -154,7 +155,7 @@ func (a *Allocator) CreateBrowserSession(ctx context.Context, req BrowserSession
 
 		node, site, cost, ok, err := a.placeWorkspaceCompute(ctx, tx, golden.VCPU, golden.Memory,
 			func(n nodeRow, c workspaceCaps) bool {
-				return c.browsers && n.wire >= minWire &&
+				return c.browsers && n.wire >= minWire && a.browserSiteOffered(n.site) &&
 					n.provider == golden.Provider && c.store == golden.StoreID && matching[n.name] &&
 					(golden.Shared || present[n.name])
 			})
@@ -164,8 +165,8 @@ func (a *Allocator) CreateBrowserSession(ctx context.Context, req BrowserSession
 
 		if !ok {
 			return fmt.Errorf("%w for a browser session of golden %s: no host that runs browser sessions on its "+
-				"store, with its fingerprint, has %d vCPU and %s free", ErrNoCapacity, golden.ID, golden.VCPU,
-				golden.Memory)
+				"store%s, with its fingerprint, has %d vCPU and %s free", ErrNoCapacity, golden.ID,
+				a.browserSiteWords(), golden.VCPU, golden.Memory)
 		}
 
 		sessionID, err := newLeaseID()
@@ -215,6 +216,22 @@ func (a *Allocator) CreateBrowserSession(ctx context.Context, req BrowserSession
 	}
 
 	return s, compute, nil
+}
+
+// browserSiteOffered says whether a session may be placed at site: every site when none is
+// configured.
+func (a *Allocator) browserSiteOffered(site string) bool {
+	return a.browserSites == nil || (site != "" && slices.Contains(a.browserSites, site))
+}
+
+// browserSiteWords is what a refused placement says of server.browsers.sites: nothing when it
+// names none.
+func (a *Allocator) browserSiteWords() string {
+	if a.browserSites == nil {
+		return ""
+	}
+
+	return " at a site server.browsers.sites names"
 }
 
 // checkBrowserRequest refuses a request whose fields billet does not keep, before

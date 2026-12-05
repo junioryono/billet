@@ -43,8 +43,9 @@ const (
 )
 
 var (
-	_ storecontract.Store        = (*Client)(nil)
-	_ storecontract.DeviceProver = (*Client)(nil)
+	_ storecontract.Store           = (*Client)(nil)
+	_ storecontract.DeviceProver    = (*Client)(nil)
+	_ storecontract.NamedCandidates = (*Client)(nil)
 )
 
 type filesystemVerifier func(context.Context, string) (storecontract.Filesystem, error)
@@ -424,7 +425,11 @@ func (c *Client) Create(
 		return storecontract.Volume{}, fmt.Errorf("ceph: create cache volume for %q: %w", key, err)
 	}
 
-	if err := c.markMapper(ctx, handle); err != nil {
+	// AND THE KEY IT IS FOR, which a clone of the volume copies as it copies the mapper,
+	// so a candidate a crash cut short before its own metadata still says whose it is and
+	// can be given back (#1523), as a candidate of a cloned volume already could.
+	if err := errors.Join(c.markMapper(ctx, handle),
+		c.metaSet(ctx, handle, cacheMetaPrefix+"key", cacheDigest(key))); err != nil {
 		cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), MapTimeout)
 		defer cancel()
 
@@ -594,6 +599,64 @@ func (c *Client) snapshotAt(
 	volume storecontract.Volume,
 	now time.Time,
 ) (storecontract.Candidate, error) {
+	return c.snapshotNamedAt(ctx, volume, now, "")
+}
+
+// CandidateName names the candidate a SnapshotAs of a volume of key will make: a
+// generation's name, `cache-g-<second>-<24 hex>`, which nothing holds yet, so a caller
+// records it before the candidate exists and can discard it whatever happens next
+// (#1523).
+func (c *Client) CandidateName(key string) (string, error) {
+	if err := checkCacheKey(key); err != nil {
+		return "", err
+	}
+
+	return cacheName("g", c.now())
+}
+
+// SnapshotAs is Snapshot, making the candidate under name, which CandidateName gave.
+//
+// A NAME THE POOL ALREADY LISTS IS REFUSED BEFORE ANYTHING IS DONE, and a clone that
+// finds its name taken leaves that image alone: a failed snapshot's cleanup removes
+// its candidate, and a name given twice would otherwise have it remove an image this
+// call never made, a published generation among them.
+func (c *Client) SnapshotAs(
+	ctx context.Context,
+	volume storecontract.Volume,
+	name string,
+) (storecontract.Candidate, error) {
+	return c.snapshotAsAt(ctx, volume, name, time.Now())
+}
+
+func (c *Client) snapshotAsAt(
+	ctx context.Context,
+	volume storecontract.Volume,
+	name string,
+	now time.Time,
+) (storecontract.Candidate, error) {
+	if kind, _, ok := cacheImageName(name); !ok || kind != "g" {
+		return storecontract.Candidate{}, fmt.Errorf("ceph: %s is not a name CandidateName gives",
+			bounded(name))
+	}
+
+	handle := c.cfg.CachePool + "/" + name
+	if _, err := c.rbdCmd(ctx, true, "info", handle); err == nil {
+		return storecontract.Candidate{}, fmt.Errorf("ceph: candidate %s already exists, so it is not made "+
+			"again", handle)
+	} else if !isNoSuchFile(err) {
+		return storecontract.Candidate{}, fmt.Errorf("ceph: tell whether candidate %s exists: %w", handle, err)
+	}
+
+	return c.snapshotNamedAt(ctx, volume, now, name)
+}
+
+// snapshotNamedAt is Snapshot and SnapshotAs; an empty name names the candidate here.
+func (c *Client) snapshotNamedAt(
+	ctx context.Context,
+	volume storecontract.Volume,
+	now time.Time,
+	name string,
+) (storecontract.Candidate, error) {
 	if err := checkCacheKey(volume.Key); err != nil {
 		return storecontract.Candidate{}, err
 	}
@@ -652,22 +715,27 @@ func (c *Client) snapshotAt(
 			fmt.Errorf("ceph: snapshot cache %q: %w", volume.Key, err))
 	}
 
-	candidateName, err := cacheName("g", now)
-	if err != nil {
-		return storecontract.Candidate{}, c.cleanupSnapshotFailure(ctx, volume, stage, "", err)
+	candidateName := name
+	if candidateName == "" {
+		candidateName, err = cacheName("g", now)
+		if err != nil {
+			return storecontract.Candidate{}, c.cleanupSnapshotFailure(ctx, volume, stage, "", err)
+		}
 	}
 
 	handle := c.cfg.CachePool + "/" + candidateName
 	if depth >= maxCacheCloneDepth {
 		if err := c.compactCacheCandidate(ctx, stage, handle, generation); err != nil {
 			return storecontract.Candidate{}, c.cleanupSnapshotFailure(
-				ctx, volume, stage, handle, err,
+				ctx, volume, stage, madeUnless(err, handle), err,
 			)
 		}
 		depth = 0
 	} else {
 		if _, err := c.rbdCmd(ctx, false, "clone", stage, handle, "--image-feature", cacheImageFeatures); err != nil {
-			return storecontract.Candidate{}, c.cleanupSnapshotFailure(ctx, volume, stage, handle,
+			err = nameTaken(err)
+
+			return storecontract.Candidate{}, c.cleanupSnapshotFailure(ctx, volume, stage, madeUnless(err, handle),
 				fmt.Errorf("ceph: clone immutable candidate for %q: %w", volume.Key, err))
 		}
 
@@ -834,7 +902,7 @@ func (c *Client) compactCacheImage(ctx context.Context, source, destination stri
 	// a compacted lineage of a `layering`-only volume would stay one.
 	if _, err := c.run(compactCtx, c.bin, append(c.identity(), "clone", source, destination,
 		"--image-feature", cacheImageFeatures)); err != nil {
-		return fmt.Errorf("ceph: compact cache lineage: %w", err)
+		return fmt.Errorf("ceph: compact cache lineage: %w", nameTaken(err))
 	}
 	if _, err := c.run(compactCtx, c.bin, append(c.identity(),
 		noBlocklist("flatten", destination)...)); err != nil {
@@ -858,6 +926,132 @@ func (c *Client) removePartialCompaction(ctx context.Context, image string) erro
 	}
 
 	return nil
+}
+
+// DiscardCandidate removes the candidate name, which SnapshotAs made for key, unless
+// the cache index names it (#1523).
+//
+// WHETHER A RECORD NAMES IT IS READ UNDER THE CACHE LOCK, which PublishCAS holds while
+// it writes a generation's record and its pointer: a record naming the candidate is a
+// publication that landed, whatever its caller was told, and it is kept. Nothing else
+// can name a candidate no publication recorded (a clone is made only of a pointer's or
+// a record's generation, and its own publication is the caller's, given up), so once
+// that is read the removal needs no lock, and a flattened candidate's, which deletes
+// every object it holds, holds no publisher up. A candidate that names another key, or
+// that this host maps, is kept and said; one that is gone, or was never made, is
+// nothing to remove.
+//
+// `rbd rm`, AS EVICTION REMOVES A GENERATION, never the trash: rbd refuses an image
+// another client has open, which the trash would not.
+func (c *Client) DiscardCandidate(ctx context.Context, key, name string) error {
+	if err := checkCacheKey(key); err != nil {
+		return err
+	}
+
+	if kind, _, ok := cacheImageName(name); !ok || kind != "g" {
+		return fmt.Errorf("ceph: %s is not a candidate's name", bounded(name))
+	}
+
+	handle := c.cfg.CachePool + "/" + name
+
+	// ITS OWN WORD FIRST, which needs no lock and never changes once it is made: a candidate
+	// that is not this caller's costs no wait on the lock every writer waits on.
+	out, err := c.rbdCmd(ctx, true, "image-meta", "list", handle)
+	if err != nil && isNoSuchFile(err) {
+		return nil
+	}
+
+	if err != nil {
+		return fmt.Errorf("ceph: read the metadata of candidate %s: %w", handle, err)
+	}
+
+	metadata := map[string]string{}
+	if len(trimSpace(out)) > 0 {
+		if err := json.Unmarshal(out, &metadata); err != nil || metadata == nil {
+			return fmt.Errorf("ceph: %s did not answer with the metadata of %s as a json object", c.bin, handle)
+		}
+	}
+
+	// THE KEY IT WAS MADE FOR, AND THE NODE, BY A POSITIVE MATCH, as its own record or the
+	// one its writer's clone gave it: an image that does not say it is this key's, or this
+	// node's when this client maps for one, is never this caller's to remove. One a crash
+	// left before either was written is the store's eviction's.
+	if made := metadata[cacheMetaPrefix+"key"]; made != cacheDigest(key) {
+		return fmt.Errorf("ceph: %s does not say it is a candidate of the key it was given, so it is kept", handle)
+	}
+
+	// A CLIENT THAT MAPS FOR NO NODE CAN PROVE NO CANDIDATE ITS OWN, and removes none.
+	if c.owner == "" || metadata[mapperKey] != c.owner {
+		return fmt.Errorf("ceph: %s does not say this node made it, so it is kept", handle)
+	}
+
+	recorded := false
+	if err := c.withCacheLock(ctx, time.Now(), func(time.Time) error {
+		index, err := c.wholeCacheIndex(ctx)
+		if err != nil {
+			return err
+		}
+
+		recorded = strings.Contains(index, name)
+
+		return nil
+	}); err != nil {
+		return err
+	}
+
+	if recorded {
+		return nil
+	}
+
+	// EVERY MAPPING OF THE NAME, ANY POOL'S, AND A TABLE THAT CANNOT SAY WHOSE A ROW IS
+	// KEEPS IT: the purge before the removal acts whatever rbd then refuses.
+	mapped, err := c.mappedHere(ctx, name)
+	if err != nil {
+		return err
+	}
+
+	if mapped {
+		return fmt.Errorf("ceph: candidate %s is mapped on this host, so it is kept", handle)
+	}
+
+	if _, err := c.rbdCmd(ctx, false, noBlocklist("snap", "purge", handle)...); err != nil && !isNoSuchFile(err) {
+		return fmt.Errorf("ceph: purge the snapshots of candidate %s: %w", handle, err)
+	}
+
+	if err := c.removeCacheImage(ctx, handle); err != nil {
+		if isImageNotEmpty(err) {
+			return fmt.Errorf("ceph: a clone still reads candidate %s, so it is kept: %w", handle, err)
+		}
+
+		return err
+	}
+
+	return nil
+}
+
+// errNameTaken is a clone that answered its destination's name was taken (rbd's EEXIST,
+// 17, by exit status): an image this call never made.
+var errNameTaken = errors.New("the candidate's name was already taken")
+
+// nameTaken marks a clone's failure that says its destination's name was taken; any
+// other is returned as it is.
+func nameTaken(err error) error {
+	if exitedWith(err, 17) {
+		return fmt.Errorf("%w: %w", errNameTaken, err)
+	}
+
+	return err
+}
+
+// madeUnless is the candidate a failed snapshot's cleanup removes: handle, unless the
+// clone that would have made it said the name was taken. A later step's failure, its
+// freeze's above all, removes the candidate its clone made, whatever that step exited.
+func madeUnless(err error, handle string) string {
+	if errors.Is(err, errNameTaken) {
+		return ""
+	}
+
+	return handle
 }
 
 func (c *Client) cleanupSnapshotFailure(
@@ -2592,9 +2786,39 @@ func (c *Client) evictGenerations(
 		}
 	}
 
+	// UNRECORDED is a generation image no record of the index names: a candidate whose
+	// publication has not recorded it yet, or never will (abandonedCandidate).
+	//
+	// AND NO TEXT OF THE INDEX NAMES IT, as DiscardCandidate reads it: a record that does
+	// not decode still names what it names.
+	//
+	// READ WHOLE, AS ONE JSON OBJECT, never the plain listing the round's other reads
+	// split by line: here an absence is a permission, and a listing cut short would be
+	// one. A read that fails makes nothing unrecorded this round.
+	var (
+		indexText string
+		indexRead bool
+		indexErr  error
+	)
+	unrecorded := func(handle string) bool {
+		if len(generationKeys[handle]) > 0 || len(pointerKeys[handle]) > 0 || protected[handle] {
+			return false
+		}
+
+		if !indexRead {
+			indexRead = true
+			if indexText, indexErr = c.wholeCacheIndex(ctx); indexErr != nil {
+				failures = append(failures, fmt.Errorf("ceph: no unrecorded candidate is judged this round: %w",
+					indexErr))
+			}
+		}
+
+		return indexErr == nil && !strings.Contains(indexText, strings.TrimPrefix(handle, c.cfg.CachePool+"/"))
+	}
+
 	generations := make([]string, 0, len(images))
 	for _, name := range images {
-		kind, _, ok := cacheImageName(name)
+		kind, named, ok := cacheImageName(name)
 		if !ok || kind != "g" {
 			continue
 		}
@@ -2603,7 +2827,10 @@ func (c *Client) evictGenerations(
 		switch mode {
 		case evictExpired:
 		case evictSuperseded:
-			if !superseded(handle) {
+			// AND AN ABANDONED CANDIDATE, which keeps every superseded generation of its
+			// lineage behind it, so the sweep that takes those takes it first.
+			// ITS AGE FIRST, which costs nothing, before the whole index is read.
+			if !superseded(handle) && (now.Sub(named) < abandonedCandidateAge || !unrecorded(handle)) {
 				continue
 			}
 		case evictPressure:
@@ -2623,6 +2850,8 @@ func (c *Client) evictGenerations(
 
 		generations = append(generations, name)
 	}
+
+	candidates := c.candidateJudge(images)
 
 	var (
 		order  []string
@@ -2687,6 +2916,38 @@ func (c *Client) evictGenerations(
 			age = olderThan
 		case superseded(handle):
 			age = supersededGrace
+		case unrecorded(handle):
+			// A CANDIDATE THAT CANNOT BE JUDGED ABANDONED IS JUDGED AS BEFORE: the sweep
+			// leaves it, and the full pass by the retention every unrecorded image had.
+			// WITHIN WHAT THE ROUND HAS LEFT OF ITS BUDGET, so the cluster's clock's probes
+			// cannot hold the lock past it, each under its own bound.
+			judgeCtx, endJudgement := context.WithTimeout(ctx, max(budget-c.now().Sub(started), 0))
+			abandoned, err := candidates.abandoned(judgeCtx, name, now)
+			endJudgement()
+			if err != nil {
+				failures = append(failures, fmt.Errorf("ceph: judge unrecorded candidate %s: %w", handle, err))
+			}
+
+			// ITS JUDGEMENT ASKED RBD UNDER THE LOCK, whatever it answered, so the budget
+			// is asked again before anything adds to it; and one that spent it is passed
+			// over by the next pass, which reaches it again when its order comes round, so
+			// a judgement slow every time cannot hold back every generation behind it.
+			if err := overBudget(fmt.Sprintf("%d generation(s) after %s", len(order)-i-1, name)); err != nil {
+				if cursor != nil {
+					c.evictMu.Lock()
+					*cursor = name
+					c.evictMu.Unlock()
+				}
+
+				return done(err)
+			}
+
+			switch {
+			case abandoned:
+				age = abandonedCandidateAge
+			case mode == evictSuperseded:
+				continue
+			}
 		}
 
 		gone, err := c.evictGeneration(ctx, name, handle, age, now, generationMetadata[handle])

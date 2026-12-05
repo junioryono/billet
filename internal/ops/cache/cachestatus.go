@@ -23,6 +23,7 @@ func cmdCacheStatus(ctx context.Context, env cli.Env, args []string) error {
 	fs := cli.NewFlagSet("billet cache status", env.Stdout)
 	cfgPath := cli.AddConfigFlag(fs)
 	since := fs.Duration("since", 24*time.Hour, "how far back to count what the caches did")
+	why := fs.String("why", "", "a cache key whose superseded generations are each explained, asking rbd")
 	if err := cli.Parse(fs, args); err != nil {
 		return err
 	}
@@ -35,7 +36,7 @@ func cmdCacheStatus(ctx context.Context, env cli.Env, args []string) error {
 	}
 
 	printTierCaches(env.Stdout, cfg.Tiers)
-	reportKeyGenerations(ctx, env.Stdout, cfg, time.Now())
+	reportKeyGenerations(ctx, env.Stdout, cfg, time.Now(), *why)
 
 	if cfg.Server == nil {
 		fmt.Fprintln(env.Stdout, "\nno server section, so no central kill switch to read")

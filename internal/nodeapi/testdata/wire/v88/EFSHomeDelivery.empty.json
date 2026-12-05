@@ -1,0 +1,12 @@
+{
+  "file_system": "",
+  "region": "",
+  "access_point": "",
+  "access_point_arn": "",
+  "mount_targets": null,
+  "uid": 0,
+  "access_key_id": "",
+  "secret_access_key": null,
+  "session_token": null,
+  "expires_at": "0001-01-01T00:00:00Z"
+}

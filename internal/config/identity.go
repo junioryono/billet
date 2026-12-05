@@ -24,8 +24,8 @@ import (
 // those quietly changes which deployment or which target the config names, and
 // the operator never sees that it happened — so billet says so and keeps their
 // own bytes in the diagnostic. The set is: sites[].name, tiers[].site,
-// node.site, github.org, github.repository, targets[].org,
-// targets[].repository and tiers[].runner_group.
+// node.site, server.browsers.sites[], github.org, github.repository,
+// targets[].org, targets[].repository and tiers[].runner_group.
 //
 // Node names, tier labels and target names need nothing here: labelRe admits no
 // whitespace at all, and applyDefaults writes trimNodeName's result back before

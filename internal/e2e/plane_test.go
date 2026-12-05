@@ -43,6 +43,7 @@ import (
 	"github.com/junioryono/billet/internal/browserctl"
 	"github.com/junioryono/billet/internal/config"
 	"github.com/junioryono/billet/internal/dispatch"
+	"github.com/junioryono/billet/internal/egress"
 	"github.com/junioryono/billet/internal/fakeactions"
 	billetgithub "github.com/junioryono/billet/internal/github"
 	"github.com/junioryono/billet/internal/node"
@@ -646,12 +647,6 @@ func nodeHomesOf(t *testing.T, sc stackConfig, deployment string) map[string]nod
 // withLeaseTTL gives the stack's allocator a lease TTL a test can outlive.
 func withLeaseTTL(d time.Duration) stackOpt { return func(c *stackConfig) { c.leaseTTL = d } }
 
-// withWorkspaceOptions gives the workspace controller opts after every other, so each
-// replaces what the configuration built.
-func withWorkspaceOptions(opts ...workspacectl.Option) stackOpt {
-	return func(c *stackConfig) { c.workspaceOpts = append(c.workspaceOpts, opts...) }
-}
-
 // withWriteAccess proves the stack's workspace owners, and mints their tokens, with access.
 func withWriteAccess(access workspacectl.WriteAccess) stackOpt {
 	return func(c *stackConfig) { c.writeAccess = access }
@@ -1245,6 +1240,13 @@ func startNodeLoop(t *testing.T, log *slog.Logger, addr string, np nodeProcess) 
 
 	// A GENERATION SEALED UNDER ITS WORKSPACE'S KEY, as `billet node` seals one (#514).
 	runnerOpts = append(runnerOpts, node.WithGenerationSealers(app.NodeGenerationSealers(np.deployment)))
+
+	// ITS PROVIDER'S RECORD OF ITS GUESTS' NETWORKS, as `billet node` hands its runner the
+	// Firecracker provider's (app's nodeEgressOptions), so what a guest's resolver refused is
+	// read where production reads it (#1513).
+	if fc, ok := np.provider.(interface{ EgressHost() *egress.Host }); ok && fc.EgressHost() != nil {
+		runnerOpts = append(runnerOpts, node.WithEgress(fc.EgressHost(), false))
+	}
 
 	runner := app.NewNodeRunner(nc, np.host, np.provider, log, runnerOpts...)
 
