@@ -79,6 +79,48 @@ type agentFinish struct {
 
 var finishMembers = map[string]bool{"attempt": true, "at": true}
 
+// latchedFinish is the attempt whose finish is latched at path: "" where none is, and an error
+// where one may be and cannot be read.
+func latchedFinish(path string, roots func(iofs.FileInfo) bool) (string, error) {
+	var f agentFinish
+
+	switch err := readRootRecord(path, roots, finishMembers, &f); {
+	case errors.Is(err, os.ErrNotExist):
+		return "", nil
+	case err != nil:
+		return "", err
+	case !attemptRe.MatchString(f.Attempt) || f.At.IsZero():
+		return "", errors.New("the scheduled run's latched finish is not one")
+	}
+
+	return f.Attempt, nil
+}
+
+// runFinished says a scheduled run's finish is latched at path, or may be: one that cannot be read
+// may say so, and no run is told to go on over it.
+func runFinished(path string, roots func(iofs.FileInfo) bool) bool {
+	if path == "" {
+		return false
+	}
+
+	attempt, err := latchedFinish(path, roots)
+
+	return err != nil || attempt != ""
+}
+
+// mayHaveFinished says the agent of attempt recorded it finished, or its hooks' record cannot be
+// read and may say so: the continuation is never sent on could-not-tell.
+func mayHaveFinished(state, attempt string) bool {
+	if attempt == "" {
+		return false
+	}
+
+	rec := guestagentstate.ReadRecord(filepath.Join(state, recordName(attempt)))
+
+	return rec.State == guestagentstate.StateUnknown ||
+		rec.State == guestagentstate.StateFinished && rec.Attempt == attempt
+}
+
 // finishedBefore says the agent of attempt recorded it finished, as its hooks' record in state
 // says: a record that cannot be read, or of another attempt, is no finish.
 func finishedBefore(state, attempt string) bool {

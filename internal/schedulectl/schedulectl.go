@@ -54,9 +54,22 @@ type Agent struct {
 	// started again, latched by its guest's supervisor, and FinishedAt when (#1464).
 	FinishedAttempt string
 	FinishedAt      time.Time
-	// StartRequest is the last start of the agent its owner asked (#1462), by its identity.
-	StartRequest string
+	// StartRequest is the last start of the agent its owner asked (#1462), by its identity, and
+	// StartOutcome what became of it.
+	StartRequest, StartOutcome string
 }
+
+// ownerStarted says an owner's start of the agent started it, or it ended as it started (#1462):
+// one refused, abandoned, still under way or untold is no start of it.
+func ownerStarted(a Agent) bool {
+	return a.StartRequest != "" && (a.StartOutcome == agentStartStarted || a.StartOutcome == agentStartEnded)
+}
+
+// What became of an owner's start, as its guest reports it (#1462).
+const (
+	agentStartStarted = "started"
+	agentStartEnded   = "ended"
+)
 
 // AgentStates read a running workspace's agent, bounded, never an error.
 type AgentStates interface {
@@ -571,11 +584,11 @@ func (c *Controller) running(ctx context.Context, run schedule.Run) error {
 	// most restarts its guest's supervisor was seen to count, and each start its owner asked, counted
 	// once by its identity, so a controller that takes over never counts one twice.
 	if agent.Read && (agent.Restarts > run.AgentRestarts ||
-		agent.StartRequest != "" && agent.StartRequest != run.AgentOwnerStartRequest) {
+		ownerStarted(agent) && agent.StartRequest != run.AgentOwnerStartRequest) {
 		moved, err := c.alloc.MoveRun(ctx, run.ID, run.Epoch, func(r *schedule.Run) error {
 			r.AgentRestarts = max(r.AgentRestarts, agent.Restarts)
 
-			if agent.StartRequest != "" && agent.StartRequest != r.AgentOwnerStartRequest {
+			if ownerStarted(agent) && agent.StartRequest != r.AgentOwnerStartRequest {
 				r.AgentOwnerStarts++
 				r.AgentOwnerStartRequest = agent.StartRequest
 			}
@@ -606,7 +619,8 @@ func (c *Controller) running(ctx context.Context, run schedule.Run) error {
 	// A FINISH ITS GUEST LATCHED BEFORE ITS AGENT WAS STARTED AGAIN (#1464) ends the run as any
 	// finished does, once, whatever the attempt that runs now has recorded: a finish, a crash and a
 	// restart between two reads is never lost.
-	if agent.Read && agent.FinishedAttempt != "" {
+	// THE ATTEMPT'S OWN FINISHED IS RECORDED AS ITS HOOKS RECORDED IT, below, its event and time kept.
+	if agent.Read && agent.FinishedAttempt != "" && agent.State != agentFinished {
 		_, err := c.alloc.MoveRun(ctx, run.ID, run.Epoch, func(r *schedule.Run) error {
 			r.AgentState, r.AgentEvent, r.AgentAt, r.AgentSeenAt = agentFinished, "", agent.FinishedAt, now
 			r.State, r.Outcome = schedule.RunEnding, schedule.OutcomeFinished

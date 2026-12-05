@@ -42,7 +42,8 @@ func TestAScheduledRunIsGivenItsAgentsSession(t *testing.T) {
 			State: "none", Restarts: 1, Replaced: true, FinishedAttempt: strings.Repeat("4b", 16), FinishedAt: at,
 			StartRequest: strings.Repeat("9c", 16), StartOutcome: "started"},
 			want: schedulectl.Agent{Read: true, Session: "up", State: "none", Restarts: 1, Replaced: true,
-				FinishedAttempt: strings.Repeat("4b", 16), FinishedAt: when, StartRequest: strings.Repeat("9c", 16)}},
+				FinishedAttempt: strings.Repeat("4b", 16), FinishedAt: when, StartRequest: strings.Repeat("9c", 16),
+				StartOutcome: "started"}},
 		"a finish's time not one": {read: apiwire.AgentState{Read: apiwire.AgentRead, Session: "up", State: "none",
 			FinishedAttempt: strings.Repeat("4b", 16), FinishedAt: "noon"}},
 	} {

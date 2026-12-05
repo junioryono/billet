@@ -240,7 +240,7 @@ func TestAScheduledRunsRestartGoesOnWithItsTask(t *testing.T) {
 		t.Error("an agent was run with a prompt and a continuation both")
 
 		return agentExit{}, nil
-	}, func(iofs.FileInfo) bool { return true }); err == nil {
-		t.Error("a prompt and a continuation both were taken")
+	}, func(iofs.FileInfo) bool { return true }); err == nil || !strings.Contains(err.Error(), "never both given") {
+		t.Errorf("a prompt and a continuation both answered %v, want them refused as never both given", err)
 	}
 }

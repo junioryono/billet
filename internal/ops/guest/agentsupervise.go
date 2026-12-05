@@ -485,7 +485,10 @@ func (s *agentSupervisor) judge(ctx context.Context, attempt string) {
 		return
 	}
 
-	switch conversation, err := s.conversation(); {
+	// ITS REQUEST READ ONCE for all it decides here: whose conversation, and whether a scheduled run's.
+	req, err := readRequestFile(s.request, s.c.rootOnly)
+
+	switch conversation := req.Conversation; {
 	case err != nil:
 		// ITS REQUEST UNREAD IS NO REQUEST THAT NAMED NONE: judged again.
 		return
@@ -503,7 +506,7 @@ func (s *agentSupervisor) judge(ctx context.Context, attempt string) {
 	// A SCHEDULED RUN'S FINISH IS LATCHED BEFORE ITS AGENT IS STARTED AGAIN (#1464), so a finish,
 	// a crash and a restart between two of its controller's reads is never lost; one that cannot
 	// be latched starts nothing, and is judged again.
-	if s.scheduled() && finishedBefore(s.c.state, attempt) {
+	if req.Prompt != "" && finishedBefore(s.c.state, attempt) {
 		if err := latchFinish(s.finished, attempt, s.c.rootOnly, time.Now()); err != nil {
 			s.say(fmt.Sprintf("the scheduled run's finish could not be latched before its agent is started again: "+
 				"%v", err))

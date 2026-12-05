@@ -20,8 +20,9 @@ import (
 	"github.com/junioryono/billet/internal/guestcheckout"
 )
 
-// supervised is a supervisor over a served agent, its request a scheduled run's begin, its
-// unit active, and every reload of its unit what start says.
+// supervised is a supervisor over a served agent, its request a person's workspace's begin (a
+// test of a scheduled run's writes its own), its unit active, and every reload of its unit what
+// start says.
 type supervised struct {
 	s *agentSupervisor
 	c agentServeConfig
@@ -1673,16 +1674,25 @@ func TestARestartOfAScheduledRunGoesOnUnlessItFinished(t *testing.T) {
 		ticket   agentRestart
 		task     string
 		finished bool
-		// forged has the finished record under the attempt's name say another attempt.
+		// forged has the finished record under the attempt's name say another attempt; unread
+		// leaves the attempt's record unreadable; latch is a finish latched before ("another's",
+		// one of an earlier attempt, or "unreadable").
 		forged bool
+		unread bool
+		latch  string
 		want   bool
 	}{
+		// A RUN WHOSE FINISH IS LATCHED, OR MAY BE, IS NEVER TOLD TO GO ON, whatever attempt ended now.
+		"the supervisor's, a finish latched before": {task: task, latch: "another's"},
+		"the supervisor's, a latch unreadable":      {task: task, latch: "unreadable"},
+		// A RECORD THAT CANNOT BE READ MAY SAY IT FINISHED: could-not-tell sends nothing.
+		"the supervisor's, its record unreadable":       {task: task, unread: true},
 		"the supervisor's, a record of another attempt": {task: task, finished: true, forged: true, want: true},
-		"the supervisor's":           {task: task, want: true},
-		"a settle's":                 {ticket: agentRestart{Settle: true}, task: task, want: true},
-		"an owner's":                 {ticket: agentRestart{Owner: true}, task: task},
-		"a person's workspace's":     {},
-		"the supervisor's, finished": {task: task, finished: true},
+		"the supervisor's":                              {task: task, want: true},
+		"a settle's":                                    {ticket: agentRestart{Settle: true}, task: task, want: true},
+		"an owner's":                                    {ticket: agentRestart{Owner: true}, task: task},
+		"a person's workspace's":                        {},
+		"the supervisor's, finished":                    {task: task, finished: true},
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
@@ -1710,6 +1720,26 @@ func TestARestartOfAScheduledRunGoesOnUnlessItFinished(t *testing.T) {
 				}
 			}
 
+			if c.unread {
+				if err := os.WriteFile(filepath.Join(sc.state, recordName(a.id)), []byte("{"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+
+			latch := filepath.Join(filepath.Dir(sc.state), "agent-finished")
+
+			switch c.latch {
+			case "another's":
+				if err := writeRootRecord(latch, agentFinish{Attempt: strings.Repeat("cd", 16),
+					At: time.Now().UTC()}); err != nil {
+					t.Fatal(err)
+				}
+			case "unreadable":
+				if err := os.WriteFile(latch, []byte("{"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+
 			ticket := c.ticket
 			ticket.Attempt, ticket.Request = a.id, strings.Repeat("ab", 16)
 
@@ -1718,10 +1748,10 @@ func TestARestartOfAScheduledRunGoesOnUnlessItFinished(t *testing.T) {
 			}
 
 			cfg := agentStartConfig{attempt: sc.attempt, state: sc.state, conversation: conversation, task: c.task,
-				resume: true}
+				prompt: c.task, finished: latch}
 
 			got, _, err := restartOf(cfg, path, func(os.FileInfo) bool { return true })
-			if err != nil || got.continued != c.want || !got.resume {
+			if err != nil || got.continued != c.want || !got.resume || got.prompt != "" {
 				t.Errorf("the restart is %+v (%v), want a resume, continued %t", got, err, c.want)
 			}
 		})

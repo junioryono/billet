@@ -1,6 +1,7 @@
 package guest
 
 import (
+	"errors"
 	"io"
 	"os"
 	"path/filepath"
@@ -165,6 +166,29 @@ func TestAnOwnersStartDuringARestartCountsFromNone(t *testing.T) {
 		sv := newSupervised(t)
 		sv.s.lineage = filepath.Join(filepath.Dir(sv.c.state), "agent-lineage")
 
+		ownersDuringARestart(t, sv, 0)
+	})
+
+	// A SCHEDULED RUN'S COUNT IS KEPT (#1464): its owner's start during a pending restart begins no
+	// new count for it.
+	synctest.Test(t, func(t *testing.T) {
+		sv := newSupervised(t)
+		sv.s.lineage = filepath.Join(filepath.Dir(sv.c.state), "agent-lineage")
+		sv.writeRequest(t, agentRequest{Checkout: "/work/acme/web", Name: "nightly", Conversation: conversation,
+			Prompt: "Fix the flaky test."})
+
+		ownersDuringARestart(t, sv, 4)
+	})
+}
+
+// ownersDuringARestart begins an owner's attempt while sv's restart of a crashed one is pending,
+// four restarts counted, and holds the record that takes it up to want restarts, the pending
+// restart never asked.
+func ownersDuringARestart(t *testing.T, sv *supervised, want int) {
+	t.Helper()
+
+	{
+
 		crashed := beginAs(t, sv, false)
 		if err := writeRootRecord(sv.c.supervision, agentSupervision{Attempt: crashed.id, Phase: phaseRestarting,
 			Exit: guestagentstate.ExitCrashed, Restarts: 4, Due: time.Now().Add(time.Hour), At: time.Now()}); err != nil {
@@ -175,14 +199,14 @@ func TestAnOwnersStartDuringARestartCountsFromNone(t *testing.T) {
 		withEvents(t, sv.c, "populated 1\n")
 		sv.s.step(t.Context())
 
-		if r, err := sv.record(t); err != nil || r.Attempt != a.id || r.Phase != phaseRunning || r.Restarts != 0 {
-			t.Fatalf("the owner's attempt is recorded %+v (%v), want it running, none counted", r, err)
+		if r, err := sv.record(t); err != nil || r.Attempt != a.id || r.Phase != phaseRunning || r.Restarts != want {
+			t.Fatalf("the owner's attempt is recorded %+v (%v), want it running, %d counted", r, err, want)
 		}
 
 		if got := sv.reloaded(); len(got) != 0 {
 			t.Fatalf("the restart it replaced was still asked: %v", got)
 		}
-	})
+	}
 }
 
 // A SCHEDULED RUN'S RESTARTS ARE COUNTED OVER ITS WHOLE RUN (#1464): an attempt that stays up
@@ -254,10 +278,13 @@ func TestAScheduledRunsFinishIsLatchedBeforeItsRestart(t *testing.T) {
 
 	for name, c := range map[string]struct {
 		scheduled, finished, latched bool
+		// blocked has the latch's place hold a directory: nothing can be latched there.
+		blocked bool
 	}{
-		"a scheduled run that finished":      {scheduled: true, finished: true, latched: true},
-		"a scheduled run that did not":       {scheduled: true},
-		"a person's workspace that finished": {finished: true},
+		"a scheduled run that finished":                  {scheduled: true, finished: true, latched: true},
+		"a scheduled run that did not":                   {scheduled: true},
+		"a person's workspace that finished":             {finished: true},
+		"a scheduled run whose finish cannot be latched": {scheduled: true, finished: true, blocked: true},
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
@@ -281,7 +308,26 @@ func TestAScheduledRunsFinishIsLatchedBeforeItsRestart(t *testing.T) {
 					}
 				}
 
+				if c.blocked {
+					if err := os.MkdirAll(filepath.Join(sv.s.finished, "x"), 0o755); err != nil {
+						t.Fatal(err)
+					}
+				}
+
 				sv.ticks(t.Context(), 1)
+
+				// A FINISH THAT CANNOT BE LATCHED STARTS NOTHING, and is judged again.
+				if c.blocked {
+					sv.ticks(t.Context(), 6)
+
+					if r, err := sv.record(t); !errors.Is(err, os.ErrNotExist) && (err != nil ||
+						r.Phase == phaseRestarting) || len(sv.reloaded()) != 0 {
+						t.Fatalf("a finish that could not be latched was restarted over: %+v (%v), %d reloads", r, err,
+							len(sv.reloaded()))
+					}
+
+					return
+				}
 
 				attempt, at := finishedOf(sv.s.finished, sv.c.rootOnly)
 				if (attempt == a.id) != c.latched || c.latched && at == "" || !c.latched && attempt != "" {
@@ -295,8 +341,17 @@ func TestAScheduledRunsFinishIsLatchedBeforeItsRestart(t *testing.T) {
 				sv.ticks(t.Context(), 4)
 
 				if c.latched {
+					// ANOTHER ATTEMPT RUNS NOW, and the latch is still answered, never dated again.
+					if sv.attempt(t) == a.id {
+						t.Fatal("no attempt replaced the one that finished")
+					}
+
+					if err := latchFinish(sv.s.finished, a.id, sv.c.rootOnly, time.Now().Add(time.Hour)); err != nil {
+						t.Fatal(err)
+					}
+
 					if got := agentAnswer(sv.c)(t.Context()); got.FinishedAttempt != a.id || got.FinishedAt != at {
-						t.Errorf("the state service answers %+v, want the finish latched of %s", got, a.id)
+						t.Errorf("the state service answers %+v, want the finish latched of %s at %s", got, a.id, at)
 					}
 				}
 			})
@@ -312,9 +367,12 @@ func TestAReplacedAttemptIsAnsweredSo(t *testing.T) {
 
 	for name, c := range map[string]struct {
 		replaced, other, unread bool
+		untold                  bool
 		want                    bool
 	}{
-		"replaced":             {replaced: true, want: true},
+		"replaced": {replaced: true, want: true},
+		// NEVER BESIDE AN ANSWER THAT COULD TELL NOTHING: the supervisor's record unread.
+		"replaced, the supervisor's record unread": {replaced: true, untold: true},
 		"not replaced":         {},
 		"another's lineage":    {replaced: true, other: true},
 		"a lineage unreadable": {replaced: true, unread: true},
@@ -343,6 +401,10 @@ func TestAReplacedAttemptIsAnsweredSo(t *testing.T) {
 				if err := os.WriteFile(sc.lineage, []byte("{"), 0o644); err != nil {
 					t.Fatal(err)
 				}
+			case c.untold:
+				if err := os.WriteFile(sc.supervision, []byte("{"), 0o644); err != nil {
+					t.Fatal(err)
+				}
 			}
 
 			got, held := sc.answerOnce()
@@ -350,5 +412,65 @@ func TestAReplacedAttemptIsAnsweredSo(t *testing.T) {
 				t.Errorf("attempt %s was answered %+v (held %t), want replaced %t", a.id, got, held, c.want)
 			}
 		})
+	}
+}
+
+// AN ATTEMPT'S BEGIN LATCHES THE FINISH OF THE ONE IT REPLACES, WHATEVER BEGAN IT (#1464): that
+// attempt's record goes with it, so a settle's or an owner's start never loses a scheduled run's
+// finish; a latch that cannot be written begins nothing, and a person's workspace latches nothing.
+// Not parallel: it names who the begin takes for root.
+func TestABeginLatchesTheFinishOfTheAttemptItReplaces(t *testing.T) {
+	kept := latchRoots
+	latchRoots = func(os.FileInfo) bool { return true }
+
+	t.Cleanup(func() { latchRoots = kept })
+
+	for name, c := range map[string]struct {
+		task     string
+		finished bool
+		blocked  bool
+		latched  bool
+		begun    bool
+	}{
+		"a scheduled run's that finished":              {task: "Fix the flaky test.", finished: true, latched: true, begun: true},
+		"a scheduled run's that did not":               {task: "Fix the flaky test.", begun: true},
+		"a person's that finished":                     {finished: true, begun: true},
+		"a scheduled run's whose latch is not written": {task: "Fix the flaky test.", finished: true, blocked: true},
+	} {
+		sc := served(t)
+		latch := filepath.Join(filepath.Dir(sc.state), "agent-finished")
+		cfg := agentStartConfig{state: sc.state, attempt: sc.attempt, conversation: conversation, task: c.task,
+			finished: latch}
+
+		prev, err := beginAttempt(t.Context(), cfg, io.Discard)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		if c.finished {
+			if err := writeAgentState(sc.state, "finished", prev, hook("Stop", conversation), time.Now()); err != nil {
+				t.Fatal(err)
+			}
+		}
+
+		if c.blocked {
+			if err := os.MkdirAll(filepath.Join(latch, "x"), 0o755); err != nil {
+				t.Fatal(err)
+			}
+		}
+
+		next, err := beginAttempt(t.Context(), cfg, io.Discard)
+
+		if begun := err == nil; begun != c.begun {
+			t.Fatalf("%s: the next attempt began %t (%v), want %t", name, begun, err, c.begun)
+		}
+
+		if now, rerr := readAttempt(sc.attempt, latchRoots); !c.begun && (rerr != nil || now != prev.id) {
+			t.Errorf("%s: an attempt whose finish could not be latched was replaced (%q, %v)", name, now, rerr)
+		}
+
+		if attempt, _ := finishedOf(latch, latchRoots); (attempt == prev.id) != c.latched {
+			t.Errorf("%s: after %s began the latch reads %q, want latched %t", name, next.id, attempt, c.latched)
+		}
 	}
 }

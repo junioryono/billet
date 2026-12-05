@@ -464,7 +464,8 @@ func TestAReplacedAttemptAndALatchedFinishAreHeldToTheirShape(t *testing.T) {
 	}
 
 	for _, raw := range []string{`{"session":"up","state":"none","replaced":false}`,
-		`{"session":"up","state":"none","finished_attempt":"","finished_at":""}`} {
+		`{"session":"up","state":"none","finished_attempt":""}`,
+		`{"session":"up","state":"none","finished_at":""}`} {
 		if _, err := ReadAnswer(strings.NewReader(raw + "\n")); !errors.Is(err, ErrMalformed) {
 			t.Errorf("%s was read (%v)", raw, err)
 		}

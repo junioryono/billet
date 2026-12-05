@@ -139,8 +139,8 @@ const (
 // Notification, Stop, other) and when, by the guest's clock. Beside restarting and exited
 // alone, Exit says how the agent ended (deliberate: it exited by its own choice, its owner's
 // /exit among them; stopped: it was told to stop; crashed; unknown); Restarts is how many
-// times in a row its supervisor has started it again, at most 5, after which it is left
-// exited, beside any session once it is one or more. Beside restarting, the state is none, or
+// times in a row its supervisor has started it again (over the whole run, for a scheduled run's
+// agent, #1464), at most 5, after which it is left exited, beside any session once it is one or more. Beside restarting, the state is none, or
 // the finished of the agent that ended, never of the one started again. StartRequest is the
 // last start of the agent its owner asked (#1462), by the identity its start's answer named,
 // and StartOutcome what became of it: starting, started, ended (it ended as it started),

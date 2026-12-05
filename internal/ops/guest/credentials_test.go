@@ -847,6 +847,11 @@ func TestAScheduledRunsFallbacksGoOnWithItsTask(t *testing.T) {
 			resume: true, beganHere: true, continued: true}, prompt: task},
 		"an owner's resume never kept": {start: agentStartConfig{conversation: id, task: task, resume: true,
 			beganHere: true, owner: true}},
+		// A RUN WHOSE FINISH IS LATCHED, OR MAY BE, IS NEITHER TOLD TO GO ON NOR ASKED ITS PROMPT.
+		"a finished run's begin refused": {start: agentStartConfig{conversation: id, task: task, prompt: task,
+			finishedRun: true}, resume: true},
+		"a finished run's restart's resume never kept": {start: agentStartConfig{conversation: id, task: task,
+			resume: true, beganHere: true, finishedRun: true}},
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
