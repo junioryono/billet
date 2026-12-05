@@ -667,8 +667,10 @@ func TestAnOwnersTicketResumesItsConversation(t *testing.T) {
 			prompt: prompt}, attempt: 1,
 			want: agentStartConfig{conversation: conversation, resume: true, beganHere: true}},
 		"no conversation": {cfg: agentStartConfig{prompt: prompt}, attempt: 1, refused: true},
+		// NO ATTEMPT RECORDED, NO AGENT EVER STARTED: begun as its request says, but never asked the
+		// prompt by its owner's start (#1464's review).
 		"no attempt recorded": {cfg: agentStartConfig{conversation: conversation, prompt: prompt},
-			want: agentStartConfig{conversation: conversation, prompt: prompt}},
+			want: agentStartConfig{conversation: conversation}},
 		"its owner exited it": {cfg: agentStartConfig{conversation: conversation}, attempt: 1, chose: true,
 			want: agentStartConfig{conversation: conversation, resume: true, beganHere: true}},
 		"an attempt since": {cfg: agentStartConfig{conversation: conversation}, attempt: 2, refused: true,

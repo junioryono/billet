@@ -631,7 +631,7 @@ func runCheck(ctx context.Context, env cli.Env, opts checkOptions) (checkReport,
 			// cluster that is not answering (#922).
 			reportLVMFilter(ctx, env)
 
-			if err := checkCephCluster(ctx, env, cfg.Node.Ceph); err != nil {
+			if err := checkCephCluster(ctx, env, cfg.Node.Ceph, cfg.Node.CachePoolFillPercent()); err != nil {
 				return report, errors.Join(cacheFailure, err)
 			}
 

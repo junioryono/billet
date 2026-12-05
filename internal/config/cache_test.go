@@ -417,3 +417,75 @@ func TestRegistryMirrorsAreRefusedWhereNoManagedGuestConsumesThem(t *testing.T) 
 		t.Fatalf("inert registry mirrors error = %v", err)
 	}
 }
+
+// THE CACHE POOL'S FILL IS THE OPERATOR'S TO SET, within Ceph's default nearfull, and
+// absent is the default (#1524).
+func TestTheCachePoolFillIsSetWithinNearfull(t *testing.T) {
+	t.Parallel()
+
+	for percent, want := range map[string]int{"": DefaultCachePoolFillPercent, "1": 1, "40": 40, "85": 85} {
+		block := nodeCacheBlock
+		if percent != "" {
+			block += "    pool_fill_percent: " + percent + "\n"
+		}
+
+		cfg, err := Load(writeConfig(t, withNodeCache(t, block)))
+		if err != nil {
+			t.Fatalf("pool_fill_percent %q: Load: %v", percent, err)
+		}
+
+		if got := cfg.Node.Cache.EffectivePoolFillPercent(); got != want {
+			t.Errorf("pool_fill_percent %q: effective %d, want %d", percent, got, want)
+		}
+	}
+
+	for _, percent := range []string{"86", "100", "-5"} {
+		_, err := Load(writeConfig(t, withNodeCache(t, nodeCacheBlock+"    pool_fill_percent: "+percent+"\n")))
+		if err == nil || !strings.Contains(err.Error(), "node.cache.pool_fill_percent is "+percent+"; it must be 1 to 85") {
+			t.Errorf("pool_fill_percent %s: Load = %v, want it refused by its range", percent, err)
+		}
+	}
+}
+
+// A FILL ONLY THE CEPH STORE READS IS REFUSED WHERE THERE IS NONE, rather than ignored.
+func TestTheCachePoolFillIsRefusedWithoutCeph(t *testing.T) {
+	t.Parallel()
+
+	body := cloudConfig(t, "  provider: ec2\n", ec2CacheNode+"    pool_fill_percent: 60\n")
+
+	_, err := Load(writeConfig(t, body))
+	if err == nil || !strings.Contains(err.Error(), "node.cache.pool_fill_percent is the Ceph cache pool's fill") {
+		t.Errorf("Load = %v, want the fill refused on a node with no node.ceph", err)
+	}
+
+	// A FIRECRACKER NODE ON AWS METAL KEEPS ITS CACHES IN EBS AND S3 beside its Ceph.
+	metal := strings.Replace(withNodeCache(t, nodeCacheBlock+"    pool_fill_percent: 60\n"), cephBlock,
+		cephBlock+"  ebs_s3:\n    region: us-west-2\n    availability_zone: us-west-2a\n    bucket: billet-cache-example\n", 1)
+	if _, err := Load(writeConfig(t, metal)); err == nil ||
+		!strings.Contains(err.Error(), "keeps its caches in no Ceph cache pool") {
+		t.Errorf("Load = %v, want the fill refused on a node whose caches are in EBS and S3", err)
+	}
+}
+
+// A NODE KEEPS ITS CACHES IN A CEPH CACHE POOL ONLY WITH node.ceph AND NO node.ebs_s3, and
+// only then has a fill for the check, the status and an eviction to read the pool against.
+func TestTheCachePoolFillIsANodesWithCaches(t *testing.T) {
+	t.Parallel()
+
+	ceph := &CephConfig{CachePool: "billet-cache"}
+	for name, tc := range map[string]struct {
+		node *NodeConfig
+		want int
+	}{
+		"no node":         {nil, 0},
+		"no ceph":         {&NodeConfig{Cache: &NodeCacheConfig{PoolFillPercent: 40}}, 0},
+		"ceph, no cache":  {&NodeConfig{Ceph: ceph}, DefaultCachePoolFillPercent},
+		"ceph and a fill": {&NodeConfig{Ceph: ceph, Cache: &NodeCacheConfig{PoolFillPercent: 40}}, 40},
+		"on AWS metal": {&NodeConfig{Ceph: ceph, EBSS3: &EBSS3Config{},
+			Cache: &NodeCacheConfig{PoolFillPercent: 40}}, 0},
+	} {
+		if got := tc.node.CachePoolFillPercent(); got != tc.want {
+			t.Errorf("%s: CachePoolFillPercent = %d, want %d", name, got, tc.want)
+		}
+	}
+}

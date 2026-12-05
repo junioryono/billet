@@ -2833,6 +2833,8 @@ if [ "$workload_read" -eq 0 ] && [ "$workload" = workspace ]; then
 	# not, is never this workspace's.
 	agent_lineage=${BILLET_AGENT_LINEAGE_FILE:-/run/billet/agent-lineage}
 	agent_owner_start=${BILLET_AGENT_OWNER_START_FILE:-/run/billet/agent-owner-start}
+	# AND A SCHEDULED RUN'S FINISH ITS GUEST LATCHED (#1464): a snapshot's is another run's.
+	agent_finished=${BILLET_AGENT_FINISHED_FILE:-/run/billet/agent-finished}
 	# EACH RECORD BY ITS OWN rm, AND ONLY A RECORD'S NAME (state.json, state.<32 hex>.json or
 	# exit.<32 hex>.json, as the agent's start judges one): no argument list a full directory
 	# could overflow, and no file of the account's that is not a record. Each rm's own status
@@ -2852,7 +2854,7 @@ if [ "$workload_read" -eq 0 ] && [ "$workload" = workspace ]; then
 	}
 	if [ -x "${GUEST_BILLET:-/usr/libexec/billet/billet}" ]; then
 		if ! rm -f -- "$agent_attempt" || ! rm -f -- "$agent_supervision" "$agent_restart" "$agent_lineage" \
-			"$agent_owner_start" || ! clear_agent_records; then
+			"$agent_owner_start" "$agent_finished" || ! clear_agent_records; then
 			log "an earlier attempt or record of the coding agent's state could not be removed, so its state service and its supervisor do not start"
 		else
 			if systemctl start --no-block billet-guest-agent-state.service 2>/dev/null; then

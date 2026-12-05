@@ -1241,7 +1241,7 @@
       },
       "apiwire.AgentState": {
         "additionalProperties": false,
-        "description": "AgentState is what a workspace's coding agent is doing, as its guest reports it: whether its session is up (up, down, unknown, or, as its guest's supervisor says (#1391), restarting after an unexpected end or exited for good), what its hooks last recorded (none, working, waiting, finished, unknown) with the hook's event (UserPromptSubmit, Notification, Stop, other) and when, by the guest's clock. Beside restarting and exited alone, Exit says how the agent ended (deliberate: it exited by its own choice, its owner's /exit among them; stopped: it was told to stop; crashed; unknown); Restarts is how many times in a row its supervisor has started it again, at most 5, after which it is left exited, beside any session once it is one or more. Beside restarting, the state is none, or the finished of the agent that ended, never of the one started again. StartRequest is the last start of the agent its owner asked (#1462), by the identity its start's answer named, and StartOutcome what became of it: starting, started, ended (it ended as it started), not_started or unknown. Only a read the guest answered says any of them.",
+        "description": "AgentState is what a workspace's coding agent is doing, as its guest reports it: whether its session is up (up, down, unknown, or, as its guest's supervisor says (#1391), restarting after an unexpected end or exited for good), what its hooks last recorded (none, working, waiting, finished, unknown) with the hook's event (UserPromptSubmit, Notification, Stop, other) and when, by the guest's clock. Beside restarting and exited alone, Exit says how the agent ended (deliberate: it exited by its own choice, its owner's /exit among them; stopped: it was told to stop; crashed; unknown); Restarts is how many times in a row its supervisor has started it again (over the whole run, for a scheduled run's agent, #1464), at most 5, after which it is left exited, beside any session once it is one or more. Beside restarting, the state is none, or the finished of the agent that ended, never of the one started again. StartRequest is the last start of the agent its owner asked (#1462), by the identity its start's answer named, and StartOutcome what became of it: starting, started, ended (it ended as it started), not_started or unknown. Replaced says the attempt that runs replaced an earlier one of the same start, which ended as it began, and FinishedAttempt and FinishedAt a scheduled run's attempt whose agent recorded it finished before it ended and was started again, and when (#1464). Only a read the guest answered says any of them.",
         "properties": {
           "at": {
             "type": "string"
@@ -1252,8 +1252,17 @@
           "exit": {
             "type": "string"
           },
+          "finished_at": {
+            "type": "string"
+          },
+          "finished_attempt": {
+            "type": "string"
+          },
           "read": {
             "type": "string"
+          },
+          "replaced": {
+            "type": "boolean"
           },
           "reported_by": {
             "type": "string"
@@ -1362,6 +1371,15 @@
         "additionalProperties": false,
         "description": "RunResponse is one run of one of the caller's schedules.",
         "properties": {
+          "agent_owner_starts": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "agent_restarts": {
+            "description": "AgentRestarts is how many times its guest's supervisor started its agent again after a crash, each told to go on with its task (#1464), and AgentOwnerStarts how many times its owner started it again (#1462): the guest's word, and none omitted.",
+            "format": "int64",
+            "type": "integer"
+          },
           "agent_state": {
             "description": "AgentState is what the agent's hooks last recorded, as its guest reported it.",
             "type": "string"

@@ -87,6 +87,31 @@ func (s *CacheService) cacheKeyFor(session *cacheSession, kind config.CacheKind,
 	return key
 }
 
+// CacheKeyRepository is the repository a store key cacheKeyFor scoped under namespace
+// names, as `owner/repository`, and false for any other key: one a tier scoped by its
+// trust alone, and every key under the plain namespace, a trusted-only tier's sticky
+// disk, Docker store and Actions cache entries among them (#1524). The namespace is the
+// node's whole one (its deployment and site), since a site's name may hold a slash.
+func CacheKeyRepository(namespace, key string) (string, bool) {
+	rest, ok := strings.CutPrefix(key, namespace+scopedNamespaceSuffix+"/")
+	if !ok {
+		return "", false
+	}
+
+	// TRUST, OWNER, REPOSITORY, ARCHITECTURE AND KIND, and what follows the kind.
+	parts := strings.SplitN(rest, "/", 5)
+	if len(parts) < 5 || parts[0] != provider.TrustTrusted.String() && parts[0] != provider.TrustUntrusted.String() {
+		return "", false
+	}
+
+	owner, repository := parts[1], parts[2]
+	if owner == "" || owner == "-" || repository == "" || repository == "-" {
+		return "", false
+	}
+
+	return owner + "/" + repository, true
+}
+
 // defaultBranchScope reports whether a cache configuration scopes its caches by
 // the job's proven ref rather than a static workflow.
 func defaultBranchScope(spec *config.CacheSpec) bool {

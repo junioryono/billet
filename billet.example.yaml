@@ -1176,6 +1176,11 @@ node:
   cache:
     listen: 172.20.0.1:7718
     guest_endpoint: http://172.20.0.1:7718
+    # How full the site's Ceph cache pool may get (Ceph's percent_used, 1 to 85)
+    # before the node evicts the archives unused longest ahead of their retention;
+    # 75 when absent. A lower fill at which Ceph's nearfull would come first binds
+    # instead, and `billet check` says both.
+    # pool_fill_percent: 75
 
   # THREE SITE-LOCAL PULL-THROUGH CACHES, one Distribution instance per
   # upstream because proxy mode accepts one remote URL. Every endpoint is an
