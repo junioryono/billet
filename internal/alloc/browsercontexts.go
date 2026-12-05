@@ -550,6 +550,11 @@ func (a *Allocator) deleteBrowserContext(ctx context.Context, applicationID, id,
 			return fmt.Errorf("alloc: shred browser context %s's data key: %w", id, err)
 		}
 
+		// ITS KEEP-ALIVE GOES WITH IT (#1032): nothing fires for a context that is gone.
+		if _, err := q.DeleteBrowserKeepAlive(ctx, id); err != nil {
+			return fmt.Errorf("alloc: clear browser context %s's keep-alive: %w", id, err)
+		}
+
 		detail := "the context is deleted and its data key destroyed"
 		if shredded == 0 {
 			detail = "the context is deleted; it had no data key"
@@ -572,6 +577,10 @@ func (a *Allocator) deleteApplicationContextsTx(ctx context.Context, q state.Wri
 	})
 	if err != nil {
 		return fmt.Errorf("alloc: delete application %s's browser contexts: %w", applicationID, err)
+	}
+
+	if err := q.DeleteBrowserKeepAlivesOfApplication(ctx, applicationID); err != nil {
+		return fmt.Errorf("alloc: clear application %s's keep-alives: %w", applicationID, err)
 	}
 
 	shredded, err := q.ShredApplicationBrowserContextDataKeys(ctx, applicationID)
@@ -1211,6 +1220,12 @@ func (a *Allocator) ForgetGoneContexts(ctx context.Context, limit int) (int, err
 			n, err := q.RemoveDeletedBrowserContext(ctx, id)
 			if err != nil {
 				return fmt.Errorf("alloc: forget browser context %s: %w", id, err)
+			}
+
+			if n > 0 {
+				if err := q.DeleteBrowserKeepAliveRunsOfContext(ctx, id); err != nil {
+					return fmt.Errorf("alloc: forget browser context %s's keep-alive runs: %w", id, err)
+				}
 			}
 
 			removed += int(n)

@@ -90,6 +90,38 @@ type BrowserContextVersion struct {
 	BlobGoneAt  string
 }
 
+type BrowserKeepaliveRun struct {
+	ID            string
+	ContextID     string
+	ApplicationID string
+	Slot          string
+	SessionID     string
+	Answer        string
+	Reason        string
+	CreatedAt     string
+	EndedAt       string
+}
+
+type BrowserKeepaliveSchedule struct {
+	ContextID      string
+	ApplicationID  string
+	EveryS         int64
+	ProbeUrl       string
+	ProbeSignedIn  string
+	ProbeSignedOut string
+	NextAt         string
+	Attempts       int64
+	PausedReason   string
+	SignIn         string
+	ProbedAt       string
+	SignOutVersion string
+	NeedsSignInAt  string
+	Epoch          int64
+	CreatedAt      string
+	CreatedBy      string
+	UpdatedAt      string
+}
+
 type BrowserSession struct {
 	ID             string
 	ApplicationID  string
@@ -121,6 +153,7 @@ type BrowserSession struct {
 	Detail         string
 	Persist        int64
 	FromVersion    string
+	KeepAliveRun   string
 }
 
 type CacheBlock struct {

@@ -58,6 +58,11 @@ const BrowserWireVersion = 66
 // asks, so its session would start fresh and its context would never be kept (#1023).
 const ContextWireVersion = 68
 
+// KeepAliveWireVersion is the oldest wire a context's keep-alive session is placed on
+// (nodeapi.VersionBrowserProbe, mirrored and held equal by the same test): an older node
+// is never sent the probe the session is for, so its run could only end unknown (#1032).
+const KeepAliveWireVersion = 87
+
 // ApplicationGoldenWireVersion is the oldest wire a golden build that declares an
 // application is placed on (nodeapi.VersionApplicationStarts, #518, mirrored and held equal
 // by the same test): an older node would build the image alone, or take the claim of a
