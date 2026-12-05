@@ -17,12 +17,24 @@ import (
 )
 
 type keyReader struct {
-	report ceph.GenerationReport
-	err    error
+	report  ceph.GenerationReport
+	err     error
+	reasons []ceph.GenerationReason
+	whyErr  error
+	// asked is the key SupersededReasons was asked about, "" when it was not.
+	asked *string
 }
 
 func (r keyReader) KeyGenerations(context.Context) (ceph.GenerationReport, error) {
 	return r.report, r.err
+}
+
+func (r keyReader) SupersededReasons(_ context.Context, key string) ([]ceph.GenerationReason, error) {
+	if r.asked != nil {
+		*r.asked = key
+	}
+
+	return r.reasons, r.whyErr
 }
 
 // THE STATUS NAMES THE KEYS HOLDING THE MOST GENERATIONS, the ten biggest and how many
@@ -39,9 +51,14 @@ func TestTheCacheStatusNamesTheKeysHoldingTheMostGenerations(t *testing.T) {
 
 	keys := make([]ceph.KeyGenerations, 0, 12)
 	keys = append(keys, ceph.KeyGenerations{Key: "untrusted/o/r/any/go", Generations: 845, Superseded: 844,
-		LastUsed: now.Add(-90 * time.Minute)})
+		Fresh: 12, Held: 3, LastUsed: now.Add(-90 * time.Minute)})
 	for i := range 11 {
 		keys = append(keys, ceph.KeyGenerations{Key: fmt.Sprintf("key-%02d", i), Generations: 1})
+	}
+
+	reasons := []ceph.GenerationReason{
+		{Handle: "billet-cache/cache-g-1-a", Reason: ceph.ReasonClone, Detail: "cache-v-2-b (in the trash)"},
+		{Handle: "billet-cache/cache-g-3-c", Reason: ceph.ReasonSweep},
 	}
 
 	for _, tc := range []struct {
@@ -49,16 +66,32 @@ func TestTheCacheStatusNamesTheKeysHoldingTheMostGenerations(t *testing.T) {
 		cfg    *config.Config
 		reader keyReader
 		open   error
+		why    string
 		want   []string
 		absent []string
 	}{
 		{name: "the biggest keys", cfg: cfg, reader: keyReader{report: ceph.GenerationReport{Keys: keys, Generations: 850}},
 			want: []string{
 				"cache generations in billet-cache: 850 distinct across 12 key(s)",
-				"845          844         1h30m0s ago  untrusted/o/r/any/go",
-				"never", "(and 2 more key(s))",
+				"845          844         12     3     1h30m0s ago  untrusted/o/r/any/go",
+				"never", "(and 2 more key(s))", "FRESH: superseded and used within the hour",
 			},
-			absent: []string{"key-09", "key-10", "UNCHECKED", "could not be read"}},
+			absent: []string{"key-09", "key-10", "UNCHECKED", "could not be read", "no record names",
+				"superseded generations of"}},
+		{name: "candidates no record names", cfg: cfg,
+			reader: keyReader{report: ceph.GenerationReport{Keys: keys[:1], Generations: 845, Unrecorded: 22}},
+			want:   []string{"22 candidate(s) no record names"}},
+		{name: "why a key's generations are kept", cfg: cfg, why: "untrusted/o/r/any/go",
+			reader: keyReader{report: ceph.GenerationReport{Keys: keys[:1], Generations: 845}, reasons: reasons},
+			want: []string{
+				"superseded generations of untrusted/o/r/any/go: 2",
+				"billet-cache/cache-g-1-a  read by a clone",
+				"cache-v-2-b (in the trash)",
+				"billet-cache/cache-g-3-c  nothing holds it; the next sweep takes it  -",
+			}},
+		{name: "why that cannot be told", cfg: cfg, why: "k",
+			reader: keyReader{report: ceph.GenerationReport{Keys: keys[:1]}, whyErr: errors.New("rbd: timeout")},
+			want:   []string{"why k's superseded generations are kept: UNCHECKED: rbd: timeout"}},
 		{name: "records it could not read", cfg: cfg,
 			reader: keyReader{report: ceph.GenerationReport{Keys: keys[:1], Generations: 845, Unreadable: 3}},
 			want:   []string{"3 index record(s) could not be read, so these counts may be low"}},
@@ -72,6 +105,8 @@ func TestTheCacheStatusNamesTheKeysHoldingTheMostGenerations(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			opened := false
+			asked := ""
+			tc.reader.asked = &asked
 			openKeyGenerations = func(*config.CephConfig) (keyGenerationReader, error) {
 				opened = true
 				if tc.open != nil {
@@ -83,7 +118,13 @@ func TestTheCacheStatusNamesTheKeysHoldingTheMostGenerations(t *testing.T) {
 
 			var out bytes.Buffer
 
-			reportKeyGenerations(t.Context(), &out, tc.cfg, now)
+			reportKeyGenerations(t.Context(), &out, tc.cfg, now, tc.why)
+
+			// ONLY THE KEY ASKED ABOUT, AND ONLY WHEN ONE IS: it costs rbd commands a
+			// generation.
+			if asked != tc.why {
+				t.Errorf("asked for the reasons of %q, want %q", asked, tc.why)
+			}
 
 			for _, w := range tc.want {
 				if !strings.Contains(out.String(), w) {
@@ -139,6 +180,13 @@ func TestTheCacheStatusAsksForTheKeyGenerations(t *testing.T) {
 
 				if arg, ok := call.Args[2].(*ast.Ident); !ok || arg.Name != "cfg" {
 					t.Errorf("reportKeyGenerations is called with %T, not the loaded cfg", call.Args[2])
+				}
+
+				// AND --why, AS THE FLAG GAVE IT.
+				if star, ok := call.Args[4].(*ast.StarExpr); !ok {
+					t.Errorf("reportKeyGenerations is called with %T, not *why", call.Args[4])
+				} else if id, ok := star.X.(*ast.Ident); !ok || id.Name != "why" {
+					t.Errorf("reportKeyGenerations is called with *%T, not *why", star.X)
 				}
 
 				asked = i

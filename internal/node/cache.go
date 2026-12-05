@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"maps"
 	"net/http"
 	"net/url"
 	"path/filepath"
@@ -252,6 +253,11 @@ type cacheSession struct {
 	// under mu, and a session with either cannot finish.
 	late      []storecontract.Volume
 	acquiring int
+	// candidates are the candidates this session holds for its cleanup to give back
+	// (#1523): an inline commit's, named here before it is made and forgotten once its
+	// publication lands, and every candidate a publication gave up or an attempt made
+	// before the one retried; under mu.
+	candidates []*heldCandidate
 }
 
 // CacheCredentials identifies one managed guest's cache session.
@@ -1277,6 +1283,21 @@ func (s *CacheService) cleanupSession(
 				continue
 			}
 		}
+		// A CANDIDATE ITS FINALIZATION NAMED AND NEVER MADE A RECEIPT'S, a crash between
+		// the two having left it (#1523), is held on the session, which gives it back
+		// once every writer is released.
+		if archive.CandidateName != "" {
+			session.candidates = append(session.candidates,
+				&heldCandidate{Key: archive.StoreKey, Name: archive.CandidateName})
+			archive.CandidateName = ""
+
+			if err := s.persistSession(session); err != nil {
+				archive.mu.Unlock()
+
+				return fmt.Errorf("node: record the candidate of Actions cache %s of %s: %w", id,
+					session.instance, err)
+			}
+		}
 		if err := s.store.Discard(ctx, archive.Volume); err != nil {
 			failures = append(failures, fmt.Errorf("actions cache %s discard: %w", id, err))
 			archive.mu.Unlock()
@@ -1309,6 +1330,51 @@ func (s *CacheService) cleanupSession(
 				s.log.Warn("could not give back an unpublished Actions cache entry's writer; it ends with its lease",
 					"instance", session.instance, "key", receipt.StoreKey, "error", err)
 			}
+		}
+	}
+	endReleases()
+
+	// AND THE CANDIDATES NO PUBLICATION MADE CURRENT (#1523), after every writer is given
+	// back and under a bound of their own, so a wait for the store's cache lock delays no
+	// key's next writer: a receipt's, and those inline commits named and never settled.
+	// One that landed is kept by the store's record of it, one whose publication is
+	// unsettled is the store's eviction's once this session has ended, and one that cannot
+	// be given back now is said.
+	discardCtx, endDiscards := context.WithTimeout(ctx, cacheCleanupMargin)
+	defer endDiscards()
+	// ONLY WHAT THE RECORD SAYS TOO: a hold or an abandonment whose own write failed is
+	// in memory alone, and a restart would publish from the record a candidate given
+	// back. This write proves the record says what memory does, or nothing is given back,
+	// and the store's eviction takes what this session ends holding.
+	givesBack := func(receipt *actionsReceipt) bool {
+		return receipt.Upload == "" && !receipt.OK && !receipt.CandidateGone && receipt.Settles
+	}
+	if len(session.candidates) > 0 || slices.ContainsFunc(slices.Collect(maps.Values(session.receipts)), givesBack) {
+		if err := s.persistSession(session); err != nil {
+			s.log.Warn("could not record a cache session before giving back its candidates; none is "+
+				"given back now", "instance", session.instance, "error", err)
+			endDiscards()
+		}
+	}
+	for _, receipt := range session.receipts {
+		if !givesBack(receipt) || discardCtx.Err() != nil {
+			continue
+		}
+
+		name := candidateNameOf(receipt.Candidate.Handle)
+		if err := s.discardCandidate(discardCtx, receipt.StoreKey, &name, receipt.Unsettled, func() error {
+			receipt.CandidateGone = true
+
+			return s.persistSession(session)
+		}); err != nil {
+			s.log.Warn("could not give back an unpublished Actions cache entry's candidate; the store's "+
+				"eviction takes it once this session has ended", "instance", session.instance,
+				"key", receipt.StoreKey, "error", err)
+		}
+	}
+	for _, held := range slices.Clone(session.candidates) {
+		if discardCtx.Err() == nil {
+			s.giveBack(discardCtx, session, held)
 		}
 	}
 
@@ -2292,11 +2358,17 @@ func (s *CacheService) publishAcquired(
 	if attachment.refused() {
 		return storecontract.Candidate{}, stepSnapshot, errors.Join(refusalOf(attachment), s.releaseWriter(ctx, lease, fence))
 	}
-	candidate, err := s.store.Snapshot(ctx, attachment.Volume)
+	// NAMED ON THE SESSION BEFORE IT IS MADE, and held there once the slot is cleared,
+	// until it is published or given back (#1523).
+	persist := func() error { return s.persistSession(session) }
+	held := holdCandidate(session, attachment.Volume.Key)
+	candidate, err := s.snapshotNamed(ctx, session, attachment.Volume, &held.Name, &held.Unsettled)
 	s.countedPublication(session.instance, "a cache snapshot", err)
 	if writesLost(err) {
 		err = s.noteWritesLost(session, &attachment.WritesLost, attachment.Volume.Handle, err)
 	}
+	// A FAILED SNAPSHOT'S CANDIDATE was removed by its own cleanup, or is the session's
+	// cleanup's to give back, after every writer is released: never on this request.
 	if err != nil {
 		return storecontract.Candidate{}, stepSnapshot, errors.Join(err, s.releaseWriter(ctx, lease, fence))
 	}
@@ -2305,18 +2377,28 @@ func (s *CacheService) publishAcquired(
 		return storecontract.Candidate{}, stepRecordConsumed,
 			errors.Join(err, s.releaseWriter(ctx, lease, fence))
 	}
+	was, err := unsettle(&held.Unsettled, persist)
+	if err != nil {
+		return storecontract.Candidate{}, stepRecordConsumed, errors.Join(err, s.releaseWriter(ctx, lease, fence))
+	}
 	// ASKED AGAIN IMMEDIATELY BEFORE THE POINTER MOVES, after the writer's wait,
 	// which a last-write-wins publication can spend minutes in, and the snapshot:
 	// a block set meanwhile stops it.
 	err = s.publish(ctx, attachment, candidate, lease, fence, func() bool {
 		return s.sessionKindAllowed(ctx, session, attachmentKind(attachment))
 	})
+	settle(&held.Unsettled, was, err)
 	if !errors.Is(err, errPublicationRefused) {
 		s.countedPublish(session.instance, err)
 	}
+	// A REFUSAL'S OR A SUPERSEDED CAS COMMIT'S CANDIDATE, which nothing wrote, stays held
+	// for the session's cleanup to give back after every writer is released, never on this
+	// request; one whose answer was lost stays held unsettled, for the store's eviction
+	// once the session ends.
 	if err != nil {
 		return storecontract.Candidate{}, stepPublish, errors.Join(err, s.releaseWriter(ctx, lease, fence))
 	}
+	s.forgetCandidate(session, held)
 
 	return candidate, "", nil
 }
