@@ -520,6 +520,30 @@ func TestAnotherApplicationsCDPIsNotFound(t *testing.T) {
 	}
 }
 
+// A KEEP-ALIVE'S SESSION IS BILLET'S (#1032): no CDP stream of it opens, whatever the key
+// carries, and nothing is opened on its node.
+func TestAKeepAlivesSessionOpensNoCDP(t *testing.T) {
+	t.Parallel()
+
+	l := newCDPLedger()
+	l.session.KeepAliveRun = "r1"
+	l.session.ContextID = "ctx1"
+	streams := &cdpStreamsFake{}
+	e := &edgeBrowserCDP{a: l, plane: streams, base: t.Context(), every: time.Minute,
+		log: slog.New(slog.DiscardHandler)}
+
+	g := applicationGrant("app1")
+	g.Scopes = append(g.Scopes, webauth.ScopeBrowserContexts)
+
+	if _, refused := e.OpenCDP(t.Context(), g, "s1"); refused != api.RefuseKeepAliveSession {
+		t.Errorf("a keep-alive's session answered %v, want refused as billet's", refused)
+	}
+
+	if len(streams.streams) != 0 {
+		t.Errorf("%d streams were opened for a keep-alive's session", len(streams.streams))
+	}
+}
+
 // A NODE THAT HOLDS NO SUCH INSTANCE SAYS THE SESSION IS NOT RUNNING; one that cannot yet
 // prove its guest runs is could-not-tell, asked again.
 func TestANodesCDPRefusalsAreBilletsWords(t *testing.T) {

@@ -361,6 +361,75 @@ type BrowserContextsConfig struct {
 	// SaveTimeout bounds a persisting session's save, from its release: past it the
 	// session is released without one, its version failed. Absent, 10m.
 	SaveTimeout string `yaml:"save_timeout,omitempty"`
+	// KeepAlive lets an application keep its contexts signed in (#1032): on a schedule
+	// billet starts a short persisting session of a context, probes whether it is still
+	// signed in, and saves it only on a proved sign-in. Absent, a keep-alive is refused.
+	KeepAlive *BrowserKeepAliveConfig `yaml:"keep_alive,omitempty"`
+}
+
+// BrowserKeepAliveConfig is `server.browsers.contexts.keep_alive` (#1032).
+type BrowserKeepAliveConfig struct {
+	// MinEvery and MaxEvery bound a keep-alive's interval. Absent, 6h and 720h; MinEvery is
+	// at least 1h.
+	MinEvery string `yaml:"min_every,omitempty"`
+	MaxEvery string `yaml:"max_every,omitempty"`
+	// Window and MaxPerWindow are the deployment's cap: no more keep-alive sessions start
+	// within any Window than MaxPerWindow, and each slot is spread across a Window's
+	// jitter. Absent, 1h and 60. A session egresses through its node's address until #1027
+	// records a run's own, so the cap is the deployment's, which no one address can pass.
+	Window       string `yaml:"window,omitempty"`
+	MaxPerWindow int    `yaml:"max_per_window,omitempty"`
+	// Lifetime bounds a keep-alive's session, which asks its release however its run went;
+	// ProbeTimeout bounds its probe. Absent, 10m and 60s.
+	Lifetime     string `yaml:"lifetime,omitempty"`
+	ProbeTimeout string `yaml:"probe_timeout,omitempty"`
+}
+
+// The keep-alive's defaults and bounds.
+const (
+	DefaultKeepAliveMinEvery     = 6 * time.Hour
+	DefaultKeepAliveMaxEvery     = 30 * 24 * time.Hour
+	DefaultKeepAliveWindow       = time.Hour
+	DefaultKeepAliveMaxPerWindow = 60
+	DefaultKeepAliveLifetime     = 10 * time.Minute
+	DefaultKeepAliveProbeTimeout = time.Minute
+	// MinKeepAliveEvery is the shortest interval a deployment may allow: a keep-alive is a
+	// whole session, never a heartbeat.
+	MinKeepAliveEvery = time.Hour
+	// MaxBrowserProbeTimeout is the longest a probe may take, the engine's own bound
+	// (guestbrowser.MaxProbeWithin, held equal by a test).
+	MaxBrowserProbeTimeout = 2 * time.Minute
+	// MinBrowserProbeTimeout is the shortest, the engine's own (guestbrowser.MinProbeWithin,
+	// held equal by a test): a probe given less could only answer unknown.
+	MinBrowserProbeTimeout = 10 * time.Second
+	// MaxKeepAliveWindow is the longest window: a window's starts are counted from runs the
+	// ledger keeps for 30 days.
+	MaxKeepAliveWindow = 24 * time.Hour
+)
+
+// KeepAliveSettings are a keep-alive's settings in force, the defaults filled.
+type KeepAliveSettings struct {
+	MinEvery, MaxEvery, Window, Lifetime, ProbeTimeout time.Duration
+	MaxPerWindow                                       int
+}
+
+// Settings is k's settings in force; nil is the defaults.
+func (k *BrowserKeepAliveConfig) Settings() KeepAliveSettings {
+	if k == nil {
+		k = &BrowserKeepAliveConfig{}
+	}
+
+	n := k.MaxPerWindow
+	if n == 0 {
+		n = DefaultKeepAliveMaxPerWindow
+	}
+
+	return KeepAliveSettings{
+		MinEvery: orDefault(k.MinEvery, DefaultKeepAliveMinEvery), MaxEvery: orDefault(k.MaxEvery,
+			DefaultKeepAliveMaxEvery),
+		Window: orDefault(k.Window, DefaultKeepAliveWindow), Lifetime: orDefault(k.Lifetime, DefaultKeepAliveLifetime),
+		ProbeTimeout: orDefault(k.ProbeTimeout, DefaultKeepAliveProbeTimeout), MaxPerWindow: n,
+	}
 }
 
 // BrowserContextStore names exactly one place a context's sealed versions are kept.
@@ -460,6 +529,8 @@ func (c *Config) validateBrowserContexts() []error {
 			"PostgreSQL ledger may be served by a controller on another; keep contexts in s3"))
 	}
 
+	errs = append(errs, validateKeepAlive(b.KeepAlive, c.Server.Browsers.Timeouts().Start)...)
+
 	if b.SaveTimeout != "" {
 		d, err := time.ParseDuration(b.SaveTimeout)
 
@@ -471,6 +542,64 @@ func (c *Config) validateBrowserContexts() []error {
 			errs = append(errs, fmt.Errorf("server.browsers.contexts.save_timeout %s is under %s, too short to "+
 				"carry a saved profile", d, MinBrowserSaveTimeout))
 		}
+	}
+
+	return errs
+}
+
+// validateKeepAlive checks `server.browsers.contexts.keep_alive`, its sessions started
+// within start.
+func validateKeepAlive(k *BrowserKeepAliveConfig, start time.Duration) []error {
+	if k == nil {
+		return nil
+	}
+
+	const where = "server.browsers.contexts.keep_alive."
+
+	var errs []error
+
+	for _, f := range []struct{ key, value string }{
+		{"min_every", k.MinEvery}, {"max_every", k.MaxEvery}, {"window", k.Window}, {"lifetime", k.Lifetime},
+		{"probe_timeout", k.ProbeTimeout},
+	} {
+		if _, err := time.ParseDuration(f.value); f.value != "" && err != nil {
+			errs = append(errs, fmt.Errorf("%s%s %q is not a Go duration such as 6h", where, f.key, f.value))
+		}
+	}
+
+	if len(errs) > 0 {
+		return errs
+	}
+
+	s := k.Settings()
+
+	switch {
+	case s.MinEvery < MinKeepAliveEvery:
+		errs = append(errs, fmt.Errorf("%smin_every %s is under %s: a keep-alive is a whole session", where,
+			s.MinEvery, MinKeepAliveEvery))
+	case s.MaxEvery < s.MinEvery:
+		errs = append(errs, fmt.Errorf("%smax_every %s is under min_every %s", where, s.MaxEvery, s.MinEvery))
+	}
+
+	if s.Window < time.Minute || s.Window > MaxKeepAliveWindow {
+		errs = append(errs, fmt.Errorf("%swindow %s is not a minute to %s", where, s.Window, MaxKeepAliveWindow))
+	}
+
+	if k.MaxPerWindow < 0 || s.MaxPerWindow > 100_000 {
+		errs = append(errs, fmt.Errorf("%smax_per_window %d is not 1 to 100000", where, k.MaxPerWindow))
+	}
+
+	if s.ProbeTimeout < MinBrowserProbeTimeout || s.ProbeTimeout > MaxBrowserProbeTimeout {
+		errs = append(errs, fmt.Errorf("%sprobe_timeout %s is not %s to %s", where, s.ProbeTimeout,
+			MinBrowserProbeTimeout, MaxBrowserProbeTimeout))
+	}
+
+	// A SESSION LIVES LONG ENOUGH TO START AND BE PROBED, and no longer than an hour: its
+	// lifetime counts from its recording and asks its release however its run went, so one
+	// shorter than its start's bound and its probe's would end every run unasked.
+	if least := start + 2*s.ProbeTimeout + time.Minute; s.Lifetime < least || s.Lifetime > time.Hour {
+		errs = append(errs, fmt.Errorf("%slifetime %s is not from server.browsers.start_timeout, twice probe_timeout "+
+			"and a minute (%s) to 1h", where, s.Lifetime, least))
 	}
 
 	return errs

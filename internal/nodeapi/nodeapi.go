@@ -188,7 +188,7 @@ const (
 	MinVersion = 12
 
 	// Version is the newest wire this build speaks, and the one it prefers.
-	Version = 90
+	Version = 91
 
 	// VersionNodeRelease is the version from which a registration names the
 	// node's release.
@@ -1216,6 +1216,16 @@ const (
 	// only by a process at it. A session already running stays where it runs.
 	// MinVersion does not move.
 	VersionBrowserPublic = 90
+
+	// VersionBrowserProbe is the version from which a node runs a browser session's
+	// signed-in probe (#1032): CommandBrowserProbe asks the session's engine to open an
+	// application's URL in a page of its own and read which of its two selectors matches,
+	// and WorkspaceResult.Probed carries the engine's answer, from a closed set.
+	//
+	// REFUSED: the plane places a context's keep-alive session only on a node at it
+	// (alloc.KeepAliveWireVersion), and sends a probe to no node below it, so no older node
+	// is asked what it cannot answer. MinVersion does not move.
+	VersionBrowserProbe = 91
 )
 
 // UpgradeClaimEvery is how often a node reports its host's upgrade claim: often

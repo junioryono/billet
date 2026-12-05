@@ -111,6 +111,16 @@ const (
 
 // evaluate evaluates expr in session and decodes its value into out.
 func evaluate(ctx context.Context, c cdpCaller, session, expr string, out any) error {
+	return evaluateIn(ctx, c, session, 0, expr, out)
+}
+
+// evaluateIn is evaluate in the execution context contextID, or the page's own for 0.
+func evaluateIn(ctx context.Context, c cdpCaller, session string, contextID int64, expr string, out any) error {
+	params := map[string]any{"expression": expr, "returnByValue": true, "awaitPromise": true}
+	if contextID != 0 {
+		params["contextId"] = contextID
+	}
+
 	var raw struct {
 		Result struct {
 			Value json.RawMessage `json:"value"`
@@ -118,8 +128,7 @@ func evaluate(ctx context.Context, c cdpCaller, session, expr string, out any) e
 		ExceptionDetails *struct{} `json:"exceptionDetails"`
 	}
 
-	if err := c.Call(ctx, session, "Runtime.evaluate",
-		map[string]any{"expression": expr, "returnByValue": true, "awaitPromise": true}, &raw); err != nil {
+	if err := c.Call(ctx, session, "Runtime.evaluate", params, &raw); err != nil {
 		return err
 	}
 

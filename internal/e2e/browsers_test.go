@@ -214,6 +214,12 @@ func (e *sessionEngine) Status() guestbrowser.Report {
 	return e.report
 }
 
+// Probe answers unknown: no test of the end-to-end suite asks a signed-in probe (#1032), and
+// one that did would be told its engine proved nothing.
+func (e *sessionEngine) Probe(context.Context, string, guestbrowser.Probe) (guestbrowser.ProbeAnswer, error) {
+	return guestbrowser.ProbeAnswer{Result: guestbrowser.ProbeUnknown, Reason: guestbrowser.ProbeNeither}, nil
+}
+
 // sessionEngines is every session's engine on the simulated host, made on its first
 // connection and served until the test ends.
 type sessionEngines struct {

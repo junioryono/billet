@@ -1,0 +1,1057 @@
+{
+  "WorkspaceCommand.agent_resume": {
+    "compute": "WorkspaceCommand.compute",
+    "provider": "WorkspaceCommand.provider",
+    "workspace": "WorkspaceCommand.workspace",
+    "volume": "WorkspaceCommand.volume",
+    "owner": "WorkspaceCommand.owner",
+    "organisation": "WorkspaceCommand.organisation",
+    "repository": "WorkspaceCommand.repository",
+    "owner_id": 548671007,
+    "image": "WorkspaceCommand.image",
+    "vcpu": 612099140,
+    "memory": 1424594549,
+    "snapshot": "WorkspaceCommand.snapshot",
+    "golden": {
+      "deployment": "WorkspaceCommand.golden.deployment",
+      "builder": "WorkspaceCommand.golden.builder",
+      "scope": "WorkspaceCommand.golden.scope",
+      "disk": "WorkspaceCommand.golden.disk",
+      "fingerprint": "WorkspaceCommand.golden.fingerprint",
+      "record": "WorkspaceCommand.golden.record",
+      "state": "WorkspaceCommand.golden.state",
+      "memory": "WorkspaceCommand.golden.memory"
+    },
+    "scope": "WorkspaceCommand.scope",
+    "generation": "WorkspaceCommand.generation",
+    "generation_evidence": {
+      "workspace": "WorkspaceCommand.generation_evidence.workspace",
+      "generation": "WorkspaceCommand.generation_evidence.generation",
+      "source": "WorkspaceCommand.generation_evidence.source",
+      "fingerprint": "WorkspaceCommand.generation_evidence.fingerprint",
+      "record": "WorkspaceCommand.generation_evidence.record",
+      "state": "WorkspaceCommand.generation_evidence.state",
+      "memory": "WorkspaceCommand.generation_evidence.memory",
+      "system_snap": "WorkspaceCommand.generation_evidence.system_snap",
+      "volume_snap": "WorkspaceCommand.generation_evidence.volume_snap"
+    },
+    "generation_key": "WorkspaceCommand.generation_key",
+    "generation_key_id": "WorkspaceCommand.generation_key_id",
+    "view": "WorkspaceCommand.view",
+    "view_workspace": "WorkspaceCommand.view_workspace",
+    "view_snap": "WorkspaceCommand.view_snap",
+    "branch": "WorkspaceCommand.branch",
+    "generations": [
+      "WorkspaceCommand.generations[0]"
+    ],
+    "store": "WorkspaceCommand.store",
+    "builders": [
+      "WorkspaceCommand.builders[0]"
+    ],
+    "network": {
+      "allow": [
+        "WorkspaceCommand.network.allow[0]"
+      ],
+      "preview_ports": [
+        43312
+      ],
+      "previews": [
+        {
+          "port": 31503,
+          "url": "WorkspaceCommand.network.previews[0].url"
+        }
+      ],
+      "deny": [
+        "WorkspaceCommand.network.deny[0]"
+      ]
+    },
+    "deliveries": [
+      {
+        "kind": "WorkspaceCommand.deliveries[0].kind",
+        "repository": "WorkspaceCommand.deliveries[0].repository",
+        "token": "WorkspaceCommand.deliveries[0].token",
+        "expires_at": "2028-12-19T02:35:47Z",
+        "secrets": {
+          "epoch": 1697082188,
+          "sequence": 219853269,
+          "entries": [
+            {
+              "target": "WorkspaceCommand.deliveries[0].secrets.entries[0].target",
+              "name": "WorkspaceCommand.deliveries[0].secrets.entries[0].name",
+              "value": {
+                "b": "V29ya3NwYWNlQ29tbWFuZC5kZWxpdmVyaWVzWzBdLnNlY3JldHMuZW50cmllc1swXS52YWx1ZS5i"
+              }
+            }
+          ]
+        },
+        "home": {
+          "backend": "WorkspaceCommand.deliveries[0].home.backend",
+          "owner": {
+            "org": 184154287,
+            "user": 942652575
+          },
+          "efs": {
+            "file_system": "WorkspaceCommand.deliveries[0].home.efs.file_system",
+            "region": "WorkspaceCommand.deliveries[0].home.efs.region",
+            "access_point": "WorkspaceCommand.deliveries[0].home.efs.access_point",
+            "access_point_arn": "WorkspaceCommand.deliveries[0].home.efs.access_point_arn",
+            "mount_targets": [
+              "WorkspaceCommand.deliveries[0].home.efs.mount_targets[0]"
+            ],
+            "uid": 1103058779,
+            "access_key_id": "WorkspaceCommand.deliveries[0].home.efs.access_key_id",
+            "secret_access_key": "WorkspaceCommand.deliveries[0].home.efs.secret_access_key",
+            "session_token": "WorkspaceCommand.deliveries[0].home.efs.session_token",
+            "expires_at": "2044-03-06T21:06:12Z"
+          },
+          "ceph": {
+            "fsid": "WorkspaceCommand.deliveries[0].home.ceph.fsid",
+            "monitors": [
+              "WorkspaceCommand.deliveries[0].home.ceph.monitors[0]"
+            ],
+            "fs": "WorkspaceCommand.deliveries[0].home.ceph.fs",
+            "path": "WorkspaceCommand.deliveries[0].home.ceph.path",
+            "entity": "WorkspaceCommand.deliveries[0].home.ceph.entity",
+            "key": "WorkspaceCommand.deliveries[0].home.ceph.key"
+          },
+          "persist": [
+            "WorkspaceCommand.deliveries[0].home.persist[0]"
+          ]
+        }
+      }
+    ],
+    "name": "WorkspaceCommand.name",
+    "agent_conversation": "WorkspaceCommand.agent_conversation",
+    "agent_resume": true,
+    "agent_prompt": "WorkspaceCommand.agent_prompt",
+    "agent_permission_mode": "WorkspaceCommand.agent_permission_mode",
+    "home": {
+      "backend": "WorkspaceCommand.home.backend",
+      "owner": {
+        "org": 1578109030,
+        "user": 103001207
+      },
+      "efs": {
+        "file_system": "WorkspaceCommand.home.efs.file_system",
+        "region": "WorkspaceCommand.home.efs.region",
+        "access_point": "WorkspaceCommand.home.efs.access_point",
+        "access_point_arn": "WorkspaceCommand.home.efs.access_point_arn",
+        "mount_targets": [
+          "WorkspaceCommand.home.efs.mount_targets[0]"
+        ],
+        "uid": 974411699,
+        "access_key_id": "WorkspaceCommand.home.efs.access_key_id",
+        "secret_access_key": "WorkspaceCommand.home.efs.secret_access_key",
+        "session_token": "WorkspaceCommand.home.efs.session_token",
+        "expires_at": "2057-06-11T23:37:16Z"
+      },
+      "ceph": {
+        "fsid": "WorkspaceCommand.home.ceph.fsid",
+        "monitors": [
+          "WorkspaceCommand.home.ceph.monitors[0]"
+        ],
+        "fs": "WorkspaceCommand.home.ceph.fs",
+        "path": "WorkspaceCommand.home.ceph.path",
+        "entity": "WorkspaceCommand.home.ceph.entity",
+        "key": "WorkspaceCommand.home.ceph.key"
+      },
+      "persist": [
+        "WorkspaceCommand.home.persist[0]"
+      ]
+    },
+    "application": {
+      "declaration": "WorkspaceCommand.application.declaration",
+      "commit": "WorkspaceCommand.application.commit",
+      "digest": "WorkspaceCommand.application.digest",
+      "repository": "WorkspaceCommand.application.repository",
+      "repository_id": 151875787,
+      "build_hosts": [
+        "WorkspaceCommand.application.build_hosts[0]"
+      ]
+    },
+    "cleared_tokens": [
+      {
+        "fingerprint": "WorkspaceCommand.cleared_tokens[0].fingerprint"
+      }
+    ],
+    "clone": {
+      "ref": "WorkspaceCommand.clone.ref"
+    },
+    "browser": {
+      "session": "WorkspaceCommand.browser.session",
+      "identity": "WorkspaceCommand.browser.identity",
+      "profile": {
+        "size": 2000854698,
+        "digest": "WorkspaceCommand.browser.profile.digest"
+      },
+      "launch": "WorkspaceCommand.browser.launch",
+      "save_within_ms": 1037492808,
+      "probe": {
+        "url": "WorkspaceCommand.browser.probe.url",
+        "signed_in": "WorkspaceCommand.browser.probe.signed_in",
+        "signed_out": "WorkspaceCommand.browser.probe.signed_out",
+        "within_ms": 39429009
+      }
+    },
+    "home_probe": {
+      "efs": {
+        "file_system": "WorkspaceCommand.home_probe.efs.file_system",
+        "region": "WorkspaceCommand.home_probe.efs.region",
+        "access_point": "WorkspaceCommand.home_probe.efs.access_point",
+        "access_point_arn": "WorkspaceCommand.home_probe.efs.access_point_arn",
+        "mount_targets": [
+          "WorkspaceCommand.home_probe.efs.mount_targets[0]"
+        ],
+        "uid": 1371671045,
+        "access_key_id": "WorkspaceCommand.home_probe.efs.access_key_id",
+        "secret_access_key": "WorkspaceCommand.home_probe.efs.secret_access_key",
+        "session_token": "WorkspaceCommand.home_probe.efs.session_token",
+        "expires_at": "2049-11-05T00:17:35Z"
+      }
+    }
+  },
+  "WorkspaceCommand.browser.learn": {
+    "compute": "WorkspaceCommand.compute",
+    "provider": "WorkspaceCommand.provider",
+    "workspace": "WorkspaceCommand.workspace",
+    "volume": "WorkspaceCommand.volume",
+    "owner": "WorkspaceCommand.owner",
+    "organisation": "WorkspaceCommand.organisation",
+    "repository": "WorkspaceCommand.repository",
+    "owner_id": 548671007,
+    "image": "WorkspaceCommand.image",
+    "vcpu": 612099140,
+    "memory": 1424594549,
+    "snapshot": "WorkspaceCommand.snapshot",
+    "golden": {
+      "deployment": "WorkspaceCommand.golden.deployment",
+      "builder": "WorkspaceCommand.golden.builder",
+      "scope": "WorkspaceCommand.golden.scope",
+      "disk": "WorkspaceCommand.golden.disk",
+      "fingerprint": "WorkspaceCommand.golden.fingerprint",
+      "record": "WorkspaceCommand.golden.record",
+      "state": "WorkspaceCommand.golden.state",
+      "memory": "WorkspaceCommand.golden.memory"
+    },
+    "scope": "WorkspaceCommand.scope",
+    "generation": "WorkspaceCommand.generation",
+    "generation_evidence": {
+      "workspace": "WorkspaceCommand.generation_evidence.workspace",
+      "generation": "WorkspaceCommand.generation_evidence.generation",
+      "source": "WorkspaceCommand.generation_evidence.source",
+      "fingerprint": "WorkspaceCommand.generation_evidence.fingerprint",
+      "record": "WorkspaceCommand.generation_evidence.record",
+      "state": "WorkspaceCommand.generation_evidence.state",
+      "memory": "WorkspaceCommand.generation_evidence.memory",
+      "system_snap": "WorkspaceCommand.generation_evidence.system_snap",
+      "volume_snap": "WorkspaceCommand.generation_evidence.volume_snap"
+    },
+    "generation_key": "WorkspaceCommand.generation_key",
+    "generation_key_id": "WorkspaceCommand.generation_key_id",
+    "view": "WorkspaceCommand.view",
+    "view_workspace": "WorkspaceCommand.view_workspace",
+    "view_snap": "WorkspaceCommand.view_snap",
+    "branch": "WorkspaceCommand.branch",
+    "generations": [
+      "WorkspaceCommand.generations[0]"
+    ],
+    "store": "WorkspaceCommand.store",
+    "builders": [
+      "WorkspaceCommand.builders[0]"
+    ],
+    "network": {
+      "allow": [
+        "WorkspaceCommand.network.allow[0]"
+      ],
+      "preview_ports": [
+        43312
+      ],
+      "previews": [
+        {
+          "port": 31503,
+          "url": "WorkspaceCommand.network.previews[0].url"
+        }
+      ],
+      "deny": [
+        "WorkspaceCommand.network.deny[0]"
+      ]
+    },
+    "deliveries": [
+      {
+        "kind": "WorkspaceCommand.deliveries[0].kind",
+        "repository": "WorkspaceCommand.deliveries[0].repository",
+        "token": "WorkspaceCommand.deliveries[0].token",
+        "expires_at": "2028-12-19T02:35:47Z",
+        "secrets": {
+          "epoch": 1697082188,
+          "sequence": 219853269,
+          "entries": [
+            {
+              "target": "WorkspaceCommand.deliveries[0].secrets.entries[0].target",
+              "name": "WorkspaceCommand.deliveries[0].secrets.entries[0].name",
+              "value": {
+                "b": "V29ya3NwYWNlQ29tbWFuZC5kZWxpdmVyaWVzWzBdLnNlY3JldHMuZW50cmllc1swXS52YWx1ZS5i"
+              }
+            }
+          ]
+        },
+        "home": {
+          "backend": "WorkspaceCommand.deliveries[0].home.backend",
+          "owner": {
+            "org": 184154287,
+            "user": 942652575
+          },
+          "efs": {
+            "file_system": "WorkspaceCommand.deliveries[0].home.efs.file_system",
+            "region": "WorkspaceCommand.deliveries[0].home.efs.region",
+            "access_point": "WorkspaceCommand.deliveries[0].home.efs.access_point",
+            "access_point_arn": "WorkspaceCommand.deliveries[0].home.efs.access_point_arn",
+            "mount_targets": [
+              "WorkspaceCommand.deliveries[0].home.efs.mount_targets[0]"
+            ],
+            "uid": 1103058779,
+            "access_key_id": "WorkspaceCommand.deliveries[0].home.efs.access_key_id",
+            "secret_access_key": "WorkspaceCommand.deliveries[0].home.efs.secret_access_key",
+            "session_token": "WorkspaceCommand.deliveries[0].home.efs.session_token",
+            "expires_at": "2044-03-06T21:06:12Z"
+          },
+          "ceph": {
+            "fsid": "WorkspaceCommand.deliveries[0].home.ceph.fsid",
+            "monitors": [
+              "WorkspaceCommand.deliveries[0].home.ceph.monitors[0]"
+            ],
+            "fs": "WorkspaceCommand.deliveries[0].home.ceph.fs",
+            "path": "WorkspaceCommand.deliveries[0].home.ceph.path",
+            "entity": "WorkspaceCommand.deliveries[0].home.ceph.entity",
+            "key": "WorkspaceCommand.deliveries[0].home.ceph.key"
+          },
+          "persist": [
+            "WorkspaceCommand.deliveries[0].home.persist[0]"
+          ]
+        }
+      }
+    ],
+    "name": "WorkspaceCommand.name",
+    "agent_conversation": "WorkspaceCommand.agent_conversation",
+    "agent_prompt": "WorkspaceCommand.agent_prompt",
+    "agent_permission_mode": "WorkspaceCommand.agent_permission_mode",
+    "home": {
+      "backend": "WorkspaceCommand.home.backend",
+      "owner": {
+        "org": 1578109030,
+        "user": 103001207
+      },
+      "efs": {
+        "file_system": "WorkspaceCommand.home.efs.file_system",
+        "region": "WorkspaceCommand.home.efs.region",
+        "access_point": "WorkspaceCommand.home.efs.access_point",
+        "access_point_arn": "WorkspaceCommand.home.efs.access_point_arn",
+        "mount_targets": [
+          "WorkspaceCommand.home.efs.mount_targets[0]"
+        ],
+        "uid": 974411699,
+        "access_key_id": "WorkspaceCommand.home.efs.access_key_id",
+        "secret_access_key": "WorkspaceCommand.home.efs.secret_access_key",
+        "session_token": "WorkspaceCommand.home.efs.session_token",
+        "expires_at": "2057-06-11T23:37:16Z"
+      },
+      "ceph": {
+        "fsid": "WorkspaceCommand.home.ceph.fsid",
+        "monitors": [
+          "WorkspaceCommand.home.ceph.monitors[0]"
+        ],
+        "fs": "WorkspaceCommand.home.ceph.fs",
+        "path": "WorkspaceCommand.home.ceph.path",
+        "entity": "WorkspaceCommand.home.ceph.entity",
+        "key": "WorkspaceCommand.home.ceph.key"
+      },
+      "persist": [
+        "WorkspaceCommand.home.persist[0]"
+      ]
+    },
+    "application": {
+      "declaration": "WorkspaceCommand.application.declaration",
+      "commit": "WorkspaceCommand.application.commit",
+      "digest": "WorkspaceCommand.application.digest",
+      "repository": "WorkspaceCommand.application.repository",
+      "repository_id": 151875787,
+      "build_hosts": [
+        "WorkspaceCommand.application.build_hosts[0]"
+      ]
+    },
+    "cleared_tokens": [
+      {
+        "fingerprint": "WorkspaceCommand.cleared_tokens[0].fingerprint"
+      }
+    ],
+    "clone": {
+      "ref": "WorkspaceCommand.clone.ref"
+    },
+    "browser": {
+      "session": "WorkspaceCommand.browser.session",
+      "identity": "WorkspaceCommand.browser.identity",
+      "learn": true,
+      "profile": {
+        "size": 2000854698,
+        "digest": "WorkspaceCommand.browser.profile.digest"
+      },
+      "launch": "WorkspaceCommand.browser.launch",
+      "save_within_ms": 1037492808,
+      "probe": {
+        "url": "WorkspaceCommand.browser.probe.url",
+        "signed_in": "WorkspaceCommand.browser.probe.signed_in",
+        "signed_out": "WorkspaceCommand.browser.probe.signed_out",
+        "within_ms": 39429009
+      }
+    },
+    "home_probe": {
+      "efs": {
+        "file_system": "WorkspaceCommand.home_probe.efs.file_system",
+        "region": "WorkspaceCommand.home_probe.efs.region",
+        "access_point": "WorkspaceCommand.home_probe.efs.access_point",
+        "access_point_arn": "WorkspaceCommand.home_probe.efs.access_point_arn",
+        "mount_targets": [
+          "WorkspaceCommand.home_probe.efs.mount_targets[0]"
+        ],
+        "uid": 1371671045,
+        "access_key_id": "WorkspaceCommand.home_probe.efs.access_key_id",
+        "secret_access_key": "WorkspaceCommand.home_probe.efs.secret_access_key",
+        "session_token": "WorkspaceCommand.home_probe.efs.session_token",
+        "expires_at": "2049-11-05T00:17:35Z"
+      }
+    }
+  },
+  "WorkspaceCommand.browser.open": {
+    "compute": "WorkspaceCommand.compute",
+    "provider": "WorkspaceCommand.provider",
+    "workspace": "WorkspaceCommand.workspace",
+    "volume": "WorkspaceCommand.volume",
+    "owner": "WorkspaceCommand.owner",
+    "organisation": "WorkspaceCommand.organisation",
+    "repository": "WorkspaceCommand.repository",
+    "owner_id": 548671007,
+    "image": "WorkspaceCommand.image",
+    "vcpu": 612099140,
+    "memory": 1424594549,
+    "snapshot": "WorkspaceCommand.snapshot",
+    "golden": {
+      "deployment": "WorkspaceCommand.golden.deployment",
+      "builder": "WorkspaceCommand.golden.builder",
+      "scope": "WorkspaceCommand.golden.scope",
+      "disk": "WorkspaceCommand.golden.disk",
+      "fingerprint": "WorkspaceCommand.golden.fingerprint",
+      "record": "WorkspaceCommand.golden.record",
+      "state": "WorkspaceCommand.golden.state",
+      "memory": "WorkspaceCommand.golden.memory"
+    },
+    "scope": "WorkspaceCommand.scope",
+    "generation": "WorkspaceCommand.generation",
+    "generation_evidence": {
+      "workspace": "WorkspaceCommand.generation_evidence.workspace",
+      "generation": "WorkspaceCommand.generation_evidence.generation",
+      "source": "WorkspaceCommand.generation_evidence.source",
+      "fingerprint": "WorkspaceCommand.generation_evidence.fingerprint",
+      "record": "WorkspaceCommand.generation_evidence.record",
+      "state": "WorkspaceCommand.generation_evidence.state",
+      "memory": "WorkspaceCommand.generation_evidence.memory",
+      "system_snap": "WorkspaceCommand.generation_evidence.system_snap",
+      "volume_snap": "WorkspaceCommand.generation_evidence.volume_snap"
+    },
+    "generation_key": "WorkspaceCommand.generation_key",
+    "generation_key_id": "WorkspaceCommand.generation_key_id",
+    "view": "WorkspaceCommand.view",
+    "view_workspace": "WorkspaceCommand.view_workspace",
+    "view_snap": "WorkspaceCommand.view_snap",
+    "branch": "WorkspaceCommand.branch",
+    "generations": [
+      "WorkspaceCommand.generations[0]"
+    ],
+    "store": "WorkspaceCommand.store",
+    "builders": [
+      "WorkspaceCommand.builders[0]"
+    ],
+    "network": {
+      "allow": [
+        "WorkspaceCommand.network.allow[0]"
+      ],
+      "preview_ports": [
+        43312
+      ],
+      "previews": [
+        {
+          "port": 31503,
+          "url": "WorkspaceCommand.network.previews[0].url"
+        }
+      ],
+      "deny": [
+        "WorkspaceCommand.network.deny[0]"
+      ]
+    },
+    "deliveries": [
+      {
+        "kind": "WorkspaceCommand.deliveries[0].kind",
+        "repository": "WorkspaceCommand.deliveries[0].repository",
+        "token": "WorkspaceCommand.deliveries[0].token",
+        "expires_at": "2028-12-19T02:35:47Z",
+        "secrets": {
+          "epoch": 1697082188,
+          "sequence": 219853269,
+          "entries": [
+            {
+              "target": "WorkspaceCommand.deliveries[0].secrets.entries[0].target",
+              "name": "WorkspaceCommand.deliveries[0].secrets.entries[0].name",
+              "value": {
+                "b": "V29ya3NwYWNlQ29tbWFuZC5kZWxpdmVyaWVzWzBdLnNlY3JldHMuZW50cmllc1swXS52YWx1ZS5i"
+              }
+            }
+          ]
+        },
+        "home": {
+          "backend": "WorkspaceCommand.deliveries[0].home.backend",
+          "owner": {
+            "org": 184154287,
+            "user": 942652575
+          },
+          "efs": {
+            "file_system": "WorkspaceCommand.deliveries[0].home.efs.file_system",
+            "region": "WorkspaceCommand.deliveries[0].home.efs.region",
+            "access_point": "WorkspaceCommand.deliveries[0].home.efs.access_point",
+            "access_point_arn": "WorkspaceCommand.deliveries[0].home.efs.access_point_arn",
+            "mount_targets": [
+              "WorkspaceCommand.deliveries[0].home.efs.mount_targets[0]"
+            ],
+            "uid": 1103058779,
+            "access_key_id": "WorkspaceCommand.deliveries[0].home.efs.access_key_id",
+            "secret_access_key": "WorkspaceCommand.deliveries[0].home.efs.secret_access_key",
+            "session_token": "WorkspaceCommand.deliveries[0].home.efs.session_token",
+            "expires_at": "2044-03-06T21:06:12Z"
+          },
+          "ceph": {
+            "fsid": "WorkspaceCommand.deliveries[0].home.ceph.fsid",
+            "monitors": [
+              "WorkspaceCommand.deliveries[0].home.ceph.monitors[0]"
+            ],
+            "fs": "WorkspaceCommand.deliveries[0].home.ceph.fs",
+            "path": "WorkspaceCommand.deliveries[0].home.ceph.path",
+            "entity": "WorkspaceCommand.deliveries[0].home.ceph.entity",
+            "key": "WorkspaceCommand.deliveries[0].home.ceph.key"
+          },
+          "persist": [
+            "WorkspaceCommand.deliveries[0].home.persist[0]"
+          ]
+        }
+      }
+    ],
+    "name": "WorkspaceCommand.name",
+    "agent_conversation": "WorkspaceCommand.agent_conversation",
+    "agent_prompt": "WorkspaceCommand.agent_prompt",
+    "agent_permission_mode": "WorkspaceCommand.agent_permission_mode",
+    "home": {
+      "backend": "WorkspaceCommand.home.backend",
+      "owner": {
+        "org": 1578109030,
+        "user": 103001207
+      },
+      "efs": {
+        "file_system": "WorkspaceCommand.home.efs.file_system",
+        "region": "WorkspaceCommand.home.efs.region",
+        "access_point": "WorkspaceCommand.home.efs.access_point",
+        "access_point_arn": "WorkspaceCommand.home.efs.access_point_arn",
+        "mount_targets": [
+          "WorkspaceCommand.home.efs.mount_targets[0]"
+        ],
+        "uid": 974411699,
+        "access_key_id": "WorkspaceCommand.home.efs.access_key_id",
+        "secret_access_key": "WorkspaceCommand.home.efs.secret_access_key",
+        "session_token": "WorkspaceCommand.home.efs.session_token",
+        "expires_at": "2057-06-11T23:37:16Z"
+      },
+      "ceph": {
+        "fsid": "WorkspaceCommand.home.ceph.fsid",
+        "monitors": [
+          "WorkspaceCommand.home.ceph.monitors[0]"
+        ],
+        "fs": "WorkspaceCommand.home.ceph.fs",
+        "path": "WorkspaceCommand.home.ceph.path",
+        "entity": "WorkspaceCommand.home.ceph.entity",
+        "key": "WorkspaceCommand.home.ceph.key"
+      },
+      "persist": [
+        "WorkspaceCommand.home.persist[0]"
+      ]
+    },
+    "application": {
+      "declaration": "WorkspaceCommand.application.declaration",
+      "commit": "WorkspaceCommand.application.commit",
+      "digest": "WorkspaceCommand.application.digest",
+      "repository": "WorkspaceCommand.application.repository",
+      "repository_id": 151875787,
+      "build_hosts": [
+        "WorkspaceCommand.application.build_hosts[0]"
+      ]
+    },
+    "cleared_tokens": [
+      {
+        "fingerprint": "WorkspaceCommand.cleared_tokens[0].fingerprint"
+      }
+    ],
+    "clone": {
+      "ref": "WorkspaceCommand.clone.ref"
+    },
+    "browser": {
+      "session": "WorkspaceCommand.browser.session",
+      "identity": "WorkspaceCommand.browser.identity",
+      "open": true,
+      "profile": {
+        "size": 2000854698,
+        "digest": "WorkspaceCommand.browser.profile.digest"
+      },
+      "launch": "WorkspaceCommand.browser.launch",
+      "save_within_ms": 1037492808,
+      "probe": {
+        "url": "WorkspaceCommand.browser.probe.url",
+        "signed_in": "WorkspaceCommand.browser.probe.signed_in",
+        "signed_out": "WorkspaceCommand.browser.probe.signed_out",
+        "within_ms": 39429009
+      }
+    },
+    "home_probe": {
+      "efs": {
+        "file_system": "WorkspaceCommand.home_probe.efs.file_system",
+        "region": "WorkspaceCommand.home_probe.efs.region",
+        "access_point": "WorkspaceCommand.home_probe.efs.access_point",
+        "access_point_arn": "WorkspaceCommand.home_probe.efs.access_point_arn",
+        "mount_targets": [
+          "WorkspaceCommand.home_probe.efs.mount_targets[0]"
+        ],
+        "uid": 1371671045,
+        "access_key_id": "WorkspaceCommand.home_probe.efs.access_key_id",
+        "secret_access_key": "WorkspaceCommand.home_probe.efs.secret_access_key",
+        "session_token": "WorkspaceCommand.home_probe.efs.session_token",
+        "expires_at": "2049-11-05T00:17:35Z"
+      }
+    }
+  },
+  "WorkspaceCommand.cleared_tokens[0].revoked": {
+    "compute": "WorkspaceCommand.compute",
+    "provider": "WorkspaceCommand.provider",
+    "workspace": "WorkspaceCommand.workspace",
+    "volume": "WorkspaceCommand.volume",
+    "owner": "WorkspaceCommand.owner",
+    "organisation": "WorkspaceCommand.organisation",
+    "repository": "WorkspaceCommand.repository",
+    "owner_id": 548671007,
+    "image": "WorkspaceCommand.image",
+    "vcpu": 612099140,
+    "memory": 1424594549,
+    "snapshot": "WorkspaceCommand.snapshot",
+    "golden": {
+      "deployment": "WorkspaceCommand.golden.deployment",
+      "builder": "WorkspaceCommand.golden.builder",
+      "scope": "WorkspaceCommand.golden.scope",
+      "disk": "WorkspaceCommand.golden.disk",
+      "fingerprint": "WorkspaceCommand.golden.fingerprint",
+      "record": "WorkspaceCommand.golden.record",
+      "state": "WorkspaceCommand.golden.state",
+      "memory": "WorkspaceCommand.golden.memory"
+    },
+    "scope": "WorkspaceCommand.scope",
+    "generation": "WorkspaceCommand.generation",
+    "generation_evidence": {
+      "workspace": "WorkspaceCommand.generation_evidence.workspace",
+      "generation": "WorkspaceCommand.generation_evidence.generation",
+      "source": "WorkspaceCommand.generation_evidence.source",
+      "fingerprint": "WorkspaceCommand.generation_evidence.fingerprint",
+      "record": "WorkspaceCommand.generation_evidence.record",
+      "state": "WorkspaceCommand.generation_evidence.state",
+      "memory": "WorkspaceCommand.generation_evidence.memory",
+      "system_snap": "WorkspaceCommand.generation_evidence.system_snap",
+      "volume_snap": "WorkspaceCommand.generation_evidence.volume_snap"
+    },
+    "generation_key": "WorkspaceCommand.generation_key",
+    "generation_key_id": "WorkspaceCommand.generation_key_id",
+    "view": "WorkspaceCommand.view",
+    "view_workspace": "WorkspaceCommand.view_workspace",
+    "view_snap": "WorkspaceCommand.view_snap",
+    "branch": "WorkspaceCommand.branch",
+    "generations": [
+      "WorkspaceCommand.generations[0]"
+    ],
+    "store": "WorkspaceCommand.store",
+    "builders": [
+      "WorkspaceCommand.builders[0]"
+    ],
+    "network": {
+      "allow": [
+        "WorkspaceCommand.network.allow[0]"
+      ],
+      "preview_ports": [
+        43312
+      ],
+      "previews": [
+        {
+          "port": 31503,
+          "url": "WorkspaceCommand.network.previews[0].url"
+        }
+      ],
+      "deny": [
+        "WorkspaceCommand.network.deny[0]"
+      ]
+    },
+    "deliveries": [
+      {
+        "kind": "WorkspaceCommand.deliveries[0].kind",
+        "repository": "WorkspaceCommand.deliveries[0].repository",
+        "token": "WorkspaceCommand.deliveries[0].token",
+        "expires_at": "2028-12-19T02:35:47Z",
+        "secrets": {
+          "epoch": 1697082188,
+          "sequence": 219853269,
+          "entries": [
+            {
+              "target": "WorkspaceCommand.deliveries[0].secrets.entries[0].target",
+              "name": "WorkspaceCommand.deliveries[0].secrets.entries[0].name",
+              "value": {
+                "b": "V29ya3NwYWNlQ29tbWFuZC5kZWxpdmVyaWVzWzBdLnNlY3JldHMuZW50cmllc1swXS52YWx1ZS5i"
+              }
+            }
+          ]
+        },
+        "home": {
+          "backend": "WorkspaceCommand.deliveries[0].home.backend",
+          "owner": {
+            "org": 184154287,
+            "user": 942652575
+          },
+          "efs": {
+            "file_system": "WorkspaceCommand.deliveries[0].home.efs.file_system",
+            "region": "WorkspaceCommand.deliveries[0].home.efs.region",
+            "access_point": "WorkspaceCommand.deliveries[0].home.efs.access_point",
+            "access_point_arn": "WorkspaceCommand.deliveries[0].home.efs.access_point_arn",
+            "mount_targets": [
+              "WorkspaceCommand.deliveries[0].home.efs.mount_targets[0]"
+            ],
+            "uid": 1103058779,
+            "access_key_id": "WorkspaceCommand.deliveries[0].home.efs.access_key_id",
+            "secret_access_key": "WorkspaceCommand.deliveries[0].home.efs.secret_access_key",
+            "session_token": "WorkspaceCommand.deliveries[0].home.efs.session_token",
+            "expires_at": "2044-03-06T21:06:12Z"
+          },
+          "ceph": {
+            "fsid": "WorkspaceCommand.deliveries[0].home.ceph.fsid",
+            "monitors": [
+              "WorkspaceCommand.deliveries[0].home.ceph.monitors[0]"
+            ],
+            "fs": "WorkspaceCommand.deliveries[0].home.ceph.fs",
+            "path": "WorkspaceCommand.deliveries[0].home.ceph.path",
+            "entity": "WorkspaceCommand.deliveries[0].home.ceph.entity",
+            "key": "WorkspaceCommand.deliveries[0].home.ceph.key"
+          },
+          "persist": [
+            "WorkspaceCommand.deliveries[0].home.persist[0]"
+          ]
+        }
+      }
+    ],
+    "name": "WorkspaceCommand.name",
+    "agent_conversation": "WorkspaceCommand.agent_conversation",
+    "agent_prompt": "WorkspaceCommand.agent_prompt",
+    "agent_permission_mode": "WorkspaceCommand.agent_permission_mode",
+    "home": {
+      "backend": "WorkspaceCommand.home.backend",
+      "owner": {
+        "org": 1578109030,
+        "user": 103001207
+      },
+      "efs": {
+        "file_system": "WorkspaceCommand.home.efs.file_system",
+        "region": "WorkspaceCommand.home.efs.region",
+        "access_point": "WorkspaceCommand.home.efs.access_point",
+        "access_point_arn": "WorkspaceCommand.home.efs.access_point_arn",
+        "mount_targets": [
+          "WorkspaceCommand.home.efs.mount_targets[0]"
+        ],
+        "uid": 974411699,
+        "access_key_id": "WorkspaceCommand.home.efs.access_key_id",
+        "secret_access_key": "WorkspaceCommand.home.efs.secret_access_key",
+        "session_token": "WorkspaceCommand.home.efs.session_token",
+        "expires_at": "2057-06-11T23:37:16Z"
+      },
+      "ceph": {
+        "fsid": "WorkspaceCommand.home.ceph.fsid",
+        "monitors": [
+          "WorkspaceCommand.home.ceph.monitors[0]"
+        ],
+        "fs": "WorkspaceCommand.home.ceph.fs",
+        "path": "WorkspaceCommand.home.ceph.path",
+        "entity": "WorkspaceCommand.home.ceph.entity",
+        "key": "WorkspaceCommand.home.ceph.key"
+      },
+      "persist": [
+        "WorkspaceCommand.home.persist[0]"
+      ]
+    },
+    "application": {
+      "declaration": "WorkspaceCommand.application.declaration",
+      "commit": "WorkspaceCommand.application.commit",
+      "digest": "WorkspaceCommand.application.digest",
+      "repository": "WorkspaceCommand.application.repository",
+      "repository_id": 151875787,
+      "build_hosts": [
+        "WorkspaceCommand.application.build_hosts[0]"
+      ]
+    },
+    "cleared_tokens": [
+      {
+        "fingerprint": "WorkspaceCommand.cleared_tokens[0].fingerprint",
+        "revoked": true
+      }
+    ],
+    "clone": {
+      "ref": "WorkspaceCommand.clone.ref"
+    },
+    "browser": {
+      "session": "WorkspaceCommand.browser.session",
+      "identity": "WorkspaceCommand.browser.identity",
+      "profile": {
+        "size": 2000854698,
+        "digest": "WorkspaceCommand.browser.profile.digest"
+      },
+      "launch": "WorkspaceCommand.browser.launch",
+      "save_within_ms": 1037492808,
+      "probe": {
+        "url": "WorkspaceCommand.browser.probe.url",
+        "signed_in": "WorkspaceCommand.browser.probe.signed_in",
+        "signed_out": "WorkspaceCommand.browser.probe.signed_out",
+        "within_ms": 39429009
+      }
+    },
+    "home_probe": {
+      "efs": {
+        "file_system": "WorkspaceCommand.home_probe.efs.file_system",
+        "region": "WorkspaceCommand.home_probe.efs.region",
+        "access_point": "WorkspaceCommand.home_probe.efs.access_point",
+        "access_point_arn": "WorkspaceCommand.home_probe.efs.access_point_arn",
+        "mount_targets": [
+          "WorkspaceCommand.home_probe.efs.mount_targets[0]"
+        ],
+        "uid": 1371671045,
+        "access_key_id": "WorkspaceCommand.home_probe.efs.access_key_id",
+        "secret_access_key": "WorkspaceCommand.home_probe.efs.secret_access_key",
+        "session_token": "WorkspaceCommand.home_probe.efs.session_token",
+        "expires_at": "2049-11-05T00:17:35Z"
+      }
+    }
+  },
+  "WorkspaceCommand.network.public": {
+    "compute": "WorkspaceCommand.compute",
+    "provider": "WorkspaceCommand.provider",
+    "workspace": "WorkspaceCommand.workspace",
+    "volume": "WorkspaceCommand.volume",
+    "owner": "WorkspaceCommand.owner",
+    "organisation": "WorkspaceCommand.organisation",
+    "repository": "WorkspaceCommand.repository",
+    "owner_id": 548671007,
+    "image": "WorkspaceCommand.image",
+    "vcpu": 612099140,
+    "memory": 1424594549,
+    "snapshot": "WorkspaceCommand.snapshot",
+    "golden": {
+      "deployment": "WorkspaceCommand.golden.deployment",
+      "builder": "WorkspaceCommand.golden.builder",
+      "scope": "WorkspaceCommand.golden.scope",
+      "disk": "WorkspaceCommand.golden.disk",
+      "fingerprint": "WorkspaceCommand.golden.fingerprint",
+      "record": "WorkspaceCommand.golden.record",
+      "state": "WorkspaceCommand.golden.state",
+      "memory": "WorkspaceCommand.golden.memory"
+    },
+    "scope": "WorkspaceCommand.scope",
+    "generation": "WorkspaceCommand.generation",
+    "generation_evidence": {
+      "workspace": "WorkspaceCommand.generation_evidence.workspace",
+      "generation": "WorkspaceCommand.generation_evidence.generation",
+      "source": "WorkspaceCommand.generation_evidence.source",
+      "fingerprint": "WorkspaceCommand.generation_evidence.fingerprint",
+      "record": "WorkspaceCommand.generation_evidence.record",
+      "state": "WorkspaceCommand.generation_evidence.state",
+      "memory": "WorkspaceCommand.generation_evidence.memory",
+      "system_snap": "WorkspaceCommand.generation_evidence.system_snap",
+      "volume_snap": "WorkspaceCommand.generation_evidence.volume_snap"
+    },
+    "generation_key": "WorkspaceCommand.generation_key",
+    "generation_key_id": "WorkspaceCommand.generation_key_id",
+    "view": "WorkspaceCommand.view",
+    "view_workspace": "WorkspaceCommand.view_workspace",
+    "view_snap": "WorkspaceCommand.view_snap",
+    "branch": "WorkspaceCommand.branch",
+    "generations": [
+      "WorkspaceCommand.generations[0]"
+    ],
+    "store": "WorkspaceCommand.store",
+    "builders": [
+      "WorkspaceCommand.builders[0]"
+    ],
+    "network": {
+      "allow": [
+        "WorkspaceCommand.network.allow[0]"
+      ],
+      "preview_ports": [
+        43312
+      ],
+      "previews": [
+        {
+          "port": 31503,
+          "url": "WorkspaceCommand.network.previews[0].url"
+        }
+      ],
+      "public": true,
+      "deny": [
+        "WorkspaceCommand.network.deny[0]"
+      ]
+    },
+    "deliveries": [
+      {
+        "kind": "WorkspaceCommand.deliveries[0].kind",
+        "repository": "WorkspaceCommand.deliveries[0].repository",
+        "token": "WorkspaceCommand.deliveries[0].token",
+        "expires_at": "2028-12-19T02:35:47Z",
+        "secrets": {
+          "epoch": 1697082188,
+          "sequence": 219853269,
+          "entries": [
+            {
+              "target": "WorkspaceCommand.deliveries[0].secrets.entries[0].target",
+              "name": "WorkspaceCommand.deliveries[0].secrets.entries[0].name",
+              "value": {
+                "b": "V29ya3NwYWNlQ29tbWFuZC5kZWxpdmVyaWVzWzBdLnNlY3JldHMuZW50cmllc1swXS52YWx1ZS5i"
+              }
+            }
+          ]
+        },
+        "home": {
+          "backend": "WorkspaceCommand.deliveries[0].home.backend",
+          "owner": {
+            "org": 184154287,
+            "user": 942652575
+          },
+          "efs": {
+            "file_system": "WorkspaceCommand.deliveries[0].home.efs.file_system",
+            "region": "WorkspaceCommand.deliveries[0].home.efs.region",
+            "access_point": "WorkspaceCommand.deliveries[0].home.efs.access_point",
+            "access_point_arn": "WorkspaceCommand.deliveries[0].home.efs.access_point_arn",
+            "mount_targets": [
+              "WorkspaceCommand.deliveries[0].home.efs.mount_targets[0]"
+            ],
+            "uid": 1103058779,
+            "access_key_id": "WorkspaceCommand.deliveries[0].home.efs.access_key_id",
+            "secret_access_key": "WorkspaceCommand.deliveries[0].home.efs.secret_access_key",
+            "session_token": "WorkspaceCommand.deliveries[0].home.efs.session_token",
+            "expires_at": "2044-03-06T21:06:12Z"
+          },
+          "ceph": {
+            "fsid": "WorkspaceCommand.deliveries[0].home.ceph.fsid",
+            "monitors": [
+              "WorkspaceCommand.deliveries[0].home.ceph.monitors[0]"
+            ],
+            "fs": "WorkspaceCommand.deliveries[0].home.ceph.fs",
+            "path": "WorkspaceCommand.deliveries[0].home.ceph.path",
+            "entity": "WorkspaceCommand.deliveries[0].home.ceph.entity",
+            "key": "WorkspaceCommand.deliveries[0].home.ceph.key"
+          },
+          "persist": [
+            "WorkspaceCommand.deliveries[0].home.persist[0]"
+          ]
+        }
+      }
+    ],
+    "name": "WorkspaceCommand.name",
+    "agent_conversation": "WorkspaceCommand.agent_conversation",
+    "agent_prompt": "WorkspaceCommand.agent_prompt",
+    "agent_permission_mode": "WorkspaceCommand.agent_permission_mode",
+    "home": {
+      "backend": "WorkspaceCommand.home.backend",
+      "owner": {
+        "org": 1578109030,
+        "user": 103001207
+      },
+      "efs": {
+        "file_system": "WorkspaceCommand.home.efs.file_system",
+        "region": "WorkspaceCommand.home.efs.region",
+        "access_point": "WorkspaceCommand.home.efs.access_point",
+        "access_point_arn": "WorkspaceCommand.home.efs.access_point_arn",
+        "mount_targets": [
+          "WorkspaceCommand.home.efs.mount_targets[0]"
+        ],
+        "uid": 974411699,
+        "access_key_id": "WorkspaceCommand.home.efs.access_key_id",
+        "secret_access_key": "WorkspaceCommand.home.efs.secret_access_key",
+        "session_token": "WorkspaceCommand.home.efs.session_token",
+        "expires_at": "2057-06-11T23:37:16Z"
+      },
+      "ceph": {
+        "fsid": "WorkspaceCommand.home.ceph.fsid",
+        "monitors": [
+          "WorkspaceCommand.home.ceph.monitors[0]"
+        ],
+        "fs": "WorkspaceCommand.home.ceph.fs",
+        "path": "WorkspaceCommand.home.ceph.path",
+        "entity": "WorkspaceCommand.home.ceph.entity",
+        "key": "WorkspaceCommand.home.ceph.key"
+      },
+      "persist": [
+        "WorkspaceCommand.home.persist[0]"
+      ]
+    },
+    "application": {
+      "declaration": "WorkspaceCommand.application.declaration",
+      "commit": "WorkspaceCommand.application.commit",
+      "digest": "WorkspaceCommand.application.digest",
+      "repository": "WorkspaceCommand.application.repository",
+      "repository_id": 151875787,
+      "build_hosts": [
+        "WorkspaceCommand.application.build_hosts[0]"
+      ]
+    },
+    "cleared_tokens": [
+      {
+        "fingerprint": "WorkspaceCommand.cleared_tokens[0].fingerprint"
+      }
+    ],
+    "clone": {
+      "ref": "WorkspaceCommand.clone.ref"
+    },
+    "browser": {
+      "session": "WorkspaceCommand.browser.session",
+      "identity": "WorkspaceCommand.browser.identity",
+      "profile": {
+        "size": 2000854698,
+        "digest": "WorkspaceCommand.browser.profile.digest"
+      },
+      "launch": "WorkspaceCommand.browser.launch",
+      "save_within_ms": 1037492808,
+      "probe": {
+        "url": "WorkspaceCommand.browser.probe.url",
+        "signed_in": "WorkspaceCommand.browser.probe.signed_in",
+        "signed_out": "WorkspaceCommand.browser.probe.signed_out",
+        "within_ms": 39429009
+      }
+    },
+    "home_probe": {
+      "efs": {
+        "file_system": "WorkspaceCommand.home_probe.efs.file_system",
+        "region": "WorkspaceCommand.home_probe.efs.region",
+        "access_point": "WorkspaceCommand.home_probe.efs.access_point",
+        "access_point_arn": "WorkspaceCommand.home_probe.efs.access_point_arn",
+        "mount_targets": [
+          "WorkspaceCommand.home_probe.efs.mount_targets[0]"
+        ],
+        "uid": 1371671045,
+        "access_key_id": "WorkspaceCommand.home_probe.efs.access_key_id",
+        "secret_access_key": "WorkspaceCommand.home_probe.efs.secret_access_key",
+        "session_token": "WorkspaceCommand.home_probe.efs.session_token",
+        "expires_at": "2049-11-05T00:17:35Z"
+      }
+    }
+  }
+}

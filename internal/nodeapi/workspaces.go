@@ -95,6 +95,11 @@ const (
 	// at its hold, and hands an application build's guest its token (VersionApplicationGolden,
 	// #518). It captures nothing.
 	CommandGoldenHeld CommandKind = "golden_held"
+	// CommandBrowserProbe asks a running browser session's engine whether its profile is
+	// signed in to a site (VersionBrowserProbe, #1032): it opens the probe's URL in a page
+	// of its own and reads which selector matches. It changes nothing but that page, which
+	// it closes, and never stops the browser.
+	CommandBrowserProbe CommandKind = "browser_probe"
 )
 
 // IsWorkspaceCommand reports whether a kind is one of the workspace or golden
@@ -106,7 +111,7 @@ func IsWorkspaceCommand(k CommandKind) bool {
 		CommandGoldenBuild, CommandGoldenCapture, CommandGoldenShare, CommandGoldenFetch,
 		CommandGoldenRemove, CommandGoldenDisks, CommandGoldenReclaim, CommandNodeFingerprint,
 		CommandWorkspaceFind, CommandWorkspaceDeliver, CommandBrowserLaunch, CommandBrowserSave,
-		CommandWorkspaceDestroySaved, CommandWorkspaceClone, CommandHomesProbe, CommandGoldenHeld:
+		CommandWorkspaceDestroySaved, CommandWorkspaceClone, CommandHomesProbe, CommandGoldenHeld, CommandBrowserProbe:
 		return true
 	default:
 		return false
@@ -431,7 +436,34 @@ type BrowserStart struct {
 	// it, so a save the plane will have given up on never holds the node's command loop. Only
 	// a save carries it; zero is no bound of the plane's.
 	SaveWithin int64 `json:"save_within_ms,omitempty"`
+	// Probe is a signed-in probe (CommandBrowserProbe, from VersionBrowserProbe, #1032), of
+	// the launch Launch names; only a probe carries it.
+	Probe *BrowserProbe `json:"probe,omitempty"`
 }
+
+// BrowserProbe is a signed-in probe on the wire (#1032): the page the engine opens, the
+// two selectors it reads, and how long it may take, in milliseconds. The node holds it to
+// the engine's grammar (guestbrowser.CheckProbe) before anything is asked.
+type BrowserProbe struct {
+	URL       string `json:"url"`
+	SignedIn  string `json:"signed_in"`
+	SignedOut string `json:"signed_out"`
+	Within    int64  `json:"within_ms"`
+}
+
+// BrowserProbed is what a signed-in probe answered (CommandBrowserProbe): signed_in,
+// signed_out, or unknown with a reason, each from a closed set (guestbrowser.ProbeResult
+// and ProbeReason). not_offered is a reason of the node's own: an engine older than the
+// probe, which no asking again changes. It is the guest's word, and decides nothing but
+// the keep-alive it is for.
+type BrowserProbed struct {
+	Answer string `json:"answer"`
+	Reason string `json:"reason,omitempty"`
+}
+
+// ProbeNotOffered is BrowserProbed.Reason for a session whose engine does not know the
+// probe.
+const ProbeNotOffered = "not_offered"
 
 // BrowserProfile is a saved browser profile on the wire: a pack's size and its SHA-256,
 // never its bytes, which travel over a StreamBrowserProfile stream.
@@ -1227,6 +1259,9 @@ type WorkspaceResult struct {
 	Browser *BrowserStarted `json:"browser,omitempty"`
 	// Saved is a browser session's save (CommandBrowserSave), from VersionBrowserContexts.
 	Saved *BrowserSaved `json:"saved,omitempty"`
+	// Probed is a browser session's signed-in probe (CommandBrowserProbe), from
+	// VersionBrowserProbe (#1032).
+	Probed *BrowserProbed `json:"probed,omitempty"`
 	// ProfileAbsent, from VersionBrowserContexts, is a browser start whose profile the
 	// node holds no verified pack of: nothing was asked of the backend, and the plane
 	// pushes the profile again.
