@@ -903,9 +903,10 @@ func agentTrust(env cli.Env, args []string) error {
 
 // unattended says the start is a scheduled run's (#1321), its begin or a resume its guest's
 // supervisor or a settle asked: nobody is at its terminal to answer a dialog. scheduled is
-// taken from the start's request before a restart drops its prompt.
+// taken from the start's request before a restart drops its prompt. An owner's own start
+// (#1462) is attended, whatever its workspace's request: its owner asked it, and may answer.
 func (c agentStartConfig) unattended() bool {
-	return c.scheduled || c.prompt != "" || c.permissionMode != ""
+	return !c.owner && (c.scheduled || c.prompt != "" || c.permissionMode != "")
 }
 
 // trustConfigDir is where the agent's Claude Code keeps its .claude.json: the owner's home's

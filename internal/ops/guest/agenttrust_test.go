@@ -1455,6 +1455,12 @@ func TestAScheduledRunsStartIsUnattended(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	ownerFile := filepath.Join(filepath.Dir(c.state), "agent-owner-restart")
+	if err := writeRootRecord(ownerFile, agentRestart{Attempt: a.id, Request: strings.Repeat("cd", 16),
+		Owner: true}); err != nil {
+		t.Fatal(err)
+	}
+
 	for _, tc := range []struct {
 		req  agentRequest
 		want bool
@@ -1480,6 +1486,17 @@ func TestAScheduledRunsStartIsUnattended(t *testing.T) {
 		if restarted.prompt != "" || restarted.unattended() != tc.want {
 			t.Errorf("a restart of %+v is unattended %t with prompt %q, want %t and none", tc.req,
 				restarted.unattended(), restarted.prompt, tc.want)
+		}
+
+		// AN OWNER'S OWN START IS ATTENDED (#1462), whatever its workspace's request.
+		owned, _, err := restartOf(begin, ownerFile, yes)
+		if err != nil {
+			t.Fatalf("an owner's restartOf of %+v: %v", tc.req, err)
+		}
+
+		if !owned.owner || owned.unattended() {
+			t.Errorf("an owner's start of %+v is unattended %t (owner %t), want attended", tc.req, owned.unattended(),
+				owned.owner)
 		}
 	}
 }
