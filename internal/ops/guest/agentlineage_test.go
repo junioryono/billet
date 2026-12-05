@@ -529,8 +529,11 @@ func TestAScheduledRunsAttemptIsJudgedAgainAsItBegins(t *testing.T) {
 		latched     bool
 		latchUnread bool
 		forged      bool
-		want        agentStartConfig
-		wantLatch   bool
+		// lineage is the replaced attempt's lineage: "asked" an agent before it asked the prompt,
+		// "unread" or "other" one that says nothing of it.
+		lineage   string
+		want      agentStartConfig
+		wantLatch bool
 	}{
 		"a restart told to go on, its agent finished since": {cfg: agentStartConfig{resume: true, continued: true},
 			record: "finished", wantLatch: true, want: agentStartConfig{resume: true, finishedRun: true,
@@ -554,14 +557,37 @@ func TestAScheduledRunsAttemptIsJudgedAgainAsItBegins(t *testing.T) {
 			promptAsked: true}},
 		"a restart told to go on, a latch unreadable": {cfg: agentStartConfig{resume: true, continued: true},
 			latchUnread: true, want: agentStartConfig{resume: true, finishedRun: true}},
+		// ASKED ONCE OVER THE WHOLE RUN: what an agent before the replaced one was asked outlives a start.
+		"a begin asked its prompt, an agent before asked it": {cfg: agentStartConfig{prompt: task},
+			lineage: "asked", want: agentStartConfig{promptAsked: true}},
+		"a begin asked its prompt, its lineage unreadable": {cfg: agentStartConfig{prompt: task},
+			lineage: "unread", want: agentStartConfig{promptAsked: true}},
+		"a begin asked its prompt, its lineage another attempt's": {cfg: agentStartConfig{prompt: task},
+			lineage: "other", want: agentStartConfig{promptAsked: true}},
+		"a begin asked its prompt, its start asked it before": {cfg: agentStartConfig{prompt: task,
+			promptAsked: true}, want: agentStartConfig{promptAsked: true}},
 	} {
 		sc := served(t)
 		latch := filepath.Join(filepath.Dir(sc.state), "agent-finished")
 
+		lineage := filepath.Join(filepath.Dir(sc.state), "agent-lineage")
 		base := agentStartConfig{state: sc.state, attempt: sc.attempt, conversation: conversation, task: task,
-			finished: latch}
+			finished: latch, lineage: lineage}
 
 		prev, err := beginAttempt(t.Context(), base, io.Discard)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		switch c.lineage {
+		case "asked":
+			err = writeRootRecord(lineage, agentLineage{Attempt: prev.id, PromptAsked: true})
+		case "unread":
+			err = os.WriteFile(lineage, []byte("{"), 0o600)
+		case "other":
+			err = writeRootRecord(lineage, agentLineage{Attempt: strings.Repeat("cd", 16)})
+		}
+
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -602,16 +628,22 @@ func TestAScheduledRunsAttemptIsJudgedAgainAsItBegins(t *testing.T) {
 		}
 
 		cfg := c.cfg
-		cfg.state, cfg.attempt, cfg.conversation, cfg.task, cfg.finished = sc.state, sc.attempt, conversation, task, latch
+		cfg.state, cfg.attempt, cfg.conversation, cfg.task, cfg.finished, cfg.lineage = sc.state, sc.attempt,
+			conversation, task, latch, lineage
 
-		got, _, err := beginAttemptAs(t.Context(), cfg, io.Discard)
+		got, next, err := beginAttemptAs(t.Context(), cfg, io.Discard)
 		if err != nil {
 			t.Fatalf("%s: %v", name, err)
 		}
 
 		want := c.want
-		want.state, want.attempt, want.conversation, want.task, want.finished = sc.state, sc.attempt, conversation, task,
-			latch
+		want.state, want.attempt, want.conversation, want.task, want.finished, want.lineage = sc.state, sc.attempt,
+			conversation, task, latch, lineage
+
+		// KEPT FOR THE NEXT ATTEMPT, in the lineage it names.
+		if l, ok := lineageOf(lineage, next.id, latchRoots); !ok || l.PromptAsked != want.promptAsked {
+			t.Errorf("%s: the new attempt's lineage is %+v (%t), want prompt asked %t", name, l, ok, want.promptAsked)
+		}
 
 		if got != want {
 			t.Errorf("%s: the attempt began as %+v, want %+v", name, got, want)

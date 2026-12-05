@@ -929,6 +929,8 @@ func beginAttemptAs(ctx context.Context, c agentStartConfig, warn io.Writer) (ag
 	// that cannot be read, starts nothing; a record that cannot be read latches nothing, and tells
 	// the run nothing.
 	if c.task != "" && c.finished != "" {
+		wanted := c.prompt
+
 		prev, err := readAttempt(c.attempt, latchRoots)
 
 		switch {
@@ -966,8 +968,18 @@ func beginAttemptAs(ctx context.Context, c agentStartConfig, warn io.Writer) (ag
 			}
 		}
 
-		if c.promptAsked = c.promptAsked || rec.State != guestagentstate.StateNone; c.promptAsked && !c.resume {
+		// ASKED ONCE OVER THE WHOLE RUN: a hook of the replaced agent recorded, or its lineage says an
+		// agent before it was asked, or may.
+		c.promptAsked = c.promptAsked || rec.State != guestagentstate.StateNone ||
+			promptAskedBefore(c.lineage, prev, latchRoots)
+		if c.promptAsked && !c.resume {
 			c.prompt = ""
+		}
+
+		if wanted != "" && c.prompt == "" {
+			_, _ = fmt.Fprintf(warn, "the scheduled run's prompt is not asked of this attempt: its agent was "+
+				"asked it before, or its run finished, or either may have (finished %t, asked %t)\n",
+				c.finishedRun, c.promptAsked)
 		}
 	}
 
@@ -979,7 +991,7 @@ func beginAttemptAs(ctx context.Context, c agentStartConfig, warn io.Writer) (ag
 	// no later start takes its prompt as never asked.
 	if c.lineage != "" {
 		if err := writeRootRecord(c.lineage, agentLineage{Attempt: a.id, Owner: c.owner, Request: c.ownerRequest,
-			Prompt: c.prompt != "" && !c.resume, Replaced: c.replaced}); err != nil {
+			Prompt: c.prompt != "" && !c.resume, Replaced: c.replaced, PromptAsked: c.promptAsked}); err != nil {
 			_, _ = fmt.Fprintf(warn, "what began the agent's attempt was not named: %v\n", err)
 		}
 	}
@@ -1289,6 +1301,11 @@ func startAndWatch(c agentStartConfig, start func(agentStartConfig) (agentStartC
 		c.resume, c.beganHere, c.continued, c.replaced, c.prompt = false, false, false, true, ""
 		if c.task != "" && !c.owner && !c.finishedRun && !c.promptAsked {
 			c.prompt = c.task
+		}
+
+		if c.task != "" && !c.owner && c.prompt == "" {
+			_, _ = fmt.Fprintf(stderr, "the scheduled run's prompt is not asked again (finished %t, asked %t)\n",
+				c.finishedRun, c.promptAsked)
 		}
 		_, _ = fmt.Fprintf(stderr, "the agent ended as it resumed conversation %s, which this guest began and "+
 			"Claude Code did not keep; beginning it under its id instead\n", c.conversation)

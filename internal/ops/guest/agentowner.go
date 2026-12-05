@@ -61,10 +61,33 @@ type agentLineage struct {
 	// Replaced is an attempt that replaced an earlier one of its start, which ended as it began
 	// (#1464).
 	Replaced bool `json:"replaced"`
+	// PromptAsked is a scheduled run whose prompt an agent before this attempt was asked, as a
+	// hook of it recorded (#1464): kept from attempt to attempt, so no later begin asks it again.
+	PromptAsked bool `json:"prompt_asked"`
 }
 
 var lineageMembers = map[string]bool{"attempt": true, "owner": true, "request": true, "prompt": true,
-	"replaced": true}
+	"replaced": true, "prompt_asked": true}
+
+// promptAskedBefore says the lineage at path holds that a scheduled run's prompt was asked of an
+// agent before attempt, or may: one that cannot be read, or names another attempt, may say so.
+// None where there is no lineage or no attempt before.
+func promptAskedBefore(path, attempt string, roots func(iofs.FileInfo) bool) bool {
+	if path == "" || attempt == "" {
+		return false
+	}
+
+	var l agentLineage
+
+	switch err := readRootRecord(path, roots, lineageMembers, &l); {
+	case errors.Is(err, os.ErrNotExist):
+		return false
+	case err != nil, l.Attempt != attempt:
+		return true
+	}
+
+	return l.PromptAsked
+}
 
 // defaultAgentFinished is where a scheduled run's finish is latched before its agent is started
 // again (#1464), root's.
