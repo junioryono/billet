@@ -54,6 +54,9 @@ type stub struct {
 	execStdinTmp string
 	noPS         string
 	runFails     string
+	// runSlow makes the stub's `tart run` wait a second before it does anything; runsEnded
+	// is where each run names its VM as its last act.
+	runSlow, runsEnded string
 	// proveSays makes a non-delivery exec print exactly these bytes, which is how
 	// a guest chooses what the liveness proof reads on stdout.
 	proveSays string
@@ -172,6 +175,8 @@ func newStub(t *testing.T) *stub {
 		execStdinTmp:     filepath.Join(dir, "exec-stdin-tmp"),
 		noPS:             filepath.Join(dir, "no-ps"),
 		runFails:         filepath.Join(dir, "run-fails"),
+		runSlow:          filepath.Join(dir, "run-slow"),
+		runsEnded:        filepath.Join(dir, "runs-ended"),
 		pullEvicts:       filepath.Join(dir, "pull-evicts"),
 		execReflects:     filepath.Join(dir, "exec-reflects"),
 		execReflected:    filepath.Join(dir, "exec-reflected"),
@@ -362,6 +367,8 @@ set)
   ;;
 run)
   name="$1"
+  # A RUN THAT IS SLOW TO GET GOING, as one is on a loaded machine.
+  if [ -e "` + s.runSlow + `" ]; then sleep 1; fi
   if [ -s "` + s.runFails + `" ]; then
     cat "` + s.runFails + `"
     exit 1
@@ -374,6 +381,8 @@ run)
     ( exec sleep 300 ) >/dev/null 2>&1 &
     printf '%s\n' "$!" > "$vms/$name/.held"
   fi
+  # ITS LAST ACT: a run is said to have ended only once it writes nothing more.
+  printf '%s\n' "$name" >> "` + s.runsEnded + `"
   ;;
 stop)
   name="$1"
@@ -888,6 +897,33 @@ func newProvider(t *testing.T, s *stub) *Provider {
 	// The WINDOW stays at its default, because an uncontended acquisition never
 	// waits; only the tests that deliberately hold the lock shorten it.
 	p.storeLockRetry = time.Millisecond
+
+	// EVERY `tart run` THE PROVIDER SPAWNED IS REAPED BEFORE THE TEST'S DIRECTORY GOES: the
+	// stub's run is detached and writes into that directory as it runs, after whatever launch
+	// spawned it has answered (a cancelled one at once), and a write landing in the directory's
+	// removal fails the test there. Registered after newStub's, so it runs before them.
+	var runs sync.WaitGroup
+
+	p.trackRun = func() func() {
+		runs.Add(1)
+
+		return runs.Done
+	}
+
+	t.Cleanup(func() {
+		reaped := make(chan struct{})
+
+		go func() {
+			runs.Wait()
+			close(reaped)
+		}()
+
+		select {
+		case <-reaped:
+		case <-time.After(time.Minute):
+			t.Error("a `tart run` the stub ran was not reaped within a minute of its test")
+		}
+	})
 
 	return p
 }

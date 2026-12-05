@@ -346,6 +346,11 @@ type Provider struct {
 	// afterRunStart runs just after a start spawns `tart run`, and nothing sets it outside
 	// tests, which ask there whether the gate is already the start's.
 	afterRunStart func(name string)
+	// trackRun is told of each `tart run` spawned, and calls what it answers once that
+	// process has been reaped. Nothing sets it outside tests, whose stub's `tart run` writes
+	// into the test's own directory after any launch, a cancelled one's among them, has
+	// answered: the test waits for each before its directory is removed.
+	trackRun func() (reaped func())
 	// installer installs the records. Its zero value is the real one, and a test fails a
 	// step of it.
 	installer durablefile.Installer
@@ -1419,6 +1424,11 @@ func (p *Provider) startRun(name string, held []*os.File, netFlags ...string) (<
 		return nil, fmt.Errorf("start tart run: %w", err)
 	}
 
+	reaped := func() {}
+	if p.trackRun != nil {
+		reaped = p.trackRun()
+	}
+
 	exited := make(chan struct{})
 
 	// Reaped, never believed: Setsid detaches the session, not the parenthood,
@@ -1429,6 +1439,7 @@ func (p *Provider) startRun(name string, held []*os.File, netFlags ...string) (<
 	// ended is the one thing bootVM takes from it.
 	go func() {
 		defer close(exited)
+		defer reaped()
 
 		if err := cmd.Wait(); err != nil {
 			p.log.Debug("the detached tart run process exited with an error; the VM's "+
