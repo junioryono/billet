@@ -25,7 +25,7 @@ type startAgentArgs struct {
 // ended as it started), not_started, unknown, or starting where the tool's bound passed first.
 type StartAgentResult struct {
 	api.StartAgentResponse
-	Outcome string              `json:"outcome"`
+	Outcome string          `json:"outcome"`
 	Agent   *api.AgentState `json:"agent,omitempty"`
 }
 
