@@ -128,7 +128,8 @@ func addressLike(s string) bool {
 	s = strings.TrimSpace(s)
 
 	switch {
-	case strings.Contains(s, "://") || strings.Contains(s, ":/") || strings.Contains(s, "whsec_"):
+	case strings.Contains(s, "://") || strings.Contains(s, ":/") || strings.Contains(s, "whsec_"),
+		strings.HasPrefix(s, "//"), strings.Contains(s, "@") && strings.Contains(s, "/"):
 		return true
 	case hostAndPath.MatchString(s) || hostAndPort.MatchString(s):
 		return true

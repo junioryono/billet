@@ -566,6 +566,14 @@ func (a *Allocator) QueueWebhookTest(ctx context.Context, applicationID, by stri
 			return err
 		}
 
+		// AN OPERATOR'S TEST ASKS ITS DESTINATION NOW, and wakes everything it is owed with
+		// it, its tries as they are: a destination fixed while it waited out a failed try is
+		// told so at the next look, not at the end of its wait.
+		if _, err := q.WakeApplicationWebhookDeliveries(ctx, ledgerdb.WakeApplicationWebhookDeliveriesParams{
+			Now: ts(a.now()), ApplicationID: applicationID}); err != nil {
+			return fmt.Errorf("alloc: wake application %s's webhook deliveries: %w", applicationID, err)
+		}
+
 		return a.recordApplicationEventTx(ctx, q, applicationID, application.EventWebhookTested, "", by, "")
 	})
 
@@ -733,6 +741,21 @@ func (a *Allocator) SettleWebhookDelivery(ctx context.Context, webhook WebhookTr
 	})
 
 	return ended, err
+}
+
+// PostponeWebhookDeliveries moves what application applicationID's webhook is owed and due
+// before next to next, counting no try: a webhook billet could not tell opens waits behind
+// those that can be sent, rather than holding the head of every look.
+func (a *Allocator) PostponeWebhookDeliveries(ctx context.Context, applicationID string, next time.Time) error {
+	return a.db.Tx(ctx, func(tx *sql.Tx) error {
+		if _, err := state.WriteQueries(tx).PostponeApplicationWebhookDeliveries(ctx,
+			ledgerdb.PostponeApplicationWebhookDeliveriesParams{NextAt: ts(next),
+				ApplicationID: applicationID}); err != nil {
+			return fmt.Errorf("alloc: postpone application %s's webhook deliveries: %w", applicationID, err)
+		}
+
+		return nil
+	})
 }
 
 // GiveUpWebhookDelivery gives up on a delivery with nothing to try, its webhook or its

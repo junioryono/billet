@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"go/ast"
 	"go/parser"
+	"go/printer"
 	"go/token"
 	"io"
 	"log/slog"
@@ -572,8 +573,7 @@ func TestAWebhookThatCannotBeOpenedIsReported(t *testing.T) {
 
 // A DESTINATION THAT HANGS HOLDS NO TRANSACTION AND NO LOOK: events are told, and other
 // ledger writes made, while a delivery to it waits, so a session's change never waits on a
-// webhook; the look that started its turn returned without waiting for it; and a second
-// look starts no second turn of the application whose turn is under way.
+// webhook; and the look that started its turn returned without waiting for it.
 func TestAHangingDestinationHoldsUpNoWrite(t *testing.T) {
 	t.Parallel()
 
@@ -614,7 +614,7 @@ func TestAHangingDestinationHoldsUpNoWrite(t *testing.T) {
 
 	t.Cleanup(func() {
 		letGo()
-		d.turns.Wait()
+		joined(t, &d.turns)
 	})
 
 	// THE LOOK RETURNS WHILE ITS TURN HANGS, asked on a goroutine so a look that waited
@@ -745,7 +745,7 @@ func TestASlowDestinationHoldsUpNoOtherApplication(t *testing.T) {
 
 	t.Cleanup(func() {
 		letGo()
-		d.turns.Wait()
+		joined(t, &d.turns)
 	})
 
 	looked := make(chan struct{})
@@ -833,7 +833,7 @@ func TestNoMoreThanItsPlacesOfApplicationsAreSentToAtOnce(t *testing.T) {
 
 	t.Cleanup(func() {
 		letGo()
-		d.turns.Wait()
+		joined(t, &d.turns)
 	})
 
 	d.pass(t.Context())
@@ -955,7 +955,12 @@ func TestTheDelivererRunsUntilStoppedAndJoinsItsTurns(t *testing.T) {
 	t.Cleanup(func() {
 		stop()
 		free()
-		<-ran
+
+		select {
+		case <-ran:
+		case <-time.After(time.Minute):
+			t.Error("the deliverer outlived its test")
+		}
 	})
 
 	// AN EVENT TOLD AFTER IT STARTED IS DELIVERED BY A LATER TICK.
@@ -1305,62 +1310,80 @@ func (r *webhookRig) another(t *testing.T, name string) alloc.Application {
 	return a
 }
 
-// A WEBHOOK BILLET COULD NOT TELL OPENS COUNTS NO TRY: its key file there and unreadable
-// (as a key service that does not answer would be) proves nothing about its values, so
-// what it is owed waits untouched and is delivered once the key reads again.
+// A WEBHOOK BILLET COULD NOT TELL OPENS COUNTS NO TRY: its key file absent from this host
+// (a controller restored or promoted before its keys arrived), or there and unreadable (as
+// a key service that does not answer would be), is the host's fault and proves nothing
+// about the webhook's values, so what it is owed waits a little, untouched, and is
+// delivered once the key reads again.
 func TestAWebhookThatCouldNotBeOpenedCountsNoTry(t *testing.T) {
 	t.Parallel()
 
-	if os.Geteuid() == 0 {
-		t.Skip("root reads a file whatever its mode, so an unreadable key cannot be staged")
-	}
+	for name, c := range map[string]struct {
+		root        bool
+		fault, mend func(path string) error
+	}{
+		"its key file absent": {true, func(path string) error { return os.Rename(path, path+".away") },
+			func(path string) error { return os.Rename(path+".away", path) }},
+		"its key file unreadable": {false, func(path string) error { return os.Chmod(path, 0) },
+			func(path string) error { return os.Chmod(path, 0o600) }},
+	} {
+		if !c.root && os.Geteuid() == 0 {
+			t.Logf("%s: root reads a file whatever its mode, so it cannot be staged", name)
 
-	r := newWebhookRig(t)
-	rc := newReceiver(t, http.StatusOK)
-	r.set(t, rc.srv.URL+"/hooks")
-
-	id := r.tell(t)
-
-	keys, err := r.a.SealingKeys(t.Context())
-	if err != nil || len(keys) != 1 {
-		t.Fatalf("SealingKeys: %d, %v", len(keys), err)
-	}
-
-	path := filepath.Join(sealing.Dir(r.cfg.Server.IdentityDir), sealing.FileName(keys[0].ID))
-
-	info, err := os.Stat(path)
-	if err != nil {
-		t.Fatalf("the key file: %v", err)
-	}
-
-	if err := os.Chmod(path, 0); err != nil {
-		t.Fatal(err)
-	}
-
-	t.Cleanup(func() {
-		if err := os.Chmod(path, info.Mode().Perm()); err != nil {
-			t.Errorf("put the key file's mode back: %v", err)
+			continue
 		}
-	})
 
-	passed(t, r.deliverer())
+		r := newWebhookRig(t)
+		rc := newReceiver(t, http.StatusOK)
+		r.set(t, rc.srv.URL+"/hooks")
 
-	if d := r.delivery(t, id); d.State != alloc.DeliveryPending || d.Attempts != 0 || d.LastError != "" {
-		t.Fatalf("a webhook that could not be told opened left the delivery %+v", d)
-	}
+		id := r.tell(t)
 
-	if len(rc.sent()) != 0 {
-		t.Fatal("a webhook that could not be opened was sent something")
-	}
+		keys, err := r.a.SealingKeys(t.Context())
+		if err != nil || len(keys) != 1 {
+			t.Fatalf("%s: SealingKeys: %d, %v", name, len(keys), err)
+		}
 
-	if err := os.Chmod(path, info.Mode().Perm()); err != nil {
-		t.Fatal(err)
-	}
+		path := filepath.Join(sealing.Dir(r.cfg.Server.IdentityDir), sealing.FileName(keys[0].ID))
 
-	passed(t, r.deliverer())
+		if err := c.fault(path); err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
 
-	if d := r.delivery(t, id); d.State != alloc.DeliveryDelivered {
-		t.Fatalf("once its key read again the delivery reads %+v", d)
+		mended := false
+
+		t.Cleanup(func() {
+			if !mended {
+				if err := c.mend(path); err != nil {
+					t.Errorf("%s: put the key file back: %v", name, err)
+				}
+			}
+		})
+
+		passed(t, r.deliverer())
+
+		// IT WAITS A LITTLE, behind what can be sent, counting no try.
+		if d := r.delivery(t, id); d.State != alloc.DeliveryPending || d.Attempts != 0 || d.LastError != "" ||
+			!d.NextAt.Equal(r.clock().Add(webhookUnreadWait)) {
+			t.Fatalf("%s: a webhook that could not be told opened left the delivery %+v", name, d)
+		}
+
+		if len(rc.sent()) != 0 {
+			t.Fatalf("%s: a webhook that could not be opened was sent something", name)
+		}
+
+		if err := c.mend(path); err != nil {
+			t.Fatal(err)
+		}
+
+		mended = true
+
+		r.advance(webhookUnreadWait)
+		passed(t, r.deliverer())
+
+		if d := r.delivery(t, id); d.State != alloc.DeliveryDelivered {
+			t.Fatalf("%s: once its key read again the delivery reads %+v", name, d)
+		}
 	}
 }
 
@@ -1369,33 +1392,65 @@ func TestAWebhookThatCouldNotBeOpenedCountsNoTry(t *testing.T) {
 func TestATurnWhoseAnswersAreNotRecordedEnds(t *testing.T) {
 	t.Parallel()
 
-	r := newWebhookRig(t)
-	rc := newReceiver(t, http.StatusOK)
-	r.set(t, rc.srv.URL+"/hooks")
+	for name, c := range map[string]struct {
+		answer    int
+		forgotten bool
+		want      int
+	}{
+		"delivered":        {http.StatusOK, false, 1},
+		"refused for good": {http.StatusNotFound, false, 1},
+		"no longer kept":   {http.StatusOK, true, 0},
+	} {
+		r := newWebhookRig(t)
+		rc := newReceiver(t, c.answer)
+		r.set(t, rc.srv.URL+"/hooks")
 
-	for range webhookDeliveriesATurn + 1 {
-		r.tell(t)
-	}
+		for range webhookDeliveriesATurn + 1 {
+			r.tell(t)
+		}
 
-	// EVERY WRITE OF A DELIVERY REFUSED, its reads answered.
-	if err := r.db.Tx(t.Context(), func(tx *sql.Tx) error {
-		_, err := tx.ExecContext(t.Context(), `CREATE TRIGGER deliveries_refused BEFORE UPDATE ON
-			application_webhook_deliveries BEGIN SELECT RAISE(ABORT, 'refused'); END`)
+		// EVERY WRITE OF A DELIVERY REFUSED, its reads answered; and, where its events are
+		// no longer kept, nothing to send.
+		if err := r.db.Tx(t.Context(), func(tx *sql.Tx) error {
+			if c.forgotten {
+				if _, err := tx.ExecContext(t.Context(), `DELETE FROM application_event_log`); err != nil {
+					return err
+				}
+			}
 
-		return err
-	}); err != nil {
-		t.Fatal(err)
-	}
+			_, err := tx.ExecContext(t.Context(), `CREATE TRIGGER deliveries_refused BEFORE UPDATE ON
+				application_webhook_deliveries BEGIN SELECT RAISE(ABORT, 'refused'); END`)
 
-	passed(t, r.deliverer())
+			return err
+		}); err != nil {
+			t.Fatal(err)
+		}
 
-	if got := rc.sent(); len(got) != 1 {
-		t.Fatalf("a turn whose answer was not recorded sent %d", len(got))
+		// A TURN THAT WENT ON WOULD SEND ITS PAGE AGAIN AND AGAIN; a short bound fails it
+		// fast.
+		d := r.deliverer()
+		d.turn = 2 * time.Second
+
+		// EACH WRITE IT TRIED AND COULD NOT RECORD IS LOGGED: one, and then the turn ends.
+		var logged lockedBuffer
+
+		d.log = slog.New(slog.NewTextHandler(&logged, nil))
+		passed(t, d)
+
+		if got := rc.sent(); len(got) != c.want {
+			t.Errorf("%s: a turn whose answer was not recorded sent %d, want %d", name, len(got), c.want)
+		}
+
+		if n := strings.Count(logged.String(), "level=WARN"); n != 1 {
+			t.Errorf("%s: the turn tried %d writes it could not record, want one", name, n)
+		}
 	}
 }
 
 // A WEBHOOK THAT DOES NOT OPEN IS CHARGED AS THE ROW THAT WAS READ: one removed and set
-// again while it was being opened is owed nothing of the old one's failure.
+// again while it was being opened is owed nothing of the old one's failure. The row read
+// is the old one, and the data key the open reads is the new one's, which is not the one
+// the row names: the open fails, and is charged to the old row alone.
 func TestAWebhookThatDoesNotOpenIsChargedAsTheRowRead(t *testing.T) {
 	t.Parallel()
 
@@ -1403,16 +1458,6 @@ func TestAWebhookThatDoesNotOpenIsChargedAsTheRowRead(t *testing.T) {
 	rc := newReceiver(t, http.StatusOK)
 	r.set(t, rc.srv.URL+"/old")
 	first := r.tell(t)
-
-	// THE OLD ROW'S ADDRESS DOES NOT OPEN.
-	if err := r.db.Tx(t.Context(), func(tx *sql.Tx) error {
-		_, err := tx.ExecContext(t.Context(), `UPDATE application_webhooks SET sealed_url = sealed_secret
-			WHERE application_id = $1`, r.app.ID)
-
-		return err
-	}); err != nil {
-		t.Fatal(err)
-	}
 
 	var told string
 
@@ -1422,12 +1467,8 @@ func TestAWebhookThatDoesNotOpenIsChargedAsTheRowRead(t *testing.T) {
 		// THE OPERATOR REMOVES AND SETS IT AGAIN BETWEEN THE ROW'S READ AND ITS OPEN, and an
 		// event is told to the new one.
 		if told == "" {
-			if _, err := r.a.RemoveApplicationWebhook(ctx, r.app.ID, "operator test"); err != nil {
-				t.Errorf("RemoveApplicationWebhook: %v", err)
-			}
-
-			r.set(t, rc.srv.URL+"/new")
-			told = r.tell(t)
+			removeThenSet(t, r, rc.srv.URL+"/new")
+			told = tellOrError(t, r)
 		}
 
 		return ring(ctx)
@@ -1466,7 +1507,7 @@ func TestAFailedTryOfAReplacedWebhookChargesTheNewOneNothing(t *testing.T) {
 		err := sendWebhook(ctx, name, address, body, header)
 
 		removeThenSet(t, r, rc.srv.URL+"/new")
-		told = r.tell(t)
+		told = tellOrError(t, r)
 
 		return err
 	}
@@ -1483,32 +1524,39 @@ func TestAFailedTryOfAReplacedWebhookChargesTheNewOneNothing(t *testing.T) {
 	}
 }
 
-// AN EVENT TOLD WHILE ITS DESTINATION WAITS OUT A FAILED TRY IS NOT SENT BEFORE THE WAIT:
-// a destination that is not answering is asked once a try, not once an event.
-func TestAnEventToldDuringAWaitIsNotSentBeforeIt(t *testing.T) {
+// AN OPERATOR'S TEST ASKS A DESTINATION WAITING OUT A FAILED TRY AT THE NEXT LOOK, and
+// what it answers tells for everything its webhook is owed: a destination fixed while it
+// waited is delivered at once, not at the end of its wait.
+func TestAnOperatorsTestAsksAWaitingDestinationNow(t *testing.T) {
 	t.Parallel()
 
 	r := newWebhookRig(t)
-	rc := newReceiver(t, http.StatusInternalServerError)
+	rc := newReceiver(t, http.StatusInternalServerError, http.StatusOK)
 	r.set(t, rc.srv.URL+"/hooks")
-	r.tell(t)
+	first := r.tell(t)
 
 	d := r.deliverer()
 	passed(t, d)
 
+	if got := rc.sent(); len(got) != 1 {
+		t.Fatalf("the first look asked %d times", len(got))
+	}
+
+	// NOTHING IS ASKED DURING THE WAIT, until the operator tests it.
 	r.advance(time.Second)
-	r.tell(t)
 	passed(t, d)
 
 	if got := rc.sent(); len(got) != 1 {
 		t.Fatalf("a destination waiting out a failed try was asked %d times", len(got))
 	}
 
-	r.advance(webhookRetryFirst)
+	test := r.tell(t)
 	passed(t, d)
 
-	if got := rc.sent(); len(got) != 2 {
-		t.Fatalf("after its wait the destination was asked %d times; want once more", len(got))
+	for _, id := range []string{first, test} {
+		if dl := r.delivery(t, id); dl.State != alloc.DeliveryDelivered {
+			t.Fatalf("after an operator's test a delivery reads %+v", dl)
+		}
 	}
 }
 
@@ -1598,36 +1646,107 @@ func TestTheEdgeReadsAnApplicationsEventsAndWebhookFromTheLedger(t *testing.T) {
 	}
 }
 
-// THE EDGE OFFERS AN APPLICATION'S EVENTS where it takes applications' keys: read from the
-// source, since what an edge's API is built with is otherwise unobservable here.
+// THE EDGE OFFERS AN APPLICATION'S EVENTS WHEREVER IT TAKES APPLICATIONS' KEYS, browsers
+// or not: its API's options gain api.WithEvents(edgeApplications{...}) under exactly that
+// condition, and those options are the ones its API is built with. Read from the source,
+// since what an edge's API is built with is otherwise unobservable here.
 func TestTheEdgeOffersTheEventStream(t *testing.T) {
 	t.Parallel()
 
-	file, err := parser.ParseFile(token.NewFileSet(), "edge.go", nil, 0)
+	fset := token.NewFileSet()
+
+	file, err := parser.ParseFile(fset, "edge.go", nil, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
 
-	found := false
-
-	ast.Inspect(file, func(n ast.Node) bool {
-		call, ok := n.(*ast.CallExpr)
-		if !ok {
-			return true
+	render := func(n ast.Node) string {
+		var b bytes.Buffer
+		if err := printer.Fprint(&b, fset, n); err != nil {
+			t.Fatal(err)
 		}
 
-		if sel, ok := call.Fun.(*ast.SelectorExpr); ok && sel.Sel.Name == "WithEvents" && len(call.Args) == 1 {
-			if lit, ok := call.Args[0].(*ast.CompositeLit); ok {
-				if typ, ok := lit.Type.(*ast.Ident); ok && typ.Name == "edgeApplications" {
-					found = true
+		return b.String()
+	}
+
+	offered, built := false, false
+
+	ast.Inspect(file, func(n ast.Node) bool {
+		switch n := n.(type) {
+		case *ast.IfStmt:
+			if render(n.Cond) != "e.Applications != nil" || n.Init != nil || n.Else != nil {
+				return true
+			}
+
+			for _, st := range n.Body.List {
+				if render(st) == "apiOpts = append(apiOpts, api.WithEvents(edgeApplications{a: a, now: time.Now}))" {
+					offered = true
 				}
+			}
+		case *ast.CallExpr:
+			if strings.HasPrefix(render(n.Fun), "api.New") && n.Ellipsis.IsValid() &&
+				render(n.Args[len(n.Args)-1]) == "apiOpts" {
+				built = true
 			}
 		}
 
 		return true
 	})
 
-	if !found {
-		t.Fatal("edge.go builds its API with no api.WithEvents(edgeApplications{...})")
+	if !offered || !built {
+		t.Fatalf("edge.go offers the stream %v under `e.Applications != nil` alone, and builds its API with "+
+			"those options %v", offered, built)
 	}
+}
+
+// tellOrError is r.tell for a hook that runs off the test's goroutine, where a failure is
+// an error the test reads, never a Goexit of the turn that ran it.
+func tellOrError(t *testing.T, r *webhookRig) string {
+	t.Helper()
+
+	id, err := r.a.QueueWebhookTest(t.Context(), r.app.ID, "operator test")
+	if err != nil {
+		t.Errorf("QueueWebhookTest: %v", err)
+	}
+
+	return id
+}
+
+// joined waits for every turn of a deliverer to end, failing the test, rather than
+// hanging it, past a minute.
+func joined(t *testing.T, turns *sync.WaitGroup) {
+	t.Helper()
+
+	done := make(chan struct{})
+
+	go func() {
+		turns.Wait()
+		close(done)
+	}()
+
+	select {
+	case <-done:
+	case <-time.After(time.Minute):
+		t.Error("a turn outlived its test")
+	}
+}
+
+// lockedBuffer is a buffer the deliverer's turns may log to at once.
+type lockedBuffer struct {
+	mu sync.Mutex
+	b  bytes.Buffer
+}
+
+func (l *lockedBuffer) Write(p []byte) (int, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+
+	return l.b.Write(p)
+}
+
+func (l *lockedBuffer) String() string {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+
+	return l.b.String()
 }

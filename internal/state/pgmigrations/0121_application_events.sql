@@ -73,5 +73,10 @@ CREATE INDEX application_webhook_deliveries_of_idx ON application_webhook_delive
 -- +billet:end
 
 -- +billet:statement
+CREATE INDEX application_webhook_deliveries_owed_idx ON application_webhook_deliveries(created_at)
+    WHERE state = 'pending';
+-- +billet:end
+
+-- +billet:statement
 ALTER TABLE browser_live_views ADD COLUMN opened_at text NOT NULL DEFAULT '';
 -- +billet:end

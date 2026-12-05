@@ -48,6 +48,9 @@ const (
 	webhookRetryFirst  = 30 * time.Second
 	webhookRetryMost   = time.Hour
 	webhookMaxAttempts = 10
+	// webhookUnreadWait is how long what a webhook billet could not tell opens waits,
+	// counting no try.
+	webhookUnreadWait = time.Minute
 	// webhookFailureBytes bounds what a failed delivery records.
 	webhookFailureBytes = 300
 	// WebhookRotationGrace is how long a rotated-out secret still signs beside the new
@@ -630,10 +633,17 @@ func (d *webhookDeliverer) open(ctx context.Context, applicationID string, due [
 	case ctx.Err() != nil:
 		return OpenedWebhook{}, false
 	case !errors.Is(err, errWebhookUnopened):
-		// COULD NOT TELL (the ledger, the key's custody) counts against nothing: the turn
-		// ends and the next look reads it again.
+		// COULD NOT TELL (a key service, the host's keys) counts against nothing, and waits
+		// a little behind those that can be sent, so applications whose webhooks cannot be
+		// told open never hold the head of every look, nor ask the key service at each one.
 		d.log.Warn("could not open an application's webhook; its deliveries wait", "application",
 			applicationID, "error", err)
+
+		if err := d.a.PostponeWebhookDeliveries(ctx, applicationID, d.now().Add(webhookUnreadWait)); err != nil &&
+			ctx.Err() == nil {
+			d.log.Warn("could not postpone an application's webhook deliveries", "application", applicationID,
+				"error", err)
+		}
 
 		return OpenedWebhook{}, false
 	}

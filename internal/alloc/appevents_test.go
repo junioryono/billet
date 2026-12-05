@@ -1,6 +1,7 @@
 package alloc
 
 import (
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"strings"
@@ -11,6 +12,7 @@ import (
 	"github.com/junioryono/billet/internal/appevent"
 	"github.com/junioryono/billet/internal/browser"
 	"github.com/junioryono/billet/internal/sealing"
+	"github.com/junioryono/billet/internal/state"
 	"github.com/junioryono/billet/internal/workspace"
 )
 
@@ -1067,8 +1069,16 @@ func TestANewEventJoinsItsDestinationsWaitAndASetStartsAfresh(t *testing.T) {
 
 	now = now.Add(time.Minute)
 
-	second, err := a.QueueWebhookTest(t.Context(), app.ID, "operator ops")
-	if err != nil {
+	// AN EVENT OF ITS SESSIONS', as any change tells one: an operator's test wakes what is
+	// owed, which TestAPostponedWebhookWaitsAndATestWakesIt holds.
+	var second string
+
+	if err := a.db.Tx(t.Context(), func(tx *sql.Tx) error {
+		second, err = a.appendEventIDTx(t.Context(), state.WriteQueries(tx), appevent.Event{ApplicationID: app.ID,
+			Type: appevent.SessionStarted})
+
+		return err
+	}); err != nil {
 		t.Fatal(err)
 	}
 
@@ -1109,6 +1119,77 @@ func TestANewEventJoinsItsDestinationsWaitAndASetStartsAfresh(t *testing.T) {
 
 	if due, err := a.DueWebhookDeliveries(t.Context(), app.ID, now, 10); err != nil || len(due) != 0 {
 		t.Fatalf("a rotation started the wait again: %+v, %v", due, err)
+	}
+}
+
+// A WEBHOOK BILLET COULD NOT TELL OPENS IS POSTPONED, counting no try, behind an
+// application owed since; an operator's test wakes everything its webhook is owed, its
+// tries as they are.
+func TestAPostponedWebhookWaitsAndATestWakesIt(t *testing.T) {
+	now := time.Date(2026, 12, 4, 12, 0, 0, 0, time.UTC)
+	clock := func() time.Time { return now }
+
+	a, _ := newBrowserAllocator(t, clock)
+	ring, _, keyID := keyed(t, a)
+	stuck := newApp(t, a)
+
+	other, err := a.CreateApplication(t.Context(), NewApplication{Name: "frontend",
+		Owner:  ApplicationOwner{ID: 4242, Login: "acme", Type: "Organization"},
+		Quotas: appQuotas, Ceilings: appCeilings, By: "operator ops"})
+	if err != nil {
+		t.Fatalf("CreateApplication: %v", err)
+	}
+
+	try := withWebhookUnder(t, a, stuck, ring, keyID)
+	withWebhookUnder(t, a, other, ring, keyID)
+
+	first, err := a.QueueWebhookTest(t.Context(), stuck.ID, "operator ops")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// A FAILED TRY BEFORE, so the test's wake is seen to keep its tries.
+	if _, err := a.RetryWebhookDeliveries(t.Context(), try, now, now, "it timed out", 10); err != nil {
+		t.Fatal(err)
+	}
+
+	now = now.Add(time.Second)
+
+	if _, err := a.QueueWebhookTest(t.Context(), other.ID, "operator ops"); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := a.PostponeWebhookDeliveries(t.Context(), stuck.ID, now.Add(time.Minute)); err != nil {
+		t.Fatalf("PostponeWebhookDeliveries: %v", err)
+	}
+
+	if d, err := a.WebhookDeliveryOf(t.Context(), first); err != nil || d.Attempts != 1 ||
+		!d.NextAt.Equal(now.Add(time.Minute)) {
+		t.Fatalf("a postponed delivery reads %+v, %v", d, err)
+	}
+
+	if owed, err := a.ApplicationsOwedDeliveries(t.Context(), now, 10); err != nil || len(owed) != 1 ||
+		owed[0] != other.ID {
+		t.Fatalf("owed %v, %v; want the other application alone", owed, err)
+	}
+
+	// A POSTPONE NEVER BRINGS ONE FORWARD.
+	if err := a.PostponeWebhookDeliveries(t.Context(), stuck.ID, now); err != nil {
+		t.Fatal(err)
+	}
+
+	if d, err := a.WebhookDeliveryOf(t.Context(), first); err != nil || !d.NextAt.Equal(now.Add(time.Minute)) {
+		t.Fatalf("a postpone to sooner moved it to %v, %v", d.NextAt, err)
+	}
+
+	// AN OPERATOR'S TEST WAKES WHAT IS OWED, its tries as they are.
+	if _, err := a.QueueWebhookTest(t.Context(), stuck.ID, "operator ops"); err != nil {
+		t.Fatal(err)
+	}
+
+	due, err := a.DueWebhookDeliveries(t.Context(), stuck.ID, now, 10)
+	if err != nil || len(due) != 2 || due[0].EventID != first || due[0].Attempts != 1 || due[1].Attempts != 0 {
+		t.Fatalf("after a test, owed now: %+v, %v", due, err)
 	}
 }
 
@@ -1249,7 +1330,8 @@ func TestAWebhooksDataKeyIsShreddedOnlyWithItsWebhook(t *testing.T) {
 		t.Fatalf("ShredDataKey of a webhook's data key = %v", err)
 	}
 
-	if w, err := a.ReadApplicationWebhook(t.Context(), app.ID); err != nil || w.DataKeyID != try.DataKeyID {
-		t.Fatalf("the webhook reads %+v, %v", w, err)
+	if dk, err := a.ExistingDataKey(t.Context(), applicationWebhooksDomain, app.ID); err != nil ||
+		dk.ID != try.DataKeyID {
+		t.Fatalf("the webhook's data key reads %+v, %v; want it kept", dk, err)
 	}
 }

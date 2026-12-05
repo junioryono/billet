@@ -80,6 +80,22 @@ VALUES (@event_id, @application_id, @event_type, 'pending',
             AND d.next_at > CAST(@next_at AS TEXT)),
         @created_at);
 
+-- name: PostponeApplicationWebhookDeliveries :execrows
+-- Moves what an application's webhook is owed and due before @next_at to @next_at,
+-- counting no try: a webhook billet could not tell opens waits a little, behind those
+-- that can be sent, rather than holding the head of every look.
+UPDATE application_webhook_deliveries
+   SET next_at = @next_at
+ WHERE application_id = @application_id AND state = 'pending' AND next_at < CAST(@next_at AS TEXT);
+
+-- name: WakeApplicationWebhookDeliveries :execrows
+-- Makes what an application's webhook is owed due at @now, its tries as they are: an
+-- operator's test of the webhook asks its destination now, and what it answers tells for
+-- everything it is owed.
+UPDATE application_webhook_deliveries
+   SET next_at = @now
+ WHERE application_id = @application_id AND state = 'pending' AND next_at > CAST(@now AS TEXT);
+
 -- name: RestartApplicationWebhookDeliveries :execrows
 -- Starts what an application's webhook is owed afresh at @now, its tries and its wait: a
 -- webhook set over another is a new destination, owed what the other was, with tries of

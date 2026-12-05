@@ -561,6 +561,28 @@ func (q *Queries) NextApplicationEventSeq(ctx context.Context, applicationID str
 	return event_seq, err
 }
 
+const postponeApplicationWebhookDeliveries = `-- name: PostponeApplicationWebhookDeliveries :execrows
+UPDATE application_webhook_deliveries
+   SET next_at = $1
+ WHERE application_id = $2 AND state = 'pending' AND next_at < CAST($1 AS TEXT)
+`
+
+type PostponeApplicationWebhookDeliveriesParams struct {
+	NextAt        string
+	ApplicationID string
+}
+
+// Moves what an application's webhook is owed and due before @next_at to @next_at,
+// counting no try: a webhook billet could not tell opens waits a little, behind those
+// that can be sent, rather than holding the head of every look.
+func (q *Queries) PostponeApplicationWebhookDeliveries(ctx context.Context, arg PostponeApplicationWebhookDeliveriesParams) (int64, error) {
+	result, err := q.db.ExecContext(ctx, postponeApplicationWebhookDeliveries, arg.NextAt, arg.ApplicationID)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected()
+}
+
 const readApplicationWebhook = `-- name: ReadApplicationWebhook :one
 SELECT application_id, version, data_key_id, sealed_url, sealed_secret, sealed_prior_secret, prior_until,
        created_at, created_by, changed_at, changed_by
@@ -743,6 +765,28 @@ func (q *Queries) UpdateApplicationWebhook(ctx context.Context, arg UpdateApplic
 		arg.PriorVersion,
 		arg.DataKeyID,
 	)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected()
+}
+
+const wakeApplicationWebhookDeliveries = `-- name: WakeApplicationWebhookDeliveries :execrows
+UPDATE application_webhook_deliveries
+   SET next_at = $1
+ WHERE application_id = $2 AND state = 'pending' AND next_at > CAST($1 AS TEXT)
+`
+
+type WakeApplicationWebhookDeliveriesParams struct {
+	Now           string
+	ApplicationID string
+}
+
+// Makes what an application's webhook is owed due at @now, its tries as they are: an
+// operator's test of the webhook asks its destination now, and what it answers tells for
+// everything it is owed.
+func (q *Queries) WakeApplicationWebhookDeliveries(ctx context.Context, arg WakeApplicationWebhookDeliveriesParams) (int64, error) {
+	result, err := q.db.ExecContext(ctx, wakeApplicationWebhookDeliveries, arg.Now, arg.ApplicationID)
 	if err != nil {
 		return 0, err
 	}

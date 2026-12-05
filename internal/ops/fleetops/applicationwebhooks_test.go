@@ -55,6 +55,10 @@ func webhookHost(t *testing.T) string {
 // The address a test sets: its path and query are the credential.
 const hookAddress = "https://hooks.example/v1/s3cr3t-path?token=t0k3n"
 
+// fileAddress is another address, set from a file, so what the file set is told apart
+// from what standard input set before it.
+const fileAddress = "https://hooks.example/v2/s3cr3t-file?token=t0k3n"
+
 func leaksAddress(text string) bool {
 	return strings.Contains(text, "s3cr3t") || strings.Contains(text, "t0k3n") || strings.Contains(text, "hooks.example")
 }
@@ -86,13 +90,15 @@ func TestAnOperatorSetsAWebhookAndSeesItsSecretOnce(t *testing.T) {
 		{"webhook", "show", "10.0.0.5:8443/s3cr3t"},
 		{"webhook", "show", "10.0.0.5/s3cr3t"},
 		{"webhook", "show", "[::1]:8443/s3cr3t"},
-		{"webhook", "show", "my-host:8443"},
+		{"webhook", "show", "s3cr3t-host:8443"},
 		{"webhook", "show", "hooks.example?token=t0k3n"},
 		{"webhook", "show", "https:/hooks.example/s3cr3t"},
 		{"webhook", "set", "backend", "--https://hooks.example/s3cr3t"},
 		{"webhook", "set", "backend", "--url-stdin=https://hooks.example/s3cr3t?a=b"},
 		{"webhook", "show", "whsec_s3cr3tMfKQ9r8GKYqrTwjUPD8ILPZIo2La"},
 		{"webhook", "hooks.example:443/s3cr3t"},
+		{"webhook", "show", "//hooks.example/s3cr3t"},
+		{"webhook", "show", "user@hooks.example/s3cr3t"},
 	} {
 		printed, err := webhookRefusal(t, cfg, args...)
 		if err == nil || !strings.Contains(err.Error(), "never given as an argument") || leaksAddress(err.Error()) ||
@@ -129,7 +135,7 @@ func TestAnOperatorSetsAWebhookAndSeesItsSecretOnce(t *testing.T) {
 
 	// A FILE OTHERS CAN READ IS REFUSED; ONE ONLY ITS OWNER READS IS TAKEN.
 	file := filepath.Join(t.TempDir(), "hook.url")
-	if err := os.WriteFile(file, []byte(hookAddress), 0o644); err != nil {
+	if err := os.WriteFile(file, []byte(fileAddress), 0o644); err != nil {
 		t.Fatal(err)
 	}
 
@@ -148,7 +154,7 @@ func TestAnOperatorSetsAWebhookAndSeesItsSecretOnce(t *testing.T) {
 	}
 
 	// WHAT WAS SET IS THE ADDRESS THE FILE HELD, as the deliverer opens it.
-	if got := openedAddress(t, cfg); got != hookAddress {
+	if got := openedAddress(t, cfg); got != fileAddress {
 		t.Fatalf("the webhook opens to an address of %d bytes, not the one given", len(got))
 	}
 
