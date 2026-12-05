@@ -21,7 +21,7 @@ import (
 // The addresses the session is refused: a public one the deny list names, which otherwise
 // answers HTTPS, and one on a public network the sandbox's host is on, where nothing answers.
 const (
-	refusedDenied = "1.1.1.1"
+	refusedDenied = "9.9.9.9"
 	refusedLAN    = "192.88.99.2"
 	refusedLANNet = "192.88.99.1/24"
 	refusedLink   = "billetpub0"
@@ -33,13 +33,15 @@ const (
 // refusing the networks its host is on and the operator's deny list before anything else,
 // resetting each connection at once and recording it. A host on a public network is made in
 // the sandbox (a dummy link on 192.88.99.0/24, which IANA marks globally reachable), and the
-// session is started refusing 1.1.1.1. Its Chrome, driven over CDP through the VMM's vsock as
+// session is started refusing 9.9.9.9, a public address whose https answers itself rather than
+// redirecting to a name (1.1.1.1 redirects, which the control below would need DNS to follow,
+// and DNS is the session's resolver's, reached through its dispatch). Its Chrome, driven over CDP through the VMM's vsock as
 // a node's relay stream reaches it, then fetches from a page of example.com, which loaded, so
 // a public destination is reached:
 //
-//   - 1.1.1.1 and an address on the host's public network are refused, not timed out, and
+//   - 9.9.9.9 and an address on the host's public network are refused, not timed out, and
 //     the session's own refusals record both;
-//   - with the session's own chain emptied, 1.1.1.1 answers, so the chain was the reason, and
+//   - with the session's veth taken from the dispatch, 9.9.9.9 answers, so the chain was the reason, and
 //     the address on the host's network is still dropped by the host's rules around every
 //     workspace, silently, as the second layer: their refused set's counter rises (the set's,
 //     every workspace veth's, in a sandbox where only this session runs).
