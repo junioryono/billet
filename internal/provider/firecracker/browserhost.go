@@ -27,19 +27,25 @@ var _ provider.BrowserHost = (*Provider)(nil)
 // session, or none: it is not that session's to finish, end or reach, and is left alone.
 var errNotThisSession = errors.New("its record names no such browser session, so it is left as it is")
 
+// errServedSince is a fork found not served as its start's full workspace that is served so by
+// the time the teardown holds the lease's lock: something restored or recovered its rules
+// meanwhile, and it is finished rather than ended.
+var errServedSince = errors.New("its egress is its start's full workspace's by now")
+
 // BrowserReady is nil when this node can start a browser session now: everything
-// WorkspaceReady asks for its network and its goldens, an egress host to watch it, and
-// nothing of a checkout's.
+// WorkspaceReady asks for its network and its goldens, an egress host to enforce its
+// egress, and nothing of a checkout's.
 func (p *Provider) BrowserReady(ctx context.Context) error {
 	if !p.pool.IsValid() {
 		return fmt.Errorf("%w: this node has no node.firecracker.workspace_network to give a browser session's "+
 			"veth an address in", provider.ErrWorkspaceNotReady)
 	}
 
-	// A SESSION'S NAMESPACE IS ATTACHED TO THE EGRESS HOST, which watches it, so a node
-	// without one would answer ready and refuse every launch.
+	// A SESSION'S NAMESPACE IS ATTACHED TO THE EGRESS HOST, which enforces its egress (#1469),
+	// so a node without one would answer ready and refuse every launch.
 	if err := p.EgressReady(); err != nil {
-		return fmt.Errorf("%w: a browser session's egress cannot be watched: %w", provider.ErrWorkspaceNotReady, err)
+		return fmt.Errorf("%w: a browser session's egress cannot be enforced: %w", provider.ErrWorkspaceNotReady,
+			err)
 	}
 
 	if err := p.checkPoolRoutes(ctx); err != nil {
@@ -64,8 +70,9 @@ func (p *Provider) BrowserReady(ctx context.Context) error {
 //
 // ASKED AGAIN, IT FINISHES: a launch whose answer was lost finds its fork by name and
 // opens its namespace again as its record says. A fork of this session found never
-// released, never proved, or not executing is ended and restored afresh, once in this
-// call; an instance under its name recorded as anything else is left as it is.
+// released, never proved, not executing, or not served as the full workspace its start
+// asks (#1469) is ended and restored afresh, once in this call; an instance under its name
+// recorded as anything else is left as it is.
 func (p *Provider) LaunchBrowser(
 	ctx context.Context, spec provider.Spec, snapshot string, want provider.SnapshotEvidence,
 ) (*Instance, error) {
@@ -134,6 +141,26 @@ func (p *Provider) launchBrowserOnce(
 		}
 	}
 
+	// A FORK WHOSE EGRESS IS NOT THE FULL WORKSPACE'S ITS START ASKS IS ENDED AND RESTORED AFRESH
+	// (#1469): one an older node process started open is refused nothing of its own, and one
+	// started with another deny list refuses another; a start asked again by a plane that holds
+	// sessions to wire 90 is answered by neither. This process serves its rules so or it does not;
+	// could-not-tell ends it too, and its session, never recorded running, loses nothing by a fresh
+	// fork.
+	if spec.Egress.IsPublic() && !p.servesPublic(spec) {
+		err := p.destroyUnserved(context.WithoutCancel(ctx), spec, session)
+
+		switch {
+		case errors.Is(err, errServedSince):
+		case err != nil:
+			return nil, fmt.Errorf("firecracker: %s runs without a full workspace's egress, and could not be ended: %w",
+				spec.Name, err)
+		default:
+			return nil, fmt.Errorf("firecracker: %s ran without a full workspace's egress, and was ended: %w",
+				spec.Name, errEndedAfresh)
+		}
+	}
+
 	if err := p.finishBrowser(ctx, spec.Name, session); err != nil {
 		if !errors.Is(err, errNeverReleased) && !errors.Is(err, errNeverProved) {
 			return nil, err
@@ -158,6 +185,35 @@ func (p *Provider) launchBrowserOnce(
 	}
 
 	return inst, nil
+}
+
+// servesPublic says whether this process serves spec's fork as the full workspace its start
+// asks: its rules public, refusing exactly the start's deny list (#1469).
+func (p *Provider) servesPublic(spec provider.Spec) bool {
+	return p.egress != nil && p.egress.ServesPublic(spec.Name, spec.Egress.Deny())
+}
+
+// destroyUnserved ends spec's fork of session, not served as its start's full workspace, only
+// while its record, read under the same hold of the lease's lock as the teardown, still names
+// session and it is still not served so: what was not served when it was read may be by the time
+// it is ended (errServedSince), as destroyUnproved asks its own question again.
+func (p *Provider) destroyUnserved(ctx context.Context, spec provider.Spec, session string) error {
+	return p.destroyGuarded(ctx, spec.Name, func(j jail) error {
+		res, err := resourcesOf(j)
+		if err != nil {
+			return err
+		}
+
+		if !sessionsFork(res, session) {
+			return errNotThisSession
+		}
+
+		if p.servesPublic(spec) {
+			return errServedSince
+		}
+
+		return nil
+	})
 }
 
 // finishBrowser opens a running fork of session's namespace as its record says, under the

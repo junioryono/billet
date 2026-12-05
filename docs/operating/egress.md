@@ -84,7 +84,7 @@ A guest booted from the guest release that carries #1381 has TUN, with `/dev/net
 2. **Converge the host role** from the same release. It adds one rule to the guest firewall, so redirected DNS is not dropped, and that is a change to guest networking, which drains the node once.
 3. **Run `billet check`**, as root. The `egress` line says whether this host can apply a list, or why not, and it fails the check if a tier here has one and it cannot.
 
-A node that cannot apply a list still starts, since it may never be sent one. It refuses a listed launch and says why in its log, and runs open guests unwatched, except a browser session, which needs its resolver and is refused. Placement knows a node's wire and not this, so on a fleet with such a node a listed job's launch can fail there and be reassigned: `billet check` on each node is what finds it first.
+A node that cannot apply a list still starts, since it may never be sent one. It refuses a listed launch and says why in its log, and runs open guests unwatched; a browser session is a full workspace's egress, a list, and is refused there too. Placement knows a node's wire and not this, so on a fleet with such a node a listed job's launch can fail there and be reassigned: `billet check` on each node is what finds it first.
 
 ## When something is refused that should not be
 

@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"slices"
 	"strings"
 	"sync"
@@ -41,6 +42,8 @@ type fakeWire struct {
 	nodes   []string
 	answer  map[nodeapi.CommandKind]func(nodeapi.WorkspaceCommand) nodeapi.CommandResult
 	offline bool
+	// wire, when set, is the wire every host's process speaks; nodeapi.Version otherwise.
+	wire int
 	// held is the hosts whose commands wait until their channel closes.
 	held map[string]chan struct{}
 }
@@ -53,7 +56,12 @@ func (w *fakeWire) WorkspaceTargetOf(name string) (nodeplane.WorkspaceTarget, bo
 		return nodeplane.WorkspaceTarget{}, false
 	}
 
-	return nodeplane.WorkspaceTarget{Node: name, Incarnation: holder, Wire: nodeapi.Version,
+	wire := nodeapi.Version
+	if w.wire != 0 {
+		wire = w.wire
+	}
+
+	return nodeplane.WorkspaceTarget{Node: name, Incarnation: holder, Wire: wire,
 		Provider: config.ProviderFirecracker}, true
 }
 
@@ -201,7 +209,8 @@ func newHarnessWith(t *testing.T, opts ...alloc.Option) *harness {
 
 	cfg := &config.BrowsersConfig{GoldenImages: []string{image}}
 
-	c, err := New(a, h.wire, cfg, nil, WithClock(h.clock), WithAbsence(time.Minute, 2*time.Minute))
+	c, err := New(a, h.wire, cfg, nil, WithClock(h.clock), WithAbsence(time.Minute, 2*time.Minute),
+		WithDeny(harnessDeny))
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}
@@ -302,6 +311,9 @@ func (h *harness) pass(t *testing.T) {
 	}
 }
 
+// harnessDeny is the operator's deny list the harness's controller is given.
+var harnessDeny = []string{"198.51.100.0/24", "203.0.113.0/24"}
+
 // A SESSION IS STARTED, RECORDED WITH WHAT ITS ENGINE VERIFIED, RELEASED ON ITS
 // APPLICATION'S ASKING, AND ENDED ONLY ON ITS COMPUTE'S PROOF.
 func TestASessionRunsAndEndsOnItsComputesProof(t *testing.T) {
@@ -322,14 +334,26 @@ func TestASessionRunsAndEndsOnItsComputesProof(t *testing.T) {
 		t.Fatalf("after its start the session reads %+v", got)
 	}
 
-	// THE START CARRIED THE SESSION AND ITS IDENTITY, LEARNING, AND OPEN EGRESS.
-	h.wire.mu.Lock()
-	body := h.wire.bodies[len(h.wire.bodies)-1]
-	h.wire.mu.Unlock()
+	// THE START CARRIED THE SESSION AND ITS IDENTITY, LEARNING, AND A FULL WORKSPACE'S EGRESS
+	// WITH THE OPERATOR'S DENY LIST (#1469), only to a process that applies them.
+	body, fence, ok := h.wire.lastOf(nodeapi.CommandBrowserLaunch)
+	if !ok {
+		t.Fatal("no start was sent")
+	}
 
-	if body.Browser == nil || body.Browser.Session != s.ID || !body.Browser.Learn || !body.Browser.Open ||
-		body.Browser.Identity != got.Asked || body.Network != nil {
+	if body.Browser == nil || body.Browser.Session != s.ID || !body.Browser.Learn || body.Browser.Open ||
+		body.Browser.Identity != got.Asked {
 		t.Errorf("the start carried %+v", body.Browser)
+	}
+
+	if body.Network == nil || !body.Network.Public || len(body.Network.Allow) != 0 ||
+		len(body.Network.PreviewPorts) != 0 || !slices.Equal(body.Network.Deny, harnessDeny) {
+		t.Errorf("the start's network is %+v, want every public destination refusing %v", body.Network, harnessDeny)
+	}
+
+	if fence.MinWire != nodeapi.VersionBrowserPublic {
+		t.Errorf("the start went to a process at wire %d or newer, want %d", fence.MinWire,
+			nodeapi.VersionBrowserPublic)
 	}
 
 	if err := h.c.Release(t.Context(), s.ID, browser.ReleaseExplicit, "application "+h.app.ID); err != nil {
@@ -533,7 +557,7 @@ func TestAStartRecordedRunningIsAskedForItsAnswerAgain(t *testing.T) {
 
 	again, fence, ok := h.wire.lastOf(nodeapi.CommandBrowserLaunch)
 	if !ok || again.Browser == nil || again.Browser.Identity != s.Asked || again.Compute != s.ComputeID ||
-		fence.Provider != config.ProviderFirecracker {
+		fence.Provider != config.ProviderFirecracker || fence.MinWire != nodeapi.VersionBrowserPublic {
 		t.Errorf("the start asked again sent %+v fenced %+v, want the session's own identity, its compute and "+
 			"its backend", again.Browser, fence)
 	}
@@ -601,6 +625,80 @@ func TestAnIdentityIsCheckedBeforeAnythingIsRecorded(t *testing.T) {
 	if _, err := unconfigured.Start(t.Context(), StartRequest{ApplicationID: h.app.ID}); !errors.Is(err,
 		ErrNotConfigured) {
 		t.Errorf("a start of an unconfigured plane = %v, want ErrNotConfigured", err)
+	}
+}
+
+// A HOST WHOSE PROCESS IS BELOW THE START'S WIRE IS ASKED NOTHING FOR IT (#1469): a session
+// placed there before the plane's upgrade is fetched no golden (its golden shared through its
+// store and its host holding no copy, so one would be fetched) and sent no start, and waits
+// charged for its start_timeout.
+func TestAHostBelowTheStartsWireIsAskedNothing(t *testing.T) {
+	t.Parallel()
+
+	h := newHarness(t)
+
+	err := h.a.MarkGoldenShared(t.Context(), h.golden)
+	if err == nil {
+		err = h.a.MarkGoldenCopy(t.Context(), h.golden, host, workspace.CopyRemoved)
+	}
+
+	if err != nil {
+		t.Fatalf("share the golden and remove its host's copy: %v", err)
+	}
+
+	s, err := h.c.Start(t.Context(), StartRequest{ApplicationID: h.app.ID})
+	if err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+
+	h.wire.mu.Lock()
+	h.wire.wire = nodeapi.VersionBrowserPublic - 1
+	h.wire.mu.Unlock()
+
+	if err := h.passed(t); err == nil || !strings.Contains(err.Error(), fmt.Sprintf("runs node wire %d, and its "+
+		"start needs %d", nodeapi.VersionBrowserPublic-1, nodeapi.VersionBrowserPublic)) {
+		t.Errorf("a pass over a host below the start's wire = %v, want it said", err)
+	}
+
+	h.wire.mu.Lock()
+	asked := len(h.wire.bodies)
+	h.wire.mu.Unlock()
+
+	if asked != 0 {
+		t.Errorf("a host below the start's wire was asked %d commands", asked)
+	}
+
+	if got := h.session(t, s.ID); got.State != browser.StateStarting {
+		t.Errorf("its session reads %s, want starting", got.State)
+	}
+
+	// NOR ASKED AGAIN FOR A START RECORDED RUNNING whose session was not, on a host rolled below
+	// the start's wire since.
+	cmp, err := h.a.WorkspaceCompute(t.Context(), s.ComputeID)
+	if err != nil {
+		t.Fatalf("WorkspaceCompute: %v", err)
+	}
+
+	next, err := h.a.MarkComputeLaunching(t.Context(), cmp.ID, cmp.Epoch, holder)
+	if err == nil {
+		_, err = h.a.MarkComputeRunning(t.Context(), cmp.ID, next)
+	}
+
+	if err != nil {
+		t.Fatalf("mark the compute running: %v", err)
+	}
+
+	if err := h.passed(t); err == nil || !strings.Contains(err.Error(), "runs node wire") {
+		t.Errorf("a pass asking a start again of a host below its wire = %v, want it said", err)
+	}
+
+	// ITS PRESENCE IS STILL ASKED, which an older process answers; never its start.
+	if n := h.wire.count(nodeapi.CommandBrowserLaunch); n != 0 {
+		t.Errorf("a host below the start's wire was asked its start again %d times", n)
+	}
+
+	if n := h.wire.count(nodeapi.CommandWorkspaceFind); n == 0 {
+		t.Error("a running compute's presence was not asked of a host below the start's wire")
 	}
 }
 

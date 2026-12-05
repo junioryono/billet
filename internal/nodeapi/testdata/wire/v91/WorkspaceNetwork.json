@@ -1,0 +1,18 @@
+{
+  "allow": [
+    "WorkspaceNetwork.allow[0]"
+  ],
+  "preview_ports": [
+    33893
+  ],
+  "previews": [
+    {
+      "port": 11783,
+      "url": "WorkspaceNetwork.previews[0].url"
+    }
+  ],
+  "public": true,
+  "deny": [
+    "WorkspaceNetwork.deny[0]"
+  ]
+}

@@ -11,6 +11,7 @@ import (
 
 	"github.com/junioryono/billet/internal/alloc"
 	"github.com/junioryono/billet/internal/config"
+	"github.com/junioryono/billet/internal/guestbrowser"
 	"github.com/junioryono/billet/internal/guestclone"
 	"github.com/junioryono/billet/internal/nodeapi"
 	"github.com/junioryono/billet/internal/workspace"
@@ -75,6 +76,10 @@ type WorkspaceDispatch struct {
 	// takes it, never from when it was queued, so a save that waited behind the node's
 	// other commands is not given its bound twice. Zero is no bound.
 	SaveBy time.Time
+	// ProbeBy is a signed-in probe's bound (CommandBrowserProbe, #1032), held as SaveBy
+	// holds a save: a probe past it is answered undelivered, and one taken is given no
+	// more than the time left to it. Zero is no bound.
+	ProbeBy time.Time
 }
 
 // WorkspaceCommand asks one host a workspace or golden command and waits for its
@@ -163,6 +168,7 @@ func (p *Plane) WorkspaceCommand(
 		expectedIncarnation: fence.Incarnation,
 		expectedProvider:    fence.Provider,
 		saveBy:              fence.SaveBy,
+		probeBy:             fence.ProbeBy,
 	}
 
 	// AND ONLY TO A PROCESS THAT READS IT: an older one would start the workspace
@@ -279,10 +285,11 @@ func (p *Plane) WorkspaceCommand(
 	// A BROWSER SESSION'S START ONLY AT A SITE server.browsers.sites NAMES, as placement chose.
 	pend.needsBrowserSite = kind == nodeapi.CommandBrowserLaunch
 
-	// A BROWSER SESSION ONLY TO A PROCESS THAT KNOWS ONE (VersionBrowserSessions, #1022):
-	// an older one would ignore its Browser and start nothing it could answer for.
+	// A BROWSER SESSION ONLY TO A PROCESS THAT KNOWS ONE (VersionBrowserSessions, #1022), an
+	// older one ignoring its Browser and starting nothing it could answer for; AND THAT REFUSES
+	// IT WHAT A WORKSPACE IS (VersionBrowserPublic, #1469), an older one refusing its network.
 	if kind == nodeapi.CommandBrowserLaunch {
-		pend.minWire = max(pend.minWire, nodeapi.VersionBrowserSessions)
+		pend.minWire = max(pend.minWire, nodeapi.VersionBrowserSessions, nodeapi.VersionBrowserPublic)
 	}
 
 	// A CONTEXT'S SAVE, AND A START THAT RESTORES ONE, ONLY TO A PROCESS THAT CARRIES
@@ -290,6 +297,12 @@ func (p *Plane) WorkspaceCommand(
 	// start a fresh browser the session takes for its context, and refuses the save by kind.
 	if kind == nodeapi.CommandBrowserSave || (body.Browser != nil && body.Browser.Profile != nil) {
 		pend.minWire = max(pend.minWire, nodeapi.VersionBrowserContexts)
+	}
+
+	// A PROBE ONLY TO A PROCESS THAT RUNS ONE (VersionBrowserProbe, #1032): an older one
+	// refuses its kind, and its answer would carry what this plane reads as unknown anyway.
+	if kind == nodeapi.CommandBrowserProbe {
+		pend.minWire = max(pend.minWire, nodeapi.VersionBrowserProbe)
 	}
 
 	// A CLONE, AND THE QUESTION OF WHAT BECAME OF ONE, ONLY TO A PROCESS THAT KNOWS THEM
@@ -358,9 +371,35 @@ func (p *Plane) WorkspaceCommand(
 }
 
 // checkBrowserStart refuses, before anything is queued, a browser session's launch that
-// names no session or no identity, or whose egress is not said open with no network, and
-// a browser start on any other command (#1022).
+// names no session or no identity, or whose network is not every public destination and
+// nothing else (#1469), and a browser start on any other command (#1022).
 func checkBrowserStart(kind nodeapi.CommandKind, body nodeapi.WorkspaceCommand) error {
+	// A PROBE NAMES ITS SESSION AND ITS PROBE, held to the engine's grammar, and nothing a
+	// start or a save says (#1032).
+	if kind == nodeapi.CommandBrowserProbe {
+		switch b := body.Browser; {
+		case b == nil || workspace.CheckID(b.Session) != nil || workspace.CheckID(body.Compute) != nil:
+			return fmt.Errorf("nodeplane: a %s names its session and its compute by their ids", kind)
+		case b.Probe == nil:
+			return fmt.Errorf("nodeplane: a %s names the probe it runs, and this one names none", kind)
+		case b.Identity != "" || b.Learn || b.Open || b.Profile != nil || b.SaveWithin != 0:
+			return fmt.Errorf("nodeplane: a %s names its session, its launch and its probe alone", kind)
+		}
+
+		p := body.Browser.Probe
+
+		if err := guestbrowser.CheckProbe(guestbrowser.Probe{URL: p.URL, SignedIn: p.SignedIn, SignedOut: p.SignedOut,
+			Within: time.Duration(p.Within) * time.Millisecond}); err != nil {
+			return fmt.Errorf("nodeplane: a %s's probe: %w", kind, err)
+		}
+
+		return nil
+	}
+
+	if body.Browser != nil && body.Browser.Probe != nil {
+		return fmt.Errorf("nodeplane: a %s carries a probe, which only a %s does", kind, nodeapi.CommandBrowserProbe)
+	}
+
 	// A SAVE NAMES ITS SESSION AND NOTHING A START SAYS: it stops the browser that runs,
 	// whatever it was started with.
 	if kind == nodeapi.CommandBrowserSave {
@@ -369,7 +408,7 @@ func checkBrowserStart(kind nodeapi.CommandKind, body nodeapi.WorkspaceCommand) 
 			return fmt.Errorf("nodeplane: a %s names its session and its compute by their ids", kind)
 		case b.SaveWithin < 0:
 			return fmt.Errorf("nodeplane: a %s's bound is no time left", kind)
-		case b.Identity != "" || b.Learn || b.Open || b.Profile != nil:
+		case b.Identity != "" || b.Learn || b.Open || b.Profile != nil || body.Network != nil:
 			return fmt.Errorf("nodeplane: a %s names its session and its launch alone", kind)
 		}
 
@@ -392,12 +431,13 @@ func checkBrowserStart(kind nodeapi.CommandKind, body nodeapi.WorkspaceCommand) 
 		return fmt.Errorf("nodeplane: a %s names its session and its compute by their ids", kind)
 	case b.Identity == "":
 		return fmt.Errorf("nodeplane: a %s names the identity its browser starts with, and this one names none", kind)
-	case !b.Open || body.Network != nil:
-		// OPEN IS SAID, NEVER INFERRED, and a list is not offered: a list is compiled with
-		// GitHub's runner endpoints added, which a session's own list must not carry
-		// unseen. Its namespace refuses every internal range either way.
-		return fmt.Errorf("nodeplane: a %s says its egress is open and names no network, and this one does not",
-			kind)
+	case b.Open || body.Network == nil || !body.Network.Public || len(body.Network.Allow) > 0 ||
+		len(body.Network.PreviewPorts) > 0 || len(body.Network.Previews) > 0:
+		// A FULL WORKSPACE'S EGRESS, NAMED (#1469), never said open, and never a list: a list is
+		// compiled with GitHub's runner endpoints added, which a session's own list must not
+		// carry unseen. Its node refuses it what a workspace is refused, the deny list among it.
+		return fmt.Errorf("nodeplane: a %s names its network as every public destination and nothing else, and "+
+			"this one does not", kind)
 	case body.Volume != "" || body.Workspace != "":
 		return fmt.Errorf("nodeplane: a %s names a workspace or its checkout, which a browser session has none of",
 			kind)

@@ -81,6 +81,9 @@ type Browsers interface {
 	Stop(ctx context.Context, launch string, save bool) (*Saved, error)
 	// Status is what the engine is doing now.
 	Status() Report
+	// Probe opens p's URL in a page of launch's browser and answers whether its profile is
+	// signed in (#1032); a launch that is not the engine's running one is ErrNotRunning.
+	Probe(ctx context.Context, launch string, p Probe) (ProbeAnswer, error)
 }
 
 // The operations.
@@ -88,6 +91,7 @@ const (
 	opStart  = "start"
 	opStop   = "stop"
 	opStatus = "status"
+	opProbe  = "probe"
 )
 
 // The control protocol's bounds. The node bounds each operation by these whatever its
@@ -116,6 +120,18 @@ type controlRequest struct {
 	// INFERRED from fields left empty: a start that pins an identity never becomes one
 	// that learns. An engine older than it refuses the request (strict decoding).
 	Learn bool `json:"learn,omitempty"`
+	// URL, SignedIn, SignedOut and Within are a probe's (#1032), Within in milliseconds:
+	// an engine older than it refuses them (strict decoding), which the node answers as
+	// a probe not offered.
+	URL       string `json:"url,omitempty"`
+	SignedIn  string `json:"signed_in,omitempty"`
+	SignedOut string `json:"signed_out,omitempty"`
+	Within    int64  `json:"within,omitempty"`
+}
+
+// probing says req carries any of a probe's fields, which only a probe may.
+func (req controlRequest) probing() bool {
+	return req.URL != "" || req.SignedIn != "" || req.SignedOut != "" || req.Within != 0
 }
 
 type controlReply struct {
@@ -127,6 +143,9 @@ type controlReply struct {
 	Profile  int64           `json:"profile,omitempty"`
 	Launch   string          `json:"launch,omitempty"`
 	Identity json.RawMessage `json:"identity,omitempty"`
+	// Answer and Reason are a probe's answer (#1032), each from its closed vocabulary.
+	Answer ProbeResult `json:"answer,omitempty"`
+	Reason ProbeReason `json:"reason,omitempty"`
 }
 
 var (
@@ -303,6 +322,8 @@ func answerControl(ctx context.Context, conn net.Conn, b Browsers, log *slog.Log
 		reply, unread = answerStart(ctx, conn, br, req, b, log)
 	case req.Op == opStop:
 		reply, saved = answerStop(ctx, conn, req, b, log)
+	case req.Op == opProbe:
+		reply = answerProbe(ctx, conn, req, b, log)
 	default:
 		reply = refused(ErrRequestInvalid)
 	}
@@ -339,7 +360,7 @@ func extend(conn net.Conn, d time.Duration, log *slog.Logger) {
 }
 
 func answerStatus(req controlRequest, b Browsers) controlReply {
-	if len(req.Identity) != 0 || req.Profile != 0 || req.Save || req.Launch != "" || req.Learn {
+	if len(req.Identity) != 0 || req.Profile != 0 || req.Save || req.Launch != "" || req.Learn || req.probing() {
 		return refused(ErrRequestInvalid)
 	}
 
@@ -353,7 +374,7 @@ func answerStatus(req controlRequest, b Browsers) controlReply {
 func answerStart(ctx context.Context, conn net.Conn, br *bufio.Reader, req controlRequest, b Browsers,
 	log *slog.Logger,
 ) (controlReply, *exactReader) {
-	if req.Save || req.Profile < 0 || req.Launch != "" {
+	if req.Save || req.Profile < 0 || req.Launch != "" || req.probing() {
 		return refused(ErrRequestInvalid), nil
 	}
 
@@ -423,7 +444,7 @@ func lingerOver(conn net.Conn, rest *exactReader) {
 func answerStop(ctx context.Context, conn net.Conn, req controlRequest, b Browsers,
 	log *slog.Logger,
 ) (controlReply, *Saved) {
-	if len(req.Identity) != 0 || req.Profile != 0 || req.Learn || !launchShape.MatchString(req.Launch) {
+	if len(req.Identity) != 0 || req.Profile != 0 || req.Learn || req.probing() || !launchShape.MatchString(req.Launch) {
 		return refused(ErrRequestInvalid), nil
 	}
 
@@ -443,6 +464,34 @@ func answerStop(ctx context.Context, conn net.Conn, req controlRequest, b Browse
 	extend(conn, transferBound, log)
 
 	return controlReply{OK: true, State: StateIdle, Profile: saved.Size}, saved
+}
+
+// answerProbe answers a probe of the running launch the request names (#1032), held to the
+// probe's grammar and its bound; nothing of the page is logged.
+func answerProbe(ctx context.Context, conn net.Conn, req controlRequest, b Browsers, log *slog.Logger,
+) controlReply {
+	p := Probe{URL: req.URL, SignedIn: req.SignedIn, SignedOut: req.SignedOut,
+		Within: time.Duration(req.Within) * time.Millisecond}
+
+	if len(req.Identity) != 0 || req.Profile != 0 || req.Save || req.Learn || !launchShape.MatchString(req.Launch) ||
+		CheckProbe(p) != nil {
+		return refused(ErrRequestInvalid)
+	}
+
+	extend(conn, p.Within+requestBound, log)
+
+	answer, err := b.Probe(ctx, req.Launch, p)
+	if err != nil {
+		log.Info("a probe was refused", "code", string(firstCode(err)))
+
+		return refused(err)
+	}
+
+	if !answer.valid() {
+		return refused(ErrInternal)
+	}
+
+	return controlReply{OK: true, State: StateRunning, Launch: req.Launch, Answer: answer.Result, Reason: answer.Reason}
 }
 
 // firstCode is err's code, for a log line that carries nothing else of it.
@@ -494,15 +543,18 @@ var (
 	saveRefusals = []Code{CodeBusy, CodeNotRunning, CodeUncleanExit, CodePackInvalid, CodePackTooLarge,
 		CodeRequestInvalid, CodeInternal}
 	statusRefusals = []Code{CodeRequestInvalid, CodeInternal}
+	// probeRefusals are a probe's: its launch busy or not running, or a request the
+	// engine does not take, which is also an engine older than the probe (#1032).
+	probeRefusals = []Code{CodeBusy, CodeNotRunning, CodeRequestInvalid, CodeInternal}
 )
 
 // replyNames are a reply's members, by the one spelling each has.
-var replyNames = []string{"ok", "error", "field", "state", "product", "profile", "launch", "identity"}
+var replyNames = []string{"ok", "error", "field", "state", "product", "profile", "launch", "identity", "answer", "reason"}
 
 // The members a refusal may carry, and a success; ok is both's.
 var (
 	refusalNames = []string{"ok", "error", "field"}
-	successNames = []string{"ok", "state", "product", "profile", "launch", "identity"}
+	successNames = []string{"ok", "state", "product", "profile", "launch", "identity", "answer", "reason"}
 )
 
 // replyMembers answers the members line names, if it is one JSON object naming each of
@@ -635,7 +687,9 @@ func readReply(br *bufio.Reader, want expect) (controlReply, error) {
 
 	if !onlyOf(seen, successNames) || !want.carries(seen) || !slices.Contains(states, r.State) ||
 		(r.Product != "" && !productShape.MatchString(r.Product)) ||
-		(seen["launch"] && !launchShape.MatchString(r.Launch)) || r.Profile < 0 || r.Profile > MaxPack {
+		(seen["launch"] && !launchShape.MatchString(r.Launch)) || r.Profile < 0 || r.Profile > MaxPack ||
+		(seen["answer"] && !(ProbeAnswer{Result: r.Answer, Reason: r.Reason}).valid()) ||
+		(seen["reason"] && !seen["answer"]) {
 		return controlReply{}, ErrUnknown
 	}
 
@@ -927,6 +981,48 @@ func (d *destination) Write(p []byte) (int, error) {
 // launchless says state is one with no launch to name: idle, and starting, whose launch
 // is not yet made.
 func launchless(state State) bool { return state == StateIdle || state == StateStarting }
+
+// ProbeOn asks the engine on conn to probe launch's browser with p (#1032), and answers
+// what it found. conn carries this one request. An engine older than the probe refuses
+// the request, which is ErrEngineTooOld; anything the node cannot read is ErrUnknown,
+// and nothing of what the guest wrote is quoted.
+func ProbeOn(ctx context.Context, conn net.Conn, launch string, p Probe) (ProbeAnswer, error) {
+	if !launchShape.MatchString(launch) || CheckProbe(p) != nil {
+		return ProbeAnswer{}, ErrRequestInvalid
+	}
+
+	unbind, err := bound(ctx, conn, requestBound+p.Within+probeCloseBound)
+	if err != nil {
+		return ProbeAnswer{}, err
+	}
+	defer unbind()
+
+	if err := sendRequest(conn, controlRequest{Op: opProbe, Launch: launch, URL: p.URL, SignedIn: p.SignedIn,
+		SignedOut: p.SignedOut, Within: p.Within.Milliseconds()}); err != nil {
+		return ProbeAnswer{}, err
+	}
+
+	br := bufio.NewReader(conn)
+
+	r, err := readReply(br, expect{refusals: probeRefusals, members: []string{"ok", "state", "launch", "answer"},
+		optional: []string{"reason"}})
+
+	switch {
+	case errors.Is(err, ErrRequestInvalid):
+		// THE NODE SENT A PROBE ITS OWN GRAMMAR TAKES, so a refusal of it is an engine that
+		// does not know the probe.
+		return ProbeAnswer{}, fmt.Errorf("%w: %w", ErrEngineTooOld, err)
+	case err != nil:
+		return ProbeAnswer{}, err
+	}
+
+	if r.State != StateRunning || r.Launch != launch || r.Product != "" || r.Profile != 0 || len(r.Identity) != 0 ||
+		!endsHere(br, false) {
+		return ProbeAnswer{}, ErrUnknown
+	}
+
+	return ProbeAnswer{Result: r.Answer, Reason: r.Reason}, nil
+}
 
 // Status asks the engine on conn what it is doing.
 func Status(ctx context.Context, conn net.Conn) (Report, error) {

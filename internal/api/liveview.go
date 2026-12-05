@@ -219,6 +219,8 @@ func liveViewRefusal(err error) *Refusal {
 	case errors.Is(err, ErrLiveViewOfContext):
 		return &Refusal{http.StatusForbidden, CodeForbidden, "this key does not carry the scope " +
 			webauth.ScopeBrowserContexts + ", which a view of a session of a context needs"}
+	case errors.Is(err, ErrKeepAliveSession):
+		return RefuseKeepAliveSession
 	case errors.Is(err, ErrBrowserRefused):
 		reason := "the live view request is not one this control plane offers"
 		if refusal, ok := errors.AsType[*BrowserRefusal](err); ok && refusal.Reason != "" {

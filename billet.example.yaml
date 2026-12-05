@@ -450,6 +450,20 @@ server:
   #         region: us-west-2
   #       # or: directory: /var/lib/billet/server/browser-contexts
   #     save_timeout: 10m
+  #     # An application may keep a context signed in (#1032): on its schedule billet
+  #     # starts a short session of it, asks the application's probe whether it is
+  #     # signed in, and saves it only when it is. Absent, a keep-alive is refused.
+  #     # min_every and max_every bound what an application asks (min_every at least
+  #     # 1h); no more than max_per_window keep-alive sessions start in any window,
+  #     # deployment-wide; a keep-alive's session lives at most lifetime and its probe
+  #     # takes at most probe_timeout (10s to 2m); a window is at most 24h.
+  #     keep_alive:
+  #       min_every: 6h
+  #       max_every: 720h
+  #       window: 1h
+  #       max_per_window: 60
+  #       lifetime: 10m
+  #       probe_timeout: 60s
 
   # A workspace agent's Bedrock credential, for an owner who brings no
   # subscription login (#513): the control plane assumes the role the owner names,

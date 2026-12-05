@@ -34,6 +34,10 @@ var ErrBrowserLiveViewsHeld = errors.New("alloc: the browser session holds as ma
 // context's sign-in.
 var ErrBrowserLiveViewOfContext = errors.New("alloc: a live view of a context's session needs browser:contexts")
 
+// ErrBrowserKeepAliveSession is a live view of a keep-alive's session (#1032), which is
+// billet's and is watched by nobody.
+var ErrBrowserKeepAliveSession = errors.New("alloc: a keep-alive's browser session is billet's")
+
 // liveViewsKept is how long a revoked token is kept, so the edge's watch reads its
 // revocation, before a mint for its session forgets it.
 const liveViewsKept = time.Hour
@@ -95,6 +99,8 @@ func (a *Allocator) MintBrowserLiveView(ctx context.Context, n NewBrowserLiveVie
 			return err
 		case s.ApplicationID != n.ApplicationID:
 			return ErrBrowserSessionNotFound
+		case s.KeepAliveRun != "":
+			return ErrBrowserKeepAliveSession
 		case s.ContextID != "" && !n.Contexts:
 			return ErrBrowserLiveViewOfContext
 		case s.State.Terminal() || s.State == browser.StateReleasing || s.Request != browser.RequestNone:

@@ -82,6 +82,10 @@ type snapshot struct {
 	// ID is the snapshot's id within its image, which a snapshot made again under
 	// the same name does not keep.
 	ID uint64 `json:"id"`
+	// Size is its provisioned size in bytes, and Protected "true" when rbd protects
+	// it, as clone v1 needed before a clone.
+	Size      uint64 `json:"size"`
+	Protected string `json:"protected"`
 }
 
 // NewestGeneration reports the most recently built generation of an image.

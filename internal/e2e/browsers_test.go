@@ -7,6 +7,8 @@ import (
 	"io"
 	"log/slog"
 	"net"
+	"net/netip"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -212,6 +214,12 @@ func (e *sessionEngine) Status() guestbrowser.Report {
 	return e.report
 }
 
+// Probe answers unknown: no test of the end-to-end suite asks a signed-in probe (#1032), and
+// one that did would be told its engine proved nothing.
+func (e *sessionEngine) Probe(context.Context, string, guestbrowser.Probe) (guestbrowser.ProbeAnswer, error) {
+	return guestbrowser.ProbeAnswer{Result: guestbrowser.ProbeUnknown, Reason: guestbrowser.ProbeNeither}, nil
+}
+
 // sessionEngines is every session's engine on the simulated host, made on its first
 // connection and served until the test ends.
 type sessionEngines struct {
@@ -352,6 +360,51 @@ func awaitSession(t *testing.T, s *stack, id string, want sessions.State) sessio
 	})
 
 	return got
+}
+
+// A SESSION IS REFUSED THE DENY LIST ITS CONTROL PLANE IS CONFIGURED WITH (#1469), assembled
+// as the CLI assembles it: server.workspaces.network.egress.deny reaches the session's start
+// over the wire, and its node asks its backend for a full workspace's egress refusing it.
+func TestASessionIsRefusedTheConfiguredDenyList(t *testing.T) {
+	host := simulated.NewHost()
+	engines := newSessionEngines(t)
+	host.ServeBrowsers(engines.serve)
+
+	gate := &gatedProvider{}
+	deny := []string{"198.51.100.0/24", "203.0.113.0/24"}
+
+	// ONE CONFIGURE A STACK TAKES, so the browsers block browserStackOpts sets is set again here.
+	s := newStack(t, browserStackOpts(host, gate, withConfigure(func(c *config.Config) {
+		c.Server.Browsers = &config.BrowsersConfig{
+			GoldenImages: []string{workspaceImage}, MaxVCPU: workspaceVCPU, MaxMemory: workspaceMemory,
+		}
+		c.Server.Workspaces = &config.WorkspacesConfig{
+			Network: &config.WorkspaceNetwork{Egress: &config.TierEgress{Allow: workspaceAllow}, Deny: deny},
+		}
+	}))...)
+	stop := s.run(t)
+	defer stop()
+
+	buildBrowserGolden(t, s)
+	app := anApplication(t, s)
+
+	sess, err := s.scheduler.Browsers().Start(t.Context(), browserctl.StartRequest{ApplicationID: app.ID})
+	if err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+
+	sess = awaitSession(t, s, sess.ID, sessions.StateRunning)
+
+	got := gate.launchedEgress(provider.InstanceName(sess.ComputeID))
+
+	want := make([]netip.Prefix, 0, len(deny))
+	for _, d := range deny {
+		want = append(want, netip.MustParsePrefix(d))
+	}
+
+	if !got.IsPublic() || !slices.Equal(got.Deny(), want) {
+		t.Errorf("the session's backend was asked for egress %+v, want a full workspace's refusing %v", got, deny)
+	}
 }
 
 // A BROWSER SESSION RUNS FROM A BROWSER GOLDEN THIS DEPLOYMENT BUILT, OVER THE REAL
