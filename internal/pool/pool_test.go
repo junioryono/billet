@@ -44,6 +44,7 @@ type fakeLedger struct {
 	// idleAnswer, when set, is its answer for that order (the allocator's refusals);
 	// idleErr fails the listing.
 	idleSince    map[string]time.Time
+	joinedAt     map[string]time.Time
 	idleReleases []idleRelease
 	idleAnswer   map[string]error
 	idleErr      error
@@ -88,7 +89,9 @@ func (l *fakeLedger) PoolIdleHosts(context.Context) ([]alloc.PoolIdleHost, error
 		o := &l.orders[i]
 		since, ok := l.idleSince[o.ID]
 		if ok && o.State == alloc.PoolPlaced && o.NodeName != "" && o.ReleaseRequested.IsZero() && o.JoinHold == "" {
-			out = append(out, alloc.PoolIdleHost{Order: o.ID, Node: o.NodeName, Arch: o.Arch, Since: since})
+			out = append(out, alloc.PoolIdleHost{
+				Order: o.ID, Node: o.NodeName, Arch: o.Arch, Since: since, Joined: l.joinedAt[o.ID],
+			})
 		}
 	}
 

@@ -56,6 +56,7 @@ docs/deploying/many-deployments.md	internal/e2e
 docs/operating/compatibility.md	scripts
 docs/operating/sealing.md	internal/sealing
 docs/reference/cli.md	cmd/billet
+docs/reference/records/bare-metal-hosts.md	internal/config
 docs/reference/usage-export.md	internal/ops/fleetops
 internal/guestagent/testdata/diag/	internal/node
 internal/guestagent/testdata/junit/	internal/node

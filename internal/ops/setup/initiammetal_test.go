@@ -64,7 +64,7 @@ func TestInitIAMPrintsAMetalNodesCacheRole(t *testing.T) {
 		}
 	}
 	for _, need := range []string{"BilletCacheCreateVolume", "BilletCacheAttach", "BilletCacheSelfAttach",
-		"BilletCacheObjects", "BilletCacheKMSUse", "BilletCacheTag"} {
+		"BilletCacheSelfAttachNode", "BilletCacheObjects", "BilletCacheKMSUse", "BilletCacheTag"} {
 		if !slices.Contains(got, need) {
 			t.Errorf("the metal node's role has no %s: %v", need, got)
 		}
@@ -90,6 +90,19 @@ func TestInitIAMPrintsAMetalNodesCacheRole(t *testing.T) {
 			}
 			if owner := stmt.Condition["StringEquals"]["aws:ResourceTag/sh.billet.pool-owner"]; owner != testDeployID {
 				t.Fatalf("the self-attach grant reaches instances whose pool owner is %v, not this deployment's", owner)
+			}
+		case "BilletCacheSelfAttachNode":
+			// A NODE'S OWN INSTANCE THAT IS NO POOL HOST (#1030), by the tag its operator
+			// puts on it, and this deployment's alone.
+			if !slices.Equal(stmt.Action, []string{"ec2:AttachVolume", "ec2:DetachVolume"}) ||
+				!slices.Equal(stmt.Resource, []string{"arn:aws:ec2:*:*:instance/*"}) {
+				t.Fatalf("the node's self-attach grant is %+v", stmt)
+			}
+			if owner := stmt.Condition["StringEquals"]["aws:ResourceTag/sh.billet.node-owner"]; owner != testDeployID {
+				t.Fatalf("the node's self-attach grant reaches instances whose node owner is %v", owner)
+			}
+			if len(stmt.Condition) != 1 || len(stmt.Condition["StringEquals"]) != 1 {
+				t.Fatalf("the node's self-attach grant carries more than its one condition: %v", stmt.Condition)
 			}
 		case "BilletCacheAttach":
 			// THE VOLUME ALONE: on "*" this grant would let the node attach to any instance

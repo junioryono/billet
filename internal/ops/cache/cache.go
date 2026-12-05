@@ -15,8 +15,9 @@ import (
 	"github.com/junioryono/billet/internal/state"
 )
 
-// Run is `billet cache`: the kill switch, its status, the orphan report, the git
-// mirrors an operator drops, the conformance gate, and the helpers a guest runs.
+// Run is `billet cache`: the kill switch, its status, an eviction to a goal, the orphan
+// report, the git mirrors an operator drops, the conformance gate, and the helpers a
+// guest runs.
 func Run(ctx context.Context, env cli.Env, args []string) error {
 	if len(args) > 0 && args[0] == "conformance" {
 		return cmdCacheConformance(ctx, env, args[1:])
@@ -28,6 +29,10 @@ func Run(ctx context.Context, env cli.Env, args []string) error {
 
 	if len(args) > 0 && args[0] == "orphans" {
 		return cmdCacheOrphans(ctx, env, args[1:])
+	}
+
+	if len(args) > 0 && args[0] == "evict" {
+		return cmdCacheEvict(ctx, env, args[1:])
 	}
 
 	if len(args) > 0 && args[0] == "git" {
@@ -46,7 +51,7 @@ func Run(ctx context.Context, env cli.Env, args []string) error {
 	}
 
 	if len(args) == 0 || args[0] != "disable" && args[0] != "enable" {
-		return errors.New("usage: billet cache <disable|enable|status|orphans|git|conformance> [flags]")
+		return errors.New("usage: billet cache <disable|enable|status|evict|orphans|git|conformance> [flags]")
 	}
 	action := args[0]
 	name := "billet cache disable"

@@ -28,6 +28,8 @@ type PoolIdleHost struct {
 	Node  string
 	Arch  config.Arch
 	Since time.Time
+	// Joined is its node's admission, zero when it cannot be read.
+	Joined time.Time
 }
 
 // PoolIdleHosts lists the joined pool hosts that hold nothing. A host whose idleness
@@ -50,7 +52,10 @@ func (a *Allocator) PoolIdleHosts(ctx context.Context) ([]PoolIdleHost, error) {
 				continue
 			}
 
-			out = append(out, PoolIdleHost{Order: r.OrderID, Node: r.NodeName, Arch: config.Arch(r.Arch), Since: since})
+			joined, _ := idleSince("", r.Joined)
+			out = append(out, PoolIdleHost{
+				Order: r.OrderID, Node: r.NodeName, Arch: config.Arch(r.Arch), Since: since, Joined: joined,
+			})
 		}
 
 		return nil

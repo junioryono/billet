@@ -88,6 +88,45 @@ func TestAPoolHostIsLaunchedUnderItsOrder(t *testing.T) {
 	}
 }
 
+// A NESTED TYPE'S GUESTS HAVE NO /dev/kvm UNLESS ITS LAUNCH ASKS FOR IT, so a launch
+// asking for nested virtualisation sends EC2's CpuOptions, and one that does not (a
+// .metal type's) sends no CPU option at all.
+func TestANestedPoolHostIsLaunchedWithNestedVirtualization(t *testing.T) {
+	t.Parallel()
+	for _, nested := range []bool{true, false} {
+		f := newFakeEC2(t)
+		f.respond = func(action string, _ url.Values) (int, string) {
+			if action == "RunInstances" {
+				return http.StatusOK, `<RunInstancesResponse><instancesSet>` +
+					poolHostXML("i-0host", "dep-1", "o-1", "pending") + `</instancesSet></RunInstancesResponse>`
+			}
+
+			return http.StatusOK, defaultReply(action)
+		}
+		l := hostLaunch()
+		l.InstanceType, l.NestedVirtualization = "m8i.xlarge", nested
+		if !nested {
+			l.InstanceType = "m8i.metal-48xl"
+		}
+		if _, err := newTestProvider(t, f, nil).Hosts().Launch(t.Context(), l); err != nil {
+			t.Fatalf("launch (nested %v): %v", nested, err)
+		}
+		params := f.paramsFor(t, "RunInstances")
+		got, sent := params["CpuOptions.NestedVirtualization"]
+		switch {
+		case nested && (len(got) != 1 || got[0] != "enabled"):
+			t.Errorf("a nested launch sent CpuOptions.NestedVirtualization %q, want enabled", got)
+		case !nested && sent:
+			t.Errorf("a metal launch sent CpuOptions.NestedVirtualization %q", got)
+		}
+		for key := range params {
+			if !nested && strings.HasPrefix(key, "CpuOptions.") {
+				t.Errorf("a metal launch sent %s", key)
+			}
+		}
+	}
+}
+
 // THE REQUEST CARRIES THE JOIN TOKEN, so a refusal keeps EC2's code and drops its
 // message, which an echoing endpoint could fill with the request.
 func TestALaunchRefusalKeepsTheCodeAndDropsTheMessage(t *testing.T) {
@@ -292,6 +331,35 @@ func TestLiveListsEveryPoolHostNotTerminated(t *testing.T) {
 	}
 }
 
+// A CONFIGURED NODE'S OWN INSTANCE IS LISTED BY THE DEPLOYMENT'S NODE-OWNER TAG, not the
+// pool's, and every one EC2 has not terminated is: decommission refuses a site's purge
+// while one is left, since its node uses the site's cache.
+func TestNodeHostsListsEveryNodeOwnersInstanceNotTerminated(t *testing.T) {
+	t.Parallel()
+
+	f := newFakeEC2(t)
+	f.respond = func(string, url.Values) (int, string) {
+		return http.StatusOK, describeReply("", nodeOwnerXML("i-1", "running"), nodeOwnerXML("i-2", "stopped"),
+			nodeOwnerXML("i-3", "terminated"))
+	}
+	nodes, err := newTestProvider(t, f, nil).Hosts().NodeHosts(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(nodes) != 2 || nodes[0].ID != "i-1" || nodes[1].ID != "i-2" || nodes[0].Order != "" {
+		t.Fatalf("node hosts = %+v, want i-1 and i-2 with no order", nodes)
+	}
+	params := f.paramsFor(t, "DescribeInstances")
+	if params.Get("Filter.1.Name") != "tag:"+NodeOwnerTagKey || params.Get("Filter.1.Value.1") != "dep-1" {
+		t.Errorf("filters = %v", params)
+	}
+}
+
+func nodeOwnerXML(id, state string) string {
+	return `<item><instanceId>` + id + `</instanceId><instanceState><name>` + state + `</name></instanceState>` +
+		`<tagSet><item><key>sh.billet.node-owner</key><value>dep-1</value></item></tagSet></item>`
+}
+
 // A READER NEEDS NO LAUNCH NETWORK, and still the region and endpoint rules and an owner;
 // it lists the deployment's jobs and its pool hosts apart.
 func TestNewReaderNeedsARegionAndAnOwnerAlone(t *testing.T) {
@@ -468,11 +536,12 @@ func TestALaunchAnswerThatWillNotParseQuotesNothing(t *testing.T) {
 	}
 }
 
-// A LAUNCH CARRIES THE JOIN TOKEN, so it renders as its order, shape and image only.
+// A LAUNCH CARRIES THE JOIN TOKEN, so it renders as its order, shape, image and
+// whether it asks for nested virtualisation, and nothing of its user data.
 func TestAHostLaunchIsRedactedOnEveryRenderingPath(t *testing.T) {
 	t.Parallel()
 	l := hostLaunch()
-	safe := "ec2.HostLaunch{order=o-1 type=m7gd.metal image=ami-0host user data redacted}"
+	safe := "ec2.HostLaunch{order=o-1 type=m7gd.metal image=ami-0host nested=false user data redacted}"
 	for _, verb := range []string{"%v", "%+v", "%#v", "%s", "%x", "%q"} {
 		if got := fmt.Sprintf(verb, l); got != safe {
 			t.Errorf("%s = %q", verb, got)

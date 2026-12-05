@@ -40,6 +40,10 @@ type PoolFleet struct {
 	Interval time.Duration
 	// IdleAfter is server.pool.idle_after; zero, the pool never shrinks itself.
 	IdleAfter time.Duration
+	// Sized tells the scaler what each host offers, Host's shape, as a probed type's
+	// measurement does, so a shortage is ordered at once (#1030); unset, the scaler
+	// knows no size and grows one host at a time.
+	Sized bool
 }
 
 // PoolArch is one architecture's part of the pool.
@@ -281,9 +285,11 @@ func newPoolDriver(t *testing.T, fleet Fleet, trace Trace, tiers []config.Tier, 
 	for arch, a := range pf.Archs {
 		shape := "replay-" + string(arch)
 		src.arch[shape] = arch
-		archs[arch] = pool.Policy{Floor: a.Floor, Max: a.Max, Choices: []pool.Choice{
-			{Source: poolSourceName, Shape: shape, Location: poolSourceName},
-		}}
+		choice := pool.Choice{Source: poolSourceName, Shape: shape, Location: poolSourceName}
+		if pf.Sized {
+			choice.VCPU, choice.Memory = pf.Host.VCPU, pf.Host.Memory
+		}
+		archs[arch] = pool.Policy{Floor: a.Floor, Max: a.Max, Choices: []pool.Choice{choice}}
 	}
 	scaled := slices.Clone(tiers)
 	for i := range scaled {

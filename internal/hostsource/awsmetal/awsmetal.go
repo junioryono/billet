@@ -42,11 +42,14 @@ type hosts interface {
 	Scope() string
 }
 
-// Shape is one metal type a pool may order, with what it is.
+// Shape is one type a pool may order, with what it is.
 type Shape struct {
 	Type  string
 	Arch  config.Arch
 	Image string
+	// Nested is a virtual type whose guests need nested virtualisation, which its
+	// launch asks EC2 for; never a .metal type.
+	Nested bool
 }
 
 // Source orders and releases AWS bare-metal instances in one subnet.
@@ -103,6 +106,12 @@ func newSource(h hosts, cfg Config) (*Source, error) {
 	for _, s := range shapes {
 		if s.Type == "" || s.Image == "" || s.Arch == "" {
 			return nil, fmt.Errorf("awsmetal: shape %+v needs a type, an architecture and an image", s)
+		}
+		// A .METAL TYPE HAS KVM WITHOUT ASKING, and a virtual one has none unless its
+		// launch asks: a shape saying otherwise would rent a host no guest can start on.
+		if s.Nested == config.MetalType(s.Type) {
+			return nil, fmt.Errorf("awsmetal: shape %s is nested %v, and a type is nested exactly when it is not "+
+				".metal", s.Type, s.Nested)
 		}
 		if _, dup := byType[s.Type]; dup {
 			return nil, fmt.Errorf("awsmetal: shape %s is declared twice", s.Type)
@@ -165,10 +174,11 @@ func (s *Source) Order(ctx context.Context, req hostsource.Request) (hostsource.
 			hostsource.ErrNotSent, s.location, req.Location)
 	}
 	rec, err := s.hosts.Launch(ctx, ec2.HostLaunch{
-		Order:        req.Order,
-		InstanceType: shape.Type,
-		Image:        shape.Image,
-		UserData:     req.Boot.Reveal(),
+		Order:                req.Order,
+		InstanceType:         shape.Type,
+		Image:                shape.Image,
+		NestedVirtualization: shape.Nested,
+		UserData:             req.Boot.Reveal(),
 	})
 	if err != nil {
 		return hostsource.Host{}, s.refusal(err)

@@ -67,6 +67,11 @@ type HostLaunch struct {
 	Order        string
 	InstanceType string
 	Image        string
+	// NestedVirtualization asks EC2 for nested virtualisation on a virtual type, the
+	// only way its guests get /dev/kvm: EC2 turns it on for an instance only when the
+	// launch says so (CpuOptions.NestedVirtualization). Never set for a .metal type,
+	// which has KVM without it.
+	NestedVirtualization bool
 	// UserData is the host's first boot, carrying its join token.
 	UserData []byte
 }
@@ -74,7 +79,8 @@ type HostLaunch struct {
 // A LAUNCH CARRIES THE JOIN TOKEN IN ITS USER DATA, so it redacts itself, on a value
 // receiver, wherever it is rendered.
 func (l HostLaunch) String() string {
-	return "ec2.HostLaunch{order=" + l.Order + " type=" + l.InstanceType + " image=" + l.Image + " user data redacted}"
+	return "ec2.HostLaunch{order=" + l.Order + " type=" + l.InstanceType + " image=" + l.Image +
+		" nested=" + strconv.FormatBool(l.NestedVirtualization) + " user data redacted}"
 }
 
 // GoString covers %#v.
@@ -130,6 +136,9 @@ func (h *Hosts) Launch(ctx context.Context, l HostLaunch) (HostRecord, error) {
 	// token, and a guest's packets leave through the host's NAT one hop further away.
 	params.Set("MetadataOptions.HttpTokens", "required")
 	params.Set("MetadataOptions.HttpPutResponseHopLimit", "1")
+	if l.NestedVirtualization {
+		params.Set("CpuOptions.NestedVirtualization", "enabled")
+	}
 	if p.cfg.InstanceProfile != "" {
 		params.Set("IamInstanceProfile.Name", p.cfg.InstanceProfile)
 	}
@@ -226,6 +235,29 @@ func (h *Hosts) Live(ctx context.Context) ([]HostRecord, error) {
 		if !h.isPoolHost(item) {
 			return nil, fmt.Errorf("%w: an instance listed as this deployment's pool host", ErrNotAPoolHost)
 		}
+		if rec := hostRecord(item); rec.State != "terminated" {
+			live = append(live, rec)
+		}
+	}
+
+	return live, nil
+}
+
+// NodeHosts lists the instances carrying this deployment's node-owner tag that EC2 has
+// not terminated: configured Firecracker nodes, no pool's, that attach the site's cache
+// volumes to themselves (NodeOwnerTagKey). Each is reported as EC2 describes it, with
+// no order; nothing billet does terminates one.
+func (h *Hosts) NodeHosts(ctx context.Context) ([]HostRecord, error) {
+	items, err := h.describe(ctx, url.Values{
+		"Filter.1.Name":    {"tag:" + NodeOwnerTagKey},
+		"Filter.1.Value.1": {h.p.owner},
+	})
+	if err != nil {
+		return nil, err
+	}
+
+	var live []HostRecord
+	for _, item := range items {
 		if rec := hostRecord(item); rec.State != "terminated" {
 			live = append(live, rec)
 		}
