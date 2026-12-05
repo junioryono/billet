@@ -52,6 +52,13 @@ var hostTypes = []HostType{
 	{Name: "c7g.metal", Arch: ArchARM64, VCPU: 64, Memory: 128 * GiB},
 	{Name: "m7gd.metal", Arch: ArchARM64, VCPU: 64, Memory: 256 * GiB},
 	{Name: "m8i.metal-48xl", Arch: ArchX64, VCPU: 192, Memory: 768 * GiB},
+
+	// NESTED, each from its probe (KVM, a guest booted, a snapshot taken and restored)
+	// and its host's share measured with a guest running: its single-OSD Ceph (the OSD
+	// held at 4 GiB), Ceph's managers, the node and the kernel's own, and the part of the
+	// type's memory the kernel never reports.
+	{Name: "m8id.xlarge", Arch: ArchX64, VCPU: 4, Memory: 16 * GiB, Nested: true, Probed: "2026-12-05",
+		ReserveVCPU: 1, ReserveMemory: 6 * GiB},
 }
 
 // KnownHostType is the measured type of that name, and whether there is one.

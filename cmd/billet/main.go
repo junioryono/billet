@@ -76,7 +76,7 @@ func commands(lc *cli.Lifecycle) []cli.Command {
 		{Name: "ws", Summary: "your own workspaces, from your own terminal: sign in to a control plane, then list, " +
 			"create, fork, suspend, resume, remove and attach to them",
 			Run: ws.Run},
-		{Name: "pool", Summary: "show the rented bare-metal hosts the pool ordered; close an uncertain order, release a held join or a host",
+		{Name: "pool", Summary: "show the rented hosts the pool ordered; close an uncertain order, release a held join or a host",
 			Run: fleetops.Pool},
 		{Name: "jobs", Summary: "show which GitHub job a lease, or every lease of a run, ran, how it lived and what it did to the host",
 			Run: fleetops.Jobs},

@@ -48,3 +48,47 @@ func TestTheCheckSaysWhatThisHostTypeWasMeasuredToHold(t *testing.T) {
 		}
 	}
 }
+
+// A FIRECRACKER NODE ON A PROBED NESTED TYPE OFFERS WHAT THE TYPE OFFERS, through the one
+// definition `billet node` and `billet check` share: the host type its DMI names, read
+// through readHostType, takes its measured share off what was detected. A docker node on
+// the same host, and a Firecracker node whose host is not EC2's, offer what they detect.
+func TestANodeOnAProbedTypeHoldsBackItsMeasuredShare(t *testing.T) {
+	vcpu, memory, err := config.DetectHostCapacity()
+	if err != nil {
+		t.Fatalf("detect: %v", err)
+	}
+	host, ok := config.ProbedNestedType("m8id.xlarge")
+	if !ok {
+		t.Fatal("m8id.xlarge is no probed type")
+	}
+	offerVCPU, offerMemory := host.Offers()
+
+	withHostType(t, hosttype.Answer{Kind: hosttype.EC2, Type: "m8id.xlarge"})
+	got, err := NodeContribution(&config.Config{Node: &config.NodeConfig{Provider: config.ProviderFirecracker}})
+	if err != nil {
+		t.Fatalf("contribution: %v", err)
+	}
+	if got.VCPU != min(vcpu, offerVCPU) || got.Memory != min(memory, offerMemory) || got.HostType != "m8id.xlarge" {
+		t.Fatalf("a Firecracker node on an m8id.xlarge offers %d vCPU and %s (held for %q); want %d and %s",
+			got.VCPU, got.Memory, got.HostType, min(vcpu, offerVCPU), min(memory, offerMemory))
+	}
+
+	docker, err := NodeContribution(&config.Config{Node: &config.NodeConfig{Provider: config.ProviderDocker}})
+	if err != nil || docker.VCPU != vcpu || docker.Memory != memory || docker.HostType != "" {
+		t.Fatalf("a docker node on the same host offers %+v (%v); want what it detected", docker, err)
+	}
+
+	withHostType(t, hosttype.Answer{Kind: hosttype.NotEC2})
+	plain, err := NodeContribution(&config.Config{Node: &config.NodeConfig{Provider: config.ProviderFirecracker}})
+	if err != nil || plain.VCPU != vcpu || plain.Memory != memory || plain.HostType != "" {
+		t.Fatalf("a Firecracker node off EC2 offers %+v (%v); want what it detected", plain, err)
+	}
+
+	withHostType(t, hosttype.Answer{Kind: hosttype.EC2, Type: "m8id.xlarge"})
+	line, warning := NodeHostTypeLine(&config.Config{Node: &config.NodeConfig{Provider: config.ProviderFirecracker}})
+	if warning || !strings.Contains(line, "m8id.xlarge, nested virtualisation, probed 2026-12-05") ||
+		!strings.Contains(line, "holds back 1 vCPU and 6GiB") {
+		t.Fatalf("the check says %q (warning %v) of a probed type", line, warning)
+	}
+}

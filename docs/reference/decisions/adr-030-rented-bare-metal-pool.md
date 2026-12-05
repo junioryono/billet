@@ -1,10 +1,10 @@
 # ADR-030: A pool of rented bare metal
 
-Accepted, 2026-11-05, except where a section says what it still owes. Issue #553.
+Accepted, 2026-11-05, except where a section says what it still owes. Issue #553. Amended 2026-12-05 (#1030): on AWS a pool host may be a nested-virtualisation type a dated probe proved, and demand orders the hosts its waiting work needs at once; see [the amendment](#amended-2026-12-05-nested-virtualisation-types-and-ordering-a-surge).
 
 ## Context
 
-A Firecracker node starts a job in seconds and serves every cache, and it needs KVM, so it needs bare metal. Per-job EC2 is the fallback when nothing else has room, and it is slower to start (47.6 to 58.7 s to the first step). An operator who wants capacity past the machines it owns can rent bare metal from two kinds of source:
+A Firecracker node starts a job in seconds and serves every cache, and it needs KVM, so it needs bare metal (or, since the amendment below, a nested-virtualisation type EC2 gives KVM to). Per-job EC2 is the fallback when nothing else has room, and it is slower to start (47.6 to 58.7 s to the first step). An operator who wants capacity past the machines it owns can rent bare metal from two kinds of source:
 
 - **A dedicated-server provider.** phoenixNAP's Bare Metal Cloud is the first one billet speaks to: it orders by API, and bills by the hour or by a reservation of one, twelve, twenty-four or thirty-six months.
 - **AWS bare-metal instances**, billed by the second. Four launches on 2026-11-05 reached their first script 21 to 47 s after the call.
@@ -111,3 +111,30 @@ A hosting provider locks a server that scans, mines or sends packets at a high r
 - **Ceph across the elastic hosts' own NVMe.** Shrinking to the floor would have to move every placement group off a host before releasing it, which turns a drain of minutes into one of hours and makes a host the source reclaims a data-loss event.
 - **A timer that removes idle hosts, or that turns not-found into gone.** Release is on proof, and gone is the source's affirmative answer.
 - **Admitting on a token, an identity document or an address.** Each can be copied or reassigned, and none names the key that enrolls.
+
+## Amended 2026-12-05: nested-virtualisation types, and ordering a surge
+
+Issue #1030. Since February 2026 EC2 gives a virtual instance KVM when its launch asks for nested virtualisation (`CpuOptions.NestedVirtualization=enabled`), on Intel types alone: C, M and R 7i and 8i and their `d` and `flex` variants, X8i, I7i and I7ie. Such a type costs a fraction of a metal host, starts like any instance, and comes in sizes down to a few vCPU. What was measured of it is in [the pool hosts record](../records/bare-metal-hosts.md).
+
+### A nested type is ordered only on a dated probe of that exact type
+
+- **A probe proves Firecracker runs there:** `/dev/kvm` opened, a guest booted, and a snapshot taken and restored, on that exact type, on a recorded day. `config.hostTypes` lists every probed type with its date and what its host was measured to hold for itself, and a test holds the list to the record's probe table both ways. `server.pool.aws_metal.shapes` accepts a `.metal` type as before, or a probed nested type; any other is refused with that reason. By exact type, never by family: a size nobody booted a guest on is one whose memory, attachments and host share are guesses.
+- **The launch asks for it.** A nested shape's launch carries `CpuOptions.NestedVirtualization=enabled`, and a metal shape's carries no CPU option; a source refuses a shape whose nesting contradicts its type. Launched without it, a virtual type has no `/dev/kvm` (measured, an `m8i.large`).
+- **arm64 stays metal**: EC2 offers nested virtualisation on no Graviton type.
+- **A configured node on a nested type is not refused.** Firecracker runs wherever `/dev/kvm` does, and an operator may run it on any type: a node reads its type from its own DMI (`internal/hosttype`), and `billet check` warns on a nested type no probe measured, naming the nearest probed size of its family when there is one. Only the pool, which rents hosts nobody has looked at, refuses one.
+
+### What a host holds for itself is measured, and one number for three readers
+
+A probed type carries what its host was measured to hold with a guest running (its kernel, its single-OSD Ceph, the node), and offers its guests its size less that. The same offer is init's ceiling on such a host (in place of the nominal headroom, which nothing measured), the node's own detection when its config sets no ceiling, and the pool's sizing, so a pool host registers what the pool counted it at. It is counted from the type's size, never taken off what the kernel reports, which already lacks part of it. ⟨the reserves measured, per type⟩
+
+### A surge is ordered at once
+
+Growth for demand was one host at a time while any placed host had not joined, because a host takes minutes to join and only then says how much it serves. A measured type says that before it is ordered, so where the first choice's offer is known, demand is a count: each short tier naming the architecture packs its unstarted jobs at its shape onto hosts of that offer, the counts are summed and rounded up, and a step orders that many beside the joined hosts, less those on their way, within the maximum. The rules that made one at a time safe still hold for each order: it is committed before it is sent, nothing more is ordered on an architecture while an order there is unknown, the next order is sent only once the last one's source answered with its host, and a refusal passes the choice over for `refusal_backoff`. A size never measured, or a short tier whose count is not in hand, grows the pool one host at a time as before. The floor is ordered in one step too. A choice whose offer cannot hold a Firecracker tier naming its architecture is refused in the config, since a host ordered for that tier's shortage would place nothing and be ordered again.
+
+- **On replay**, a burst of 24 four-vCPU jobs on a pool of up to six 16-vCPU hosts with a three-minute lead waited p50 4m24s, p90 4m28s and p99 4m28s, against 9m24s, 12m21s and 12m21s one host at a time (2026-12-05).
+- **The demand it is for**: the reference deployment, 2026-12-05: 60–85 jobs waiting for room overnight. A pool sized for that orders what the waiting work needs within its maximum, and releases each host by drain once it is idle past `idle_after`, only on proof.
+- **Failover to another site**, when a deployment's own site is down or draining, is not built: a tier's work does not move between sites' stores (#1533).
+
+### Choosing .metal or a probed nested type
+
+⟨overhead for a CI job, start time, smallest size, measured⟩

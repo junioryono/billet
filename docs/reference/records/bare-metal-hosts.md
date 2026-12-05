@@ -1,6 +1,6 @@
-# Bare-metal hosts
+# Pool hosts: bare metal and nested virtualisation
 
-What was measured of the two kinds of rented bare metal [ADR-030](../decisions/adr-030-rented-bare-metal-pool.md) builds a pool from, and when. Every AWS number is from `us-west-2`, every phoenixNAP number from its API on the day named, except the 2026-11-09 server, which was ordered in the portal and measured over SSH.
+What was measured of the hosts [ADR-030](../decisions/adr-030-rented-bare-metal-pool.md) builds a pool from, and when: two kinds of rented bare metal and, since 2026-12-05 (#1030), EC2's nested-virtualisation types. Every AWS number is from `us-west-2`, every phoenixNAP number from its API on the day named, except the 2026-11-09 server, which was ordered in the portal and measured over SSH.
 
 ## AWS bare-metal instances, 2026-11-05
 
@@ -205,6 +205,52 @@ ADR-030 puts a metal pool's caches on the site's ebs-s3 store: the Actions, Go a
 - **An S3 object read.** A 1 GiB object read with one stream by curl from the host took 20.5 to 22.3 s, 48 to 52 MB/s, three times. The host's default VPC had no S3 gateway endpoint, so the reads went through its internet gateway. On 2026-11-04, the EC2 cache probes' one stream through an endpoint took 11.3 to 20.8 s.
 - **Decommission.** `billet decommission --yes` was run from the node's config on another machine, with an operator's credentials in its environment and the deployment's id in the node's state directory. It purged what the run had published: 5 snapshots, 3 state objects and 173 cache objects. It listed no instances, since a metal node's host is its pool's. A sweep by the deployment's tags then found no volume, snapshot or object.
 - **Cost.** One `z1d.metal` for about 1 hour 20 minutes at $4.464 an hour on demand, about $6, and less than $1 of EBS and S3.
+
+## Nested-virtualisation types, probed on 2026-12-05
+
+**How.** In the development account's default VPC in us-west-2a, each host was launched from Ubuntu 24.04's own image (`ami-0da3a33bd2c1da51e`, kernel 7.0.0-1018-aws) with `--cpu-options NestedVirtualization=enabled`, IMDSv2 required at one hop, and the collection's pool-host prelude as its user data, comment-stripped as a pool renders it (14.6 KB), which converged the host role in prepare-only mode with a single-OSD Ceph. Each host then joined a control plane in the same VPC by `billet join` and a person's approval, as a configured node does; that control plane held no App key and took its installation tokens from a token broker on the shared test host (ADR-025), through SSH tunnels. Its tiers accepted `google-chrome` alone, so each node pulled the published guest image after it registered, completed it with Chrome in a microVM, and boot-verified it. Then, as root, billet's own real tests ran in their sandbox (`internal/realsandbox`): a launch and a destroy, a destroy that leaves nothing, and a capture and a restore through the real jailer.
+
+**What the hosts said.**
+- **With nested virtualisation asked for:** `/dev/kvm` (`crw-rw---- root:kvm 10,232`), `vmx` and `hypervisor` among every cpu's flags, and `kvm_intel`'s `nested` at `Y`.
+- **The same family without it** (an `m8i.large`): no `/dev/kvm`, and `hypervisor` without `vmx`.
+- **DMI:** `sys_vendor` `Amazon EC2` and `product_name` the instance type (`m8i.xlarge`, `m8id.xlarge`), which `internal/hosttype` reads.
+- **The CPU:** an Intel Xeon 6975P-C on every type.
+- **What `DescribeInstanceTypes` lists:** `nested-virtualization` among `ProcessorInfo.SupportedFeatures` on every nested size, and `MaximumEbsAttachments` 32 ("dedicated") on each, 64 on `m8i.metal-48xl` and `m8id.metal-48xl`.
+- **Instance store:** each `m8id` size has one disk (237, 474 and 950 GB for the xlarge, 2xlarge and 4xlarge), and `m8id.metal-48xl` has three of 3.8 TB.
+
+**The `m8id.xlarge`.**
+- **From launch to a prepared host: 19 minutes.** That is the role's converge, then a pull that fetches and decompresses the whole guest image for its kernel.
+- **Joined and registered** at wire version 86.
+- **The OSD on the EBS volume.** The prelude's disk scan took the 150 GB EBS volume as the OSD, because the kernel listed it before the instance store, so each 80 GiB import into Ceph wrote at about 50 MB/s, gp3's pace.
+- **The first guest a nested host booted** was the completion's microVM: 4 vCPU and 8 GiB, launched in 3.29 s (its root's clone 132 ms, its filesystem's growth 2.65 s, its boot 167 ms), with Chrome installed and the guest gone 1 min 44 s later.
+- **The completed generation was boot-verified at 08:14:50.**
+- **The probe:**
+  - a 2 vCPU, 1 GiB launch took 2.25 s and its destroy left nothing;
+  - a 1 vCPU, 512 MiB one took 1.25 s;
+  - a golden of 2 vCPU and 1 GiB, launched in 163 ms, was captured and published in 25.7 s, and a second lease was restored from it in 3.40 s (its boot 3.26 s).
+
+**What its host held, with a 2 vCPU, 8 GiB CI guest running** (its VMM 1.74 GB resident).
+- **The kernel** reported 15.33 GiB of the type's 16.
+- **The host's own processes and the kernel used about 4.2 GB:**
+  - Ceph's OSD 3.32 GB, under an `osd_memory_target` of 4 GiB;
+  - its two managers 1.08 GB;
+  - its monitor, Docker, journald, snapd, the registry mirror and billet's node about 0.33 GB;
+  - slab 0.35 GB.
+- **Over 30 s of the job:**
+  - the VMM used 143% of a cpu (its two vCPUs);
+  - Ceph's OSD 17%;
+  - kernel workers about 5%;
+  - steal 0.
+- **The reserve: 1 vCPU and 6 GiB.** That is the 4.2 GB, the OSD's growth to its target, and the 0.67 GiB the kernel never reports, rounded up.
+- **What it offers: 3 vCPU and 10 GiB**, one 2 vCPU, 8 GiB guest. init's nominal headroom (2 vCPU, 4 GiB) generated 2 vCPU and 11 GiB, a gigabyte more than a host with its own OSD can give.
+
+## Nested-virtualisation types a probe proved
+
+Each row is a type the pool may order and a node's detection holds back for, by its exact name (`config.hostTypes`, which `TestEveryProbedTypeIsRecorded` holds to this table both ways), with the day its probe proved Firecracker runs there: `/dev/kvm` opened, a guest booted, and a snapshot taken and restored, through billet's own real tests in their sandbox (`TestRealFirecrackerLaunchAndDestroy`, `TestRealFirecrackerDestroyLeavesNothing`, `TestRealFirecrackerRestoresACapturedMicroVM`), and what its host was measured to hold for itself with a guest running. How each was measured is in the sections after it.
+
+| Type | Probed | vCPU, memory | Its host holds | It offers | A 2 vCPU, 1 GiB launch | A 1 GiB guest captured, then restored |
+|---|---|---|---|---|---|---|
+| `m8id.xlarge` | 2026-12-05 | 4, 16 GiB | 1 vCPU, 6 GiB | 3 vCPU, 10 GiB | 2.25 s | 25.7 s, then 3.40 s |
 
 ## Still to measure
 

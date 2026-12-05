@@ -338,6 +338,12 @@ func TestAHostTypesReserveThatLeavesNothingIsRefused(t *testing.T) {
 	if err == nil || !strings.Contains(err.Error(), "m8i.large") {
 		t.Fatalf("offered = %v, want a refusal naming the type", err)
 	}
+	// MEMORY ALONE LEFT AT NOTHING is refused too, though a vCPU is left.
+	memoryOnly := host
+	memoryOnly.ReserveVCPU, memoryOnly.ReserveMemory = 1, 8*GiB
+	if err := node.ContributionOn(2, 8*GiB, memoryOnly).Offered(); err == nil {
+		t.Fatal("a host whose share leaves its guests no memory is offered")
+	}
 	roomy := HostType{Name: "m8i.xlarge", VCPU: 4, Memory: 16 * GiB, Nested: true, Probed: "2026-12-05",
 		ReserveVCPU: 1, ReserveMemory: 5 * GiB}
 	if err := node.ContributionOn(4, 16*GiB, roomy).Offered(); err != nil {

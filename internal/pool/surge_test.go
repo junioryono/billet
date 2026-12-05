@@ -97,6 +97,15 @@ func TestAnUnsizedShortageGrowsOneHostAtATime(t *testing.T) {
 			t.Errorf("%s: ordered %d hosts over two steps, want 1", name, got)
 		}
 	}
+	// ONE TIER UNCOUNTED BESIDE ONE COUNTED says nothing of the whole: what the counted
+	// one needs is not what the architecture needs, so the pool grows one at a time.
+	r := newRig(t, Policy{Max: 20, Choices: []Choice{sizedChoice()}}, shapedTier("counted"), shapedTier("uncounted"))
+	r.reportShort("counted", jobs(40))
+	r.reportShort("uncounted", nil)
+	step(t, r)
+	if got := len(r.first.requests()); got != 1 {
+		t.Errorf("a counted tier beside an uncounted one: ordered %d hosts, want 1", got)
+	}
 }
 
 // AN ANSWER NOT KNOWN STOPS THE SURGE: the next order is not sent, and nothing more is

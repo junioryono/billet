@@ -346,3 +346,39 @@ func TestHostOnlyIsHostsAndNothingElse(t *testing.T) {
 		}
 	}
 }
+
+// A HOST OF THE DEPLOYMENT'S OWN DRAINING ALONE IS A SHORTAGE THE POOL GROWS FOR
+// (#1030): its process refuses new work while it finishes what it holds, so a tier it
+// served has no live host that can place it, and only hosts are to blame. The same tier
+// behind a deployment-wide seal is not, because more hosts would not buy it.
+func TestAnOwnHostDrainingAloneIsAHostShortage(t *testing.T) {
+	a := newBareAllocator(t, Limits{MaxVCPU: 64, MaxMemory: 128 * config.GiB},
+		[]config.Tier{tier("work", 4, 8*config.GiB)})
+	_, epoch := mustRegister(t, a, NodeRegistration{
+		Name: "own-host", Provider: config.ProviderFirecracker, VCPU: 64, Memory: 128 * config.GiB,
+		Incarnation: "process-1",
+	})
+
+	if got := whyNoRoom(t, a, "work"); got.Binds() {
+		t.Fatalf("a live host reports %+v before its drain", got)
+	}
+
+	if err := a.NodeDraining(t.Context(), "own-host", epoch, "process-1"); err != nil {
+		t.Fatalf("NodeDraining: %v", err)
+	}
+
+	got := whyNoRoom(t, a, "work")
+	if !got.NoHost || !got.HostOnly() {
+		t.Fatalf("the deployment's only host draining reports %+v, want no host and hosts alone to blame", got)
+	}
+
+	if _, err := a.db.Seal(t.Context(), state.SealRequest{
+		Provenance: state.ProvenanceOperator, Reason: "maintenance", Actor: "ops@example.com",
+	}); err != nil {
+		t.Fatalf("Seal: %v", err)
+	}
+
+	if got := whyNoRoom(t, a, "work"); got.HostOnly() {
+		t.Fatalf("a sealed deployment reports %+v as hosts alone to blame", got)
+	}
+}
