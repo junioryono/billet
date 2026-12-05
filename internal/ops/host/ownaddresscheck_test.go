@@ -56,7 +56,7 @@ func TestTheCheckCountsAndNeverNamesANodesOwnAddress(t *testing.T) {
 		{"one held, a new answer", stagedOwn{recorded: two[:1], answer: netip.MustParseAddr("203.0.113.99")}, false, false,
 			[]string{"1 in the node's record", "its record does not hold; the node adds it when its own probe answers it"}, true, false},
 		{"none learned", stagedOwn{askErr: egress.ErrOwnAddressUnknown}, false, false,
-			[]string{"NONE RECORDED", "starts no workspace whose egress is full", "its probe did not answer"}, true, false},
+			[]string{"NONE RECORDED", "starts no workspace, at any level, and no browser session", "its probe did not answer"}, true, false},
 		{"an unreadable record", stagedOwn{readErr: errors.New("the record is not one this billet writes"),
 			answer: netip.MustParseAddr("203.0.113.7")}, false, false,
 			[]string{"COULD NOT TELL", "not one this billet writes", "whether the record holds it could not be told"},

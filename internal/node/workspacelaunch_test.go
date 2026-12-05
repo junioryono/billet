@@ -7,6 +7,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -1109,6 +1110,140 @@ func TestAFirstResumeSaysWhatBecameOfItsTokenAndSet(t *testing.T) {
 			res.Workspace.SecretsNotReceived != c.notReceived {
 			t.Errorf("a first resume whose instance says %+v answered %+v (%s) after %d resumes", c,
 				res.Workspace, res.Error, host.resumed)
+		}
+	}
+}
+
+// learningHost is a launchingHost on a node that learns its own address; learned says it has
+// learned one.
+type learningHost struct {
+	*launchingHost
+
+	learned bool
+}
+
+func (h learningHost) OwnAddress() (bool, bool) { return true, h.learned }
+
+// A NODE STILL LEARNING ITS OWN ADDRESS STARTS NO WORKSPACE, AND SAYS IT WAS NOT ATTEMPTED (#1511):
+// its egress would refuse it, and an answer of nothing started alone would end the workspace's
+// create; once it has learned one the same start goes ahead.
+func TestANodeStillLearningItsOwnAddressAttemptsNoWorkspace(t *testing.T) {
+	t.Parallel()
+
+	for _, learned := range []bool{false, true} {
+		host := &launchingHost{fakeProvider: &fakeProvider{kind: config.ProviderFirecracker,
+			live: map[string]*provider.Instance{}}}
+		a, node := newAllocatorWithHost(t)
+		r := New(workspaceLedger{Allocator: a}, node, &fakeJIT{setID: 7}, learningHost{host, learned}, nil)
+
+		res := r.WorkspaceCommand(t.Context(), nodeapi.CommandWorkspaceLaunch, aLaunch(), false)
+
+		switch {
+		case !learned && (res.OK || res.Workspace == nil || !res.Workspace.NotAttempted ||
+			!res.Workspace.NothingStarted || !strings.Contains(res.Error, "has learned none yet") ||
+			len(host.specs()) != 0):
+			t.Errorf("a node still learning its address answered %+v (%s) after %d launches", res.Workspace,
+				res.Error, len(host.specs()))
+		case learned && len(host.specs()) != 1:
+			t.Errorf("a node that has learned its address launched %d VMMs (%s), want one", len(host.specs()),
+				res.Error)
+		}
+	}
+}
+
+// A NODE STILL LEARNING ITS OWN ADDRESS RESTORES NO STOPPED INSTANCE AND SAYS NOTHING OF IT
+// (#1511): the provider would restore it and its egress refuse it, and only could-not-tell is
+// true of an instance that is there, so it is asked again.
+func TestANodeStillLearningItsOwnAddressRestoresNoStoppedInstance(t *testing.T) {
+	t.Parallel()
+
+	cmd := aLaunch()
+	name := provider.InstanceName(cmd.Compute)
+	host := &launchingHost{fakeProvider: &fakeProvider{kind: config.ProviderFirecracker,
+		live: map[string]*provider.Instance{name: {ID: name, Name: name}}}, tearsDown: true}
+	a, node := newAllocatorWithHost(t)
+	r := New(workspaceLedger{Allocator: a}, node, &fakeJIT{setID: 7}, learningHost{host, false}, nil)
+
+	res := r.WorkspaceCommand(t.Context(), nodeapi.CommandWorkspaceLaunch, cmd, false)
+	if res.OK || res.Workspace == nil || res.Workspace.NotAttempted || res.Workspace.NothingStarted ||
+		res.Workspace.Stopped || !strings.Contains(res.Error, "has learned none yet") || len(host.specs()) != 0 {
+		t.Errorf("a stopped instance on a node still learning its address answered %+v (%s) after %d launches",
+			res.Workspace, res.Error, len(host.specs()))
+	}
+
+	// ONCE ONE IS LEARNED, the provider is asked to reconcile it.
+	learned := New(workspaceLedger{Allocator: a}, node, &fakeJIT{setID: 7}, learningHost{host, true}, nil)
+	learned.WorkspaceCommand(t.Context(), nodeapi.CommandWorkspaceLaunch, cmd, false)
+
+	if len(host.specs()) != 1 {
+		t.Errorf("a node that has learned its address asked the provider %d times, want once", len(host.specs()))
+	}
+}
+
+// refreshingHost is a launchingHost on a node that learns its own address, whose launch ends the
+// instance it found and fails restoring it afresh, as the firecracker provider does with a fork
+// never released when its egress refuses the new restore; learned is whether it holds one, and
+// learns has it learn one during the launch.
+type refreshingHost struct {
+	*launchingHost
+
+	learned *atomic.Bool
+	learns  bool
+}
+
+func (h refreshingHost) OwnAddress() (bool, bool) { return true, h.learned.Load() }
+
+func (h refreshingHost) LaunchWorkspace(ctx context.Context, spec provider.Spec, snapshot string,
+	golden provider.SnapshotEvidence,
+) (*provider.Instance, error) {
+	h.mu.Lock()
+	delete(h.live, spec.Name)
+	h.mu.Unlock()
+
+	if h.learns {
+		h.learned.Store(true)
+	}
+
+	if _, err := h.launchingHost.LaunchWorkspace(ctx, spec, snapshot, golden); err != nil {
+		return nil, err
+	}
+
+	return nil, fmt.Errorf("restore %s afresh: %w", spec.Name, errors.New("egress refused"))
+}
+
+// A START A NODE STILL LEARNING ITS OWN ADDRESS FAILED, ITS INSTANCE GONE, SAYS NOTHING OF WHAT
+// STARTED (#1511): the backend ended a fork an earlier process left and its egress refused the
+// restore afresh, which is asked again, never taken as final, nor stopped where its checkout may
+// hold a guest's writes. What decides is what the node said BEFORE the backend was asked: one
+// that learns its address while the restore unwinds says nothing either, and one that had
+// learned it says what the failure proves.
+func TestAFailedStartOnANodeStillLearningSaysNothingStartedOfNothing(t *testing.T) {
+	t.Parallel()
+
+	for name, c := range map[string]struct {
+		before, during, held bool
+	}{
+		"still learning":              {false, false, false},
+		"still learning, data held":   {false, false, true},
+		"learns meanwhile":            {false, true, false},
+		"learns meanwhile, data held": {false, true, true},
+		"had learned":                 {true, true, false},
+		"had learned, data held":      {true, true, true},
+	} {
+		cmd := aLaunch()
+		instance := provider.InstanceName(cmd.Compute)
+		host := &launchingHost{fakeProvider: &fakeProvider{kind: config.ProviderFirecracker,
+			live: map[string]*provider.Instance{instance: {ID: instance, Name: instance, Running: true}}}, held: c.held}
+		a, node := newAllocatorWithHost(t)
+
+		refreshing := refreshingHost{launchingHost: host, learned: &atomic.Bool{}, learns: c.during}
+		refreshing.learned.Store(c.before)
+		r := New(workspaceLedger{Allocator: a}, node, &fakeJIT{setID: 7}, refreshing, nil)
+
+		res := r.WorkspaceCommand(t.Context(), nodeapi.CommandWorkspaceLaunch, cmd, false)
+		if res.OK || res.Workspace == nil || res.Workspace.NotAttempted ||
+			res.Workspace.NothingStarted != (c.before && !c.held) || res.Workspace.Stopped != (c.before && c.held) {
+			t.Errorf("%s: answered %+v (%s)", name, res.Workspace, res.Error)
 		}
 	}
 }
