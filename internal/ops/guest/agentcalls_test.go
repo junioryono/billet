@@ -108,6 +108,18 @@ func TestAnOwnersStartUsesItsCheckedPieces(t *testing.T) {
 			admitted)
 	}
 
+	// A RESTART'S SESSION IS ENDED AS THE ACCOUNT, AND NOTHING STARTS UNTIL ITS AGENT'S END IS
+	// RECORDED: two agents are never on one conversation. A behavioural test needs root, to run tmux
+	// as another account.
+	session := bodyOf(t, "agentowner.go", "func endSession(")
+
+	kill, await := strings.Index(session, `"kill-server"`), strings.Index(session,
+		"awaitAgentExit(ctx, c.state, attempt, agentStopWait); err != nil {")
+	if kill < 0 || await < 0 || kill > await || !strings.Contains(session, "account.credential()") ||
+		!strings.Contains(session, "return fmt.Errorf(\"the agent its owner restarts was not proved ended") {
+		t.Errorf("endSession does not end the session as the account and then wait for its agent's end:\n%s", session)
+	}
+
 	serve := bodyOf(t, "checkout.go", "func checkoutServe(")
 	if !strings.Contains(serve, "starter := newAgentOwner(*systemctl, *agentUnit, env.Stderr)") ||
 		!strings.Contains(serve, "Starter: starter,") {

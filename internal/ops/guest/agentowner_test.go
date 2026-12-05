@@ -510,6 +510,18 @@ func TestAnOwnersAttemptIsNamedBeforeItIsRecorded(t *testing.T) {
 		if got := ownersAttempt(lineage, a.id, sc.rootOnly); got != owner {
 			t.Errorf("an attempt begun by an owner %t is named the owner's: %t", owner, got)
 		}
+
+		// AN ATTEMPT BEGUN AFTER IT, BY HAND OR THE SUPERVISOR, IS NOT THE OWNER'S: the lineage names
+		// the owner's attempt alone.
+		later, err := beginAttempt(t.Context(), agentStartConfig{state: sc.state, attempt: sc.attempt,
+			conversation: conversation, lineage: lineage}, io.Discard)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		if ownersAttempt(lineage, later.id, sc.rootOnly) {
+			t.Errorf("an attempt begun after an owner's (owner %t) is named the owner's", owner)
+		}
 	}
 
 	// NAMED BEFORE IT IS RECORDED: a lineage that cannot be written is said, and the attempt is
