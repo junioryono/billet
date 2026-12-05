@@ -39,6 +39,7 @@ type Application struct {
 	RemovedAt             string
 	RemovedBy             string
 	EmbedOrigins          string
+	EventSeq              int64
 }
 
 type ApplicationEvent struct {
@@ -49,6 +50,32 @@ type ApplicationEvent struct {
 	KeyID         string
 	Actor         string
 	Detail        string
+}
+
+type ApplicationWebhook struct {
+	ApplicationID     string
+	Version           int64
+	DataKeyID         string
+	SealedUrl         string
+	SealedSecret      string
+	SealedPriorSecret string
+	PriorUntil        string
+	CreatedAt         string
+	CreatedBy         string
+	ChangedAt         string
+	ChangedBy         string
+}
+
+type ApplicationWebhookDelivery struct {
+	EventID       string
+	ApplicationID string
+	EventType     string
+	State         string
+	Attempts      int64
+	NextAt        string
+	LastError     string
+	CreatedAt     string
+	SettledAt     string
 }
 
 type BrowserContext struct {
@@ -473,6 +500,7 @@ type Workspace struct {
 	ConversationHome    string
 	ResumeHome          string
 	HomeUnsettled       string
+	HomePersistRefusal  string
 }
 
 type WorkspaceCompute struct {

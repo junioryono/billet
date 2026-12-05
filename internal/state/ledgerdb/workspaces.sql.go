@@ -633,7 +633,8 @@ SELECT id, owner, organisation, repository, name, golden_id, volume, volume_hold
        branch, recovery, last_activity_at, idle_warned_at, created_by, created_at,
        updated_at, destroyed_at, owner_id, organisation_id, repository_id, network, token_refusal,
        secrets_refusal, request_guarded, removal_refusal, ref, clone_state, clone_refusal,
-       conversation, conversation_resumed, checkout_branch, conversation_home, resume_home, home_unsettled
+       conversation, conversation_resumed, checkout_branch, conversation_home, resume_home, home_unsettled,
+       home_persist_refusal
   FROM workspaces
  WHERE state NOT IN ('destroyed', 'failed')
  ORDER BY created_at, id
@@ -692,6 +693,7 @@ func (q *Queries) ListOpenWorkspaces(ctx context.Context) ([]Workspace, error) {
 			&i.ConversationHome,
 			&i.ResumeHome,
 			&i.HomeUnsettled,
+			&i.HomePersistRefusal,
 		); err != nil {
 			return nil, err
 		}
@@ -991,7 +993,8 @@ SELECT id, owner, organisation, repository, name, golden_id, volume, volume_hold
        branch, recovery, last_activity_at, idle_warned_at, created_by, created_at,
        updated_at, destroyed_at, owner_id, organisation_id, repository_id, network, token_refusal,
        secrets_refusal, request_guarded, removal_refusal, ref, clone_state, clone_refusal,
-       conversation, conversation_resumed, checkout_branch, conversation_home, resume_home, home_unsettled
+       conversation, conversation_resumed, checkout_branch, conversation_home, resume_home, home_unsettled,
+       home_persist_refusal
   FROM workspaces
  WHERE (CAST($1 AS BIGINT) = 1 OR state NOT IN ('destroyed', 'failed'))
  ORDER BY created_at DESC, id
@@ -1056,6 +1059,7 @@ func (q *Queries) ListWorkspaces(ctx context.Context, arg ListWorkspacesParams) 
 			&i.ConversationHome,
 			&i.ResumeHome,
 			&i.HomeUnsettled,
+			&i.HomePersistRefusal,
 		); err != nil {
 			return nil, err
 		}
@@ -1076,7 +1080,8 @@ SELECT id, owner, organisation, repository, name, golden_id, volume, volume_hold
        branch, recovery, last_activity_at, idle_warned_at, created_by, created_at,
        updated_at, destroyed_at, owner_id, organisation_id, repository_id, network, token_refusal,
        secrets_refusal, request_guarded, removal_refusal, ref, clone_state, clone_refusal,
-       conversation, conversation_resumed, checkout_branch, conversation_home, resume_home, home_unsettled
+       conversation, conversation_resumed, checkout_branch, conversation_home, resume_home, home_unsettled,
+       home_persist_refusal
   FROM workspaces
  WHERE owner_id = $1 AND owner_id > 0 AND conversation = $2 AND conversation <> ''
    AND (CAST($3 AS BIGINT) = 0 OR conversation_home <> '')
@@ -1145,6 +1150,7 @@ func (q *Queries) ListWorkspacesOfConversation(ctx context.Context, arg ListWork
 			&i.ConversationHome,
 			&i.ResumeHome,
 			&i.HomeUnsettled,
+			&i.HomePersistRefusal,
 		); err != nil {
 			return nil, err
 		}
@@ -1165,7 +1171,8 @@ SELECT id, owner, organisation, repository, name, golden_id, volume, volume_hold
        branch, recovery, last_activity_at, idle_warned_at, created_by, created_at,
        updated_at, destroyed_at, owner_id, organisation_id, repository_id, network, token_refusal,
        secrets_refusal, request_guarded, removal_refusal, ref, clone_state, clone_refusal,
-       conversation, conversation_resumed, checkout_branch, conversation_home, resume_home, home_unsettled
+       conversation, conversation_resumed, checkout_branch, conversation_home, resume_home, home_unsettled,
+       home_persist_refusal
   FROM workspaces
  WHERE owner_id = $1 AND owner_id > 0
    AND (CAST($2 AS BIGINT) = 1 OR state NOT IN ('destroyed', 'failed'))
@@ -1233,6 +1240,7 @@ func (q *Queries) ListWorkspacesOfOwner(ctx context.Context, arg ListWorkspacesO
 			&i.ConversationHome,
 			&i.ResumeHome,
 			&i.HomeUnsettled,
+			&i.HomePersistRefusal,
 		); err != nil {
 			return nil, err
 		}
@@ -1311,7 +1319,8 @@ SELECT id, owner, organisation, repository, name, golden_id, volume, volume_hold
        branch, recovery, last_activity_at, idle_warned_at, created_by, created_at,
        updated_at, destroyed_at, owner_id, organisation_id, repository_id, network, token_refusal,
        secrets_refusal, request_guarded, removal_refusal, ref, clone_state, clone_refusal,
-       conversation, conversation_resumed, checkout_branch, conversation_home, resume_home, home_unsettled
+       conversation, conversation_resumed, checkout_branch, conversation_home, resume_home, home_unsettled,
+       home_persist_refusal
   FROM workspaces WHERE id = $1
 `
 
@@ -1360,6 +1369,7 @@ func (q *Queries) ReadWorkspace(ctx context.Context, id string) (Workspace, erro
 		&i.ConversationHome,
 		&i.ResumeHome,
 		&i.HomeUnsettled,
+		&i.HomePersistRefusal,
 	)
 	return i, err
 }
@@ -1727,6 +1737,27 @@ func (q *Queries) SetWorkspaceGenerationState(ctx context.Context, arg SetWorksp
 		arg.ID,
 		arg.FromState,
 	)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected()
+}
+
+const setWorkspaceHomePersistRefusal = `-- name: SetWorkspaceHomePersistRefusal :execrows
+UPDATE workspaces SET home_persist_refusal = $1
+ WHERE id = $2 AND home_persist_refusal <> $1
+`
+
+type SetWorkspaceHomePersistRefusalParams struct {
+	HomePersistRefusal string
+	ID                 string
+}
+
+// Why a workspace's home persists none of its directories (#1339), a closed reason code,
+// or empty, no refusal recorded, never a link. An observation, as the secrets' refusal is:
+// it moves no epoch, and it is written only when it changes.
+func (q *Queries) SetWorkspaceHomePersistRefusal(ctx context.Context, arg SetWorkspaceHomePersistRefusalParams) (int64, error) {
+	result, err := q.db.ExecContext(ctx, setWorkspaceHomePersistRefusal, arg.HomePersistRefusal, arg.ID)
 	if err != nil {
 		return 0, err
 	}

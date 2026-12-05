@@ -930,8 +930,9 @@ func TestEveryAnswerFieldIsPlacedForAGrantee(t *testing.T) {
 		"Agent": true}
 	hidden := map[string]bool{"RequestedBy": true, "ForkedFrom": true, "TokenRefusal": true,
 		"SecretsRefusal": true, "RemovalRefusal": true, "CloneRefusal": true, "Conversation": true,
-		"ConversationResumed": true, "ConversationInHome": true, "HomeUnsettled": true, "Recovery": true,
-		"Shares": true}
+		"ConversationResumed": true, "ConversationInHome": true, "HomeUnsettled": true, "HomePersistRefusal": true,
+		"Recovery": true,
+		"Shares":   true}
 
 	var full api.WorkspaceResponse
 	v := reflect.ValueOf(&full).Elem()

@@ -2029,6 +2029,27 @@ func (a *Allocator) SetWorkspaceSecretsRefusal(ctx context.Context, id string, w
 	})
 }
 
+// SetWorkspaceHomePersistRefusal records why a workspace's home persists none of its
+// directories (#1339), or clears it with the zero refusal, which records no refusal and
+// never a link: an observation, as the secrets' refusal is, which moves no epoch and writes
+// nothing the ledger already holds. A reason outside the closed set is refused.
+func (a *Allocator) SetWorkspaceHomePersistRefusal(ctx context.Context, id string,
+	why workspace.HomePersistRefusal,
+) error {
+	if why != "" && !why.Valid() {
+		return errors.New("alloc: a workspace's home persist refusal is one of its closed reasons, and this is none")
+	}
+
+	return a.db.Tx(ctx, func(tx *sql.Tx) error {
+		if _, err := state.WriteQueries(tx).SetWorkspaceHomePersistRefusal(ctx,
+			ledgerdb.SetWorkspaceHomePersistRefusalParams{ID: id, HomePersistRefusal: string(why)}); err != nil {
+			return fmt.Errorf("alloc: record why workspace %s's home persists none of its directories: %w", id, err)
+		}
+
+		return nil
+	})
+}
+
 // SetWorkspaceClone records what became of a workspace's clone (#1150), over a clone
 // still pending and only when it changes: an observation, as a refusal is, which moves no
 // epoch. A state that is not an outcome, or a refusal whose reason is outside the closed
@@ -2494,7 +2515,8 @@ func workspaceFrom(r ledgerdb.Workspace) workspace.Workspace {
 		CloneRefusal: workspace.CloneRefusal(r.CloneRefusal),
 		Conversation: r.Conversation, ConversationResumed: r.ConversationResumed == 1,
 		CheckoutBranch: r.CheckoutBranch, ConversationHome: r.ConversationHome, ResumeHome: r.ResumeHome,
-		HomeUnsettled: r.HomeUnsettled,
+		HomeUnsettled:      r.HomeUnsettled,
+		HomePersistRefusal: workspace.HomePersistRefusal(r.HomePersistRefusal),
 	}
 }
 

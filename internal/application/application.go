@@ -188,4 +188,11 @@ const (
 	EventKeyRevoked    = "key_revoked"
 	// EventEmbedOrigins is its embed origins set (#1026), by its operator or itself.
 	EventEmbedOrigins = "embed_origins"
+	// EventWebhookSet, EventWebhookSecretRotated, EventWebhookRemoved and
+	// EventWebhookTested are its operator setting, rotating the secret of, removing and
+	// testing its webhook (#1028). Never the webhook's address or a secret.
+	EventWebhookSet           = "webhook_set"
+	EventWebhookSecretRotated = "webhook_secret_rotated"
+	EventWebhookRemoved       = "webhook_removed"
+	EventWebhookTested        = "webhook_tested"
 )

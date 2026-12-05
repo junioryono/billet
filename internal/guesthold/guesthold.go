@@ -126,8 +126,20 @@ const ClockTolerance = time.Second
 // its agent's copy of a fork's view (ForksCheckout); 6, that receiver holding the
 // workspace's repository token, and git's helper reading it there (ReceivesToken); 7, its
 // start asking its coding agent a scheduled run's prompt (TakesAgentTask); 8, its barrier
-// carrying an application's warm stack across a fork (CarriesWarmStack).
-const BarrierRevision = 8
+// carrying an application's warm stack across a fork (CarriesWarmStack); 9, its start
+// linking the directories its owner's home persists (PersistsHomeDirs).
+const BarrierRevision = 9
+
+// PersistRevision is the first revision whose start links each directory its owner's home
+// persists from the workspace account's ~ into the home (`billet guest home persist`,
+// #1339), reading the list from its metadata (home-persist). A golden captured before reads
+// no such key, so its workspace keeps every such directory on its own disk: started all the
+// same, and said.
+const PersistRevision = 9
+
+// PersistsHomeDirs reports whether a fork whose barrier ran revision links its home's
+// persisted directories.
+func PersistsHomeDirs(revision int) bool { return revision >= PersistRevision }
 
 // WarmStackRevision is the first revision whose barrier carries an application's golden's
 // warm stack across a fork (#518): its containers kept, each restarted through dockerd

@@ -127,8 +127,8 @@ func Generate(d Document) ([]byte, error) {
 			switch p.Format {
 			case "date-time":
 				schema["format"] = "date-time"
-			case "int32":
-				schema = map[string]any{"type": "integer", "format": "int32"}
+			case "int32", "int64":
+				schema = map[string]any{"type": "integer", "format": p.Format}
 			}
 			params = append(params, map[string]any{"name": p.Name, "in": "query", "required": p.Required,
 				"description": p.Description, "schema": schema})

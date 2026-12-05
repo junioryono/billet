@@ -15,6 +15,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"slices"
 	"sync"
 	"time"
 )
@@ -372,8 +373,27 @@ func (s Sender) LogValue() slog.Value { return slog.StringValue(s.String()) }
 // so scrubbing a query is not enough; and a response body is the destination's to
 // write, so only its status is kept.
 func (s Sender) Send(ctx context.Context, body []byte) error {
+	return s.SendWith(ctx, body, nil)
+}
+
+// ownHeaders are the fields Send writes itself, which a caller's headers never replace.
+var ownHeaders = []string{"Content-Type", "User-Agent", "Host", "Content-Length", "Transfer-Encoding"}
+
+// SendWith is Send with header's fields beside the sender's own: an application's webhook
+// is sent its signature this way (#1028). A field the sender writes itself is refused,
+// permanently, never replaced, and nothing of header is quoted in any error.
+func (s Sender) SendWith(ctx context.Context, body []byte, header http.Header) error {
 	if s.reason != "" {
 		return fmt.Errorf("%w: %s", ErrPermanent, s.reason)
+	}
+
+	for name := range header {
+		for _, own := range ownHeaders {
+			if http.CanonicalHeaderKey(name) == own {
+				return fmt.Errorf("%w: the request could not be built: a caller set a field the sender writes",
+					ErrPermanent)
+			}
+		}
 	}
 
 	ctx, cancel := context.WithTimeout(ctx, s.timeout)
@@ -382,6 +402,10 @@ func (s Sender) Send(ctx context.Context, body []byte) error {
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, string(s.url), bytes.NewReader(body))
 	if err != nil {
 		return fmt.Errorf("%w: the request could not be built", ErrPermanent)
+	}
+
+	for name, values := range header {
+		req.Header[http.CanonicalHeaderKey(name)] = slices.Clone(values)
 	}
 
 	req.Header.Set("Content-Type", "application/json")
