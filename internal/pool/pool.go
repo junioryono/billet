@@ -12,9 +12,10 @@
 // NOTHING IS ORDERED ON AN ARCHITECTURE WHILE ANY ORDER THERE IS UNKNOWN (being
 // ordered, or uncertain): it may hold a host the floor or the demand already counts.
 // Growth for demand orders as many hosts as the waiting work needs where a choice's
-// size is measured, less those on their way and those joined too recently for the
-// demand read to have seen them (#1030); otherwise it is one host at a time while any
-// is on its way, because a host takes minutes to join. The floor is kept otherwise.
+// size is measured, less what the hosts on their way and those joined too recently for
+// the demand read to have seen them will take (#1030); otherwise it is one host at a
+// time, for each choice's part of the work, while one is coming for it, because a host
+// takes minutes to join. The floor is kept otherwise.
 //
 // A HOST JOINS FROM ITS ORDER (ADR-030): every send mints a token bound to the order,
 // the admission links the order to the node that joined from it, and an order whose
@@ -24,10 +25,9 @@
 // THE POOL SHRINKS ONLY BY DRAIN. With server.pool.idle_after set, a step asks for the
 // release of one joined host per architecture that has held nothing for that long, when
 // the architecture is above its floor, nothing is on its way, and no work waits there
-// that a host of that host's own choice could place, nor any that could not be told; the
-// release
-// then takes the host out of placement and seals it only on proof it holds nothing, as a
-// person's would. A timer proposes; only the proof releases (ADR-030).
+// that a host of that host's own choice could place, nor any that could not be told;
+// the release then takes the host out of placement and seals it only on proof it holds
+// nothing, as a person's would. A timer proposes; only the proof releases (ADR-030).
 package pool
 
 import (
@@ -244,6 +244,7 @@ func (p *Pool) Step(ctx context.Context) error {
 		errs = append(errs, serr)
 		demand = nil
 	}
+	ordered := map[config.Arch]bool{}
 	for _, arch := range p.archs() {
 		a := p.cfg.Archs[arch]
 		c := count(orders, arch)
@@ -294,6 +295,7 @@ func (p *Pool) Step(ctx context.Context) error {
 					// once this one's source answered with its host: a refusal passes the
 					// choice over at the next step, and an answer not known makes the next
 					// step read it back before anything more is ordered on this architecture.
+					ordered[arch] = true
 					placed, err := p.order(ctx, arch, o.choice)
 					if err != nil {
 						errs = append(errs, err)
@@ -306,7 +308,12 @@ func (p *Pool) Step(ctx context.Context) error {
 			}
 		}
 	}
-	// SHRINKING READS DEMAND, so a reading it could not take shrinks nothing.
+	// SHRINKING READS DEMAND, so a reading it could not take shrinks nothing; nor does
+	// it read an architecture this step ordered on from orders read before the step sent
+	// them.
+	for arch := range ordered {
+		delete(quiet, arch)
+	}
 	if p.cfg.IdleAfter > 0 && err == nil {
 		if serr := p.shrink(ctx, orders, quiet); serr != nil {
 			errs = append(errs, serr)
@@ -466,7 +473,7 @@ type planned struct {
 type part struct {
 	choice Choice
 	work   shortfall
-	offers []Choice
+	rooms  []room
 	coming int
 	// blind is a host coming for this work whose size billet does not know, which says
 	// nothing of how much it will take.
@@ -506,6 +513,7 @@ func (p *Pool) plan(a Policy, orders []alloc.PoolOrder, short *shortfall, coming
 			parts = append(parts, pt)
 		}
 	}
+	var spare []room
 	for _, sh := range coming {
 		i := slices.IndexFunc(a.Choices, func(c Choice) bool { return c.Source == sh.source && c.Shape == sh.shape })
 		if i < 0 {
@@ -518,29 +526,46 @@ func (p *Pool) plan(a Policy, orders []alloc.PoolOrder, short *shortfall, coming
 		}
 		ch := a.Choices[i]
 		j := slices.IndexFunc(parts, func(pt *part) bool { return pt.choice == ch })
-		if j < 0 {
-			j = slices.IndexFunc(parts, func(pt *part) bool {
+		sized := ch.VCPU > 0 && ch.Memory > 0
+		switch {
+		case j >= 0 && sized:
+			parts[j].coming++
+			parts[j].rooms = append(parts[j].rooms, room{ch.VCPU, ch.Memory})
+		case j >= 0:
+			parts[j].coming, parts[j].blind = parts[j].coming+1, true
+		case sized:
+			// ITS CHOICE HAS NO PART NOW (refused, or its work gone to another): its room
+			// goes to whichever part's work it can take, below.
+			spare = append(spare, room{ch.VCPU, ch.Memory})
+		default:
+			// AN UNSIZED HOST WHOSE CHOICE HAS NO PART says nothing of what it takes, so
+			// the first part it could serve waits for it.
+			if k := slices.IndexFunc(parts, func(pt *part) bool {
 				return slices.ContainsFunc(pt.work.work, func(w waiting) bool { return fits(ch, w) })
-			})
+			}); k >= 0 {
+				parts[k].coming, parts[k].blind = parts[k].coming+1, true
+			}
 		}
-		if j < 0 {
-			continue
-		}
-		pt := parts[j]
-		pt.coming++
-		if ch.VCPU <= 0 || ch.Memory <= 0 {
-			pt.blind = true
-		} else {
-			pt.offers = append(pt.offers, ch)
+	}
+	// EACH HOST TAKES FROM ITS OWN CHOICE'S PART FIRST, never work another choice's hosts
+	// were ordered for, and then its room left takes from whichever part's work it can,
+	// in the order of the parts, with the room of hosts whose choice has none: a host
+	// coming is never ordered for twice, nor its room left unused.
+	for _, pt := range parts {
+		pt.work = shortfall{work: slices.Clone(pt.work.work)}
+		pt.work.fill(pt.rooms)
+		spare = append(spare, pt.rooms...)
+	}
+	for _, pt := range parts {
+		if pt.work.fill(spare) {
+			pt.coming++
 		}
 	}
 	var out []planned
 	for _, pt := range parts {
 		need, sized := 0, false
 		if !pt.blind {
-			if left, ok := pt.work.after(pt.offers); ok {
-				need, sized = left.hosts(pt.choice)
-			}
+			need, sized = pt.work.hosts(pt.choice)
 		}
 		switch {
 		case sized && need > 0:
@@ -646,29 +671,32 @@ func (s *shortfall) hosts(c Choice) (int, bool) {
 	return n, true
 }
 
-// after is the work left once each host given takes what it offers, filling it tier by
-// tier as placement would, and whether that can be told: a host of a size billet has
-// not measured says nothing of what it takes.
-func (s *shortfall) after(hosts []Choice) (*shortfall, bool) {
-	left := &shortfall{work: slices.Clone(s.work)}
-	for _, h := range hosts {
-		if h.VCPU <= 0 || h.Memory <= 0 {
-			return nil, false
-		}
-		vcpu, memory := h.VCPU, h.Memory
-		for i := range left.work {
-			w := &left.work[i]
-			if w.vcpu <= 0 || w.memory <= 0 {
-				return nil, false
+// room is what a host coming still offers its guests.
+type room struct {
+	vcpu   int
+	memory config.ByteSize
+}
+
+// fill takes from the counted work what the rooms hold, filling each room tier by tier as
+// placement would, and leaves in each room what it did not take. It reports whether any
+// room took anything.
+func (s *shortfall) fill(rooms []room) bool {
+	took := false
+	for r := range rooms {
+		for i := range s.work {
+			w := &s.work[i]
+			if !w.counted || w.vcpu <= 0 || w.memory <= 0 {
+				continue
 			}
-			take := min(w.jobs, vcpu/w.vcpu, int(memory/w.memory))
+			take := min(w.jobs, rooms[r].vcpu/w.vcpu, int(rooms[r].memory/w.memory))
 			w.jobs -= take
-			vcpu -= take * w.vcpu
-			memory -= config.ByteSize(take) * w.memory
+			rooms[r].vcpu -= take * w.vcpu
+			rooms[r].memory -= config.ByteSize(take) * w.memory
+			took = took || take > 0
 		}
 	}
 
-	return left, true
+	return took
 }
 
 // ceiling bounds the waiting work to what the deployment's ceiling could ever buy, each

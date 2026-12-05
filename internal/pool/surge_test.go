@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"errors"
 	"log/slog"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -786,17 +787,6 @@ func shapedAs(label string, vcpu int, memory config.ByteSize) config.Tier {
 	return t
 }
 
-// reportShortAnswered sets a tier's report as short of hosts with its count in hand and
-// its poll answered now, so it is work waiting that is known, not could-not-tell.
-func (r *rig) reportShortAnswered(label string, unstarted int) {
-	r.ledger.mu.Lock()
-	defer r.ledger.mu.Unlock()
-	now := r.now.UTC().Format(time.RFC3339Nano)
-	r.ledger.reports[label] = alloc.TierCapacity{ObservedAt: now, Listener: alloc.ListenerCapacity{
-		HostShortage: true, Unstarted: &unstarted, AnsweredAt: now,
-	}}
-}
-
 // A HOST COMING TAKES FROM ITS OWN CHOICE'S PART: bigger hosts on their way for the wide
 // work are not credited with the narrow work small hosts that joined were ordered for, so
 // nothing more is ordered while both are coming.
@@ -919,7 +909,9 @@ func TestAnIdleHostNothingWaitingCouldUseIsReleased(t *testing.T) {
 	} {
 		r := shrinkRig(t, Policy{Max: 4, Choices: []Choice{small, big}}, map[string]time.Duration{"o-a": time.Hour})
 		r.pool.cfg.Tiers = append(r.pool.cfg.Tiers, shapedAs("waiting", c.vcpu, c.memory))
-		r.reportShortAnswered("waiting", 1)
+		// COUNTED AND WAITING, its poll answered, but not short of hosts: nothing is ordered
+		// for it, and shrinking alone judges it.
+		r.reportAnswered("waiting", 1, 0)
 		step(t, r)
 		if got := len(asked(r)); got != c.want {
 			t.Errorf("%s: asked the release of %d idle small hosts, want %d", name, got, c.want)
@@ -978,5 +970,133 @@ func TestATierNoChoiceCouldPlaceSpendsNoneOfTheCeiling(t *testing.T) {
 	step(t, r)
 	if got := len(r.first.requests()); got != 2 {
 		t.Fatalf("a 64-vCPU tier no choice holds beside eight 4-vCPU jobs, under 64 vCPU: ordered %d, want 2", got)
+	}
+}
+
+// A HOST COMING IS NEVER ORDERED FOR TWICE: once a refused choice's backoff passes and the
+// work splits between the choices again, big hosts ordered for all of it while the small
+// choice was refused still cover the narrow work with their room left, so no small host
+// is ordered for it.
+func TestAHostsRoomLeftCoversAnotherPartsWork(t *testing.T) {
+	t.Parallel()
+	small, big := smallAndBig()
+	r := newRig(t, Policy{Max: 20, Choices: []Choice{small, big}}, shapedAs("narrow", 2, 8*config.GiB),
+		shapedAs("wide", 8, 32*config.GiB))
+	refused := alloc.PoolOrder{
+		ID: "o-refused", Source: "first", Scope: "first:us-west-2", Shape: "z1d.metal", Arch: config.ArchX64,
+		State: alloc.PoolRefused, FirstAttempt: r.now, Updated: r.now,
+	}
+	r.ledger.orders = append(r.ledger.orders, refused)
+	r.reportShort("narrow", jobs(8))
+	r.reportShort("wide", jobs(4))
+	step(t, r)
+	if first, second := len(r.first.requests()), len(r.second.requests()); first != 0 || second != 3 {
+		t.Fatalf("with the small choice refused: ordered %d small and %d big, want 0 and 3", first, second)
+	}
+	r.now = r.now.Add(r.pool.cfg.RefusalBackoff)
+	r.reportShort("narrow", jobs(8))
+	r.reportShort("wide", jobs(4))
+	step(t, r)
+	if first, second := len(r.first.requests()), len(r.second.requests()); first != 0 || second != 3 {
+		t.Fatalf("the backoff passed, three big hosts coming: %d small and %d big in all, want 0 and 3", first, second)
+	}
+}
+
+// A SHAPE NO CHOICE NAMES NOW, coming, could be serving any part, so no part grows for it.
+func TestAHostComingOfAShapeNoChoiceNamesHoldsEveryPart(t *testing.T) {
+	t.Parallel()
+	small, big := smallAndBig()
+	r := newRig(t, Policy{Max: 20, Choices: []Choice{small, big}}, shapedAs("narrow", 2, 8*config.GiB),
+		shapedAs("wide", 8, 32*config.GiB))
+	r.ledger.orders = append(r.ledger.orders, alloc.PoolOrder{
+		ID: "o-old", Source: "first", Scope: "first:us-west-2", Shape: "m6id.metal", Arch: config.ArchX64,
+		State: alloc.PoolPlaced, HostID: "host-old", FirstAttempt: r.now, Updated: r.now,
+	})
+	r.reportShort("narrow", jobs(3))
+	r.reportShort("wide", jobs(4))
+	step(t, r)
+	if first, second := len(r.first.requests()), len(r.second.requests()); first != 0 || second != 0 {
+		t.Fatalf("a host of a shape no choice names coming: ordered %d small and %d big, want none", first, second)
+	}
+}
+
+// A HOST IS JUDGED BY ITS OWN CHOICE when the pool shrinks: an idle big host is kept for
+// work only a big host could place, and an idle small one is not.
+func TestAnIdleHostIsJudgedByItsOwnChoice(t *testing.T) {
+	t.Parallel()
+	small, big := smallAndBig()
+	r := shrinkRig(t, Policy{Max: 4, Choices: []Choice{small, big}}, map[string]time.Duration{})
+	for _, o := range []alloc.PoolOrder{
+		{ID: "o-small", Source: "first", Scope: "first:us-west-2", Shape: "z1d.metal"},
+		{ID: "o-big", Source: "second", Scope: "second:acct", Shape: "s2.c2.small", Location: "PHX"},
+	} {
+		o.Arch, o.State, o.HostID, o.NodeName = config.ArchX64, alloc.PoolPlaced, "host-"+o.ID, alloc.PoolNodeName(o.ID)
+		o.FirstAttempt, o.Updated = r.now, r.now
+		r.ledger.orders = append(r.ledger.orders, o)
+		r.ledger.idleSince[o.ID] = r.now.Add(-time.Hour)
+	}
+	// THE BIG HOST IDLE LONGEST, so it would be the one released were it judged as small.
+	r.ledger.idleSince["o-big"] = r.now.Add(-2 * time.Hour)
+	r.second.confirmsGone = true
+	r.pool.cfg.Tiers = append(r.pool.cfg.Tiers, shapedAs("waiting", 8, 32*config.GiB))
+	r.reportAnswered("waiting", 1, 0)
+	step(t, r)
+	if got := asked(r); !slices.Equal(got, []string{"o-small"}) {
+		t.Fatalf("asked the release of %v, want the small host alone", got)
+	}
+}
+
+// EVERY CHOICE REFUSED IS SAID when the floor alone has something to order.
+func TestEveryChoiceRefusedIsSaidForTheFloorAlone(t *testing.T) {
+	t.Parallel()
+	var logs bytes.Buffer
+	r := newRig(t, Policy{Floor: 1, Max: 4, Choices: []Choice{sizedChoice()}}, shapedTier("t"))
+	r.pool.log = slog.New(slog.NewTextHandler(&logs, nil))
+	r.ledger.orders = append(r.ledger.orders, alloc.PoolOrder{
+		ID: "o-refused", Source: "first", Scope: "first:us-west-2", Shape: "z1d.metal", Arch: config.ArchX64,
+		State: alloc.PoolRefused, FirstAttempt: r.now, Updated: r.now,
+	})
+	r.reportQuiet("t", 0)
+	step(t, r)
+	if !strings.Contains(logs.String(), "every choice for this architecture was refused recently") {
+		t.Fatalf("a floor short with its only choice refused said nothing:\n%s", logs.String())
+	}
+}
+
+// A PART AN OTHER CHOICE'S HOST COVERS HAS SOMETHING COMING: an unsized choice's work that
+// a sized host's room left will take orders nothing more for it.
+func TestAPartAnotherChoicesHostCoversHasSomethingComing(t *testing.T) {
+	t.Parallel()
+	_, big := smallAndBig()
+	r := newRig(t, Policy{Max: 20, Choices: []Choice{metalChoice(), big}}, shapedTier("narrow"))
+	r.ledger.orders = append(r.ledger.orders, alloc.PoolOrder{
+		ID: "o-big", Source: "second", Scope: "second:acct", Shape: "s2.c2.small", Location: "PHX",
+		Arch: config.ArchX64, State: alloc.PoolPlaced, HostID: "host-big", FirstAttempt: r.now, Updated: r.now,
+	})
+	r.reportShort("narrow", jobs(4))
+	step(t, r)
+	if got := len(r.first.requests()); got != 0 {
+		t.Fatalf("four jobs a big host coming will take: ordered %d metal hosts, want 0", got)
+	}
+}
+
+// A STEP THAT ORDERED ON AN ARCHITECTURE RELEASES NOTHING THERE: the orders shrinking
+// would read were read before the step sent its own.
+func TestAStepThatOrderedReleasesNothing(t *testing.T) {
+	t.Parallel()
+	small, big := smallAndBig()
+	r := shrinkRig(t, Policy{Max: 4, Choices: []Choice{small, big}}, map[string]time.Duration{"o-a": time.Hour})
+	r.pool.cfg.Tiers = append(r.pool.cfg.Tiers, shapedAs("wide", 8, 32*config.GiB))
+	now := r.now.UTC().Format(time.RFC3339Nano)
+	one := 1
+	r.ledger.reports["wide"] = alloc.TierCapacity{ObservedAt: now, Listener: alloc.ListenerCapacity{
+		HostShortage: true, Unstarted: &one, AnsweredAt: now,
+	}}
+	step(t, r)
+	if got := len(r.second.requests()); got != 1 {
+		t.Fatalf("ordered %d big hosts for the wide work, want 1", got)
+	}
+	if got := asked(r); len(got) != 0 {
+		t.Fatalf("a step that ordered asked the release of %v", got)
 	}
 }
