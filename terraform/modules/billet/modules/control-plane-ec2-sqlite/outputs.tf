@@ -111,3 +111,8 @@ output "subnet_cidr" {
   description = "The subnet_cidr this child received, or empty — re-exported so a composing root's tests can prove the resolved CIDR crossed the module call; it is what a declared private_ip is checked against."
   value       = var.subnet_cidr
 }
+
+output "sealing_role_name" {
+  description = "The IAM role the grant for the sealing keys held in AWS KMS is attached to — this child's own, or the instance_profile_role_name it was given — or empty when sealing_kms_key_arns names none. Plan-known, so a composing root's tests can prove the grant landed on the identity the controller runs with."
+  value       = length(aws_iam_role_policy.sealing) > 0 ? aws_iam_role_policy.sealing[0].role : ""
+}

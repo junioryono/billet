@@ -195,7 +195,7 @@ variable "instance_profile_name" {
 # lookup of the profile, because a profile created in the same apply is unknown
 # at plan and the grant's count must not depend on it.
 variable "instance_profile_role_name" {
-  description = "The IAM role name behind instance_profile_name, when create_instance_profile is false. Required as soon as a backup bucket is created or adopted, because the controller's backup grant attaches to whichever role it runs with — without it the bucket exists and no principal may write to it. Plan-known by construction (the opinionated root passes fleet-ec2's node_role_name); refused beside create_instance_profile = true, where it would be silently ignored."
+  description = "The IAM role name behind instance_profile_name, when create_instance_profile is false. Required as soon as a backup bucket is created or adopted, or sealing_kms_key_arns names a key, because the controller's backup and sealing grants attach to whichever role it runs with — without it the bucket exists and no principal may write to it. Plan-known by construction (the opinionated root passes fleet-ec2's node_role_name); refused beside create_instance_profile = true, where it would be silently ignored."
   type        = string
   default     = ""
 
@@ -271,14 +271,27 @@ variable "backup_retention_days" {
 # that values still wait on, which `billet init iam --control-plane-sealing` reads from
 # the ledger. Each is one key's literal ARN, never an alias, as billet names a key.
 variable "sealing_kms_key_arns" {
-  description = "The ARNs of the AWS KMS keys the control plane's sealing keys are held in (`billet sealing key init --kms`), granted kms:GenerateDataKey, kms:Encrypt and kms:Decrypt and nothing else. Empty grants nothing. List the keys `billet init iam --control-plane-sealing` names."
+  description = "The ARNs of the AWS KMS keys the control plane's sealing keys are held in (`billet sealing key init --kms`), granted kms:GenerateDataKey, kms:Encrypt and kms:Decrypt and nothing else. Empty grants nothing. List the keys `billet init iam --control-plane-sealing` names; the list's length must be known at plan, since the grant's count is."
   type        = list(string)
   default     = []
 
+  # THE RULE BILLET NAMES A KEY BY (config.ValidKMSKeyARN): a literal ARN of at most 2048
+  # bytes, a region of AWS's shape outside the ISO partitions and the European Sovereign
+  # Cloud, and the partition that region's endpoint is in.
   validation {
     condition = alltrue([for arn in var.sealing_kms_key_arns :
-    can(regex("^arn:(aws|aws-cn|aws-us-gov):kms:[a-z0-9-]+:[0-9]{12}:key/[A-Za-z0-9-]+$", arn))])
-    error_message = "each of sealing_kms_key_arns must be one KMS key's literal ARN (arn:PARTITION:kms:REGION:ACCOUNT:key/ID), never an alias."
+      length(arn) <= 2048 &&
+      can(regex("^arn:(aws|aws-cn|aws-us-gov):kms:[a-z]{2,}(-[a-z]+)+-[0-9]+:[0-9]{12}:key/[A-Za-z0-9-]+$", arn)) &&
+      !strcontains(try(split(":", arn)[3], ""), "-iso") && !startswith(try(split(":", arn)[3], ""), "eusc-") &&
+      try(split(":", arn)[1], "") == (startswith(try(split(":", arn)[3], ""), "cn-") ? "aws-cn" :
+    startswith(try(split(":", arn)[3], ""), "us-gov-") ? "aws-us-gov" : "aws")])
+    error_message = "each of sealing_kms_key_arns must be one KMS key's literal ARN (arn:PARTITION:kms:REGION:ACCOUNT:key/ID), never an alias, in the partition of its region (aws-cn for cn-, aws-us-gov for us-gov-, aws otherwise); billet names no key in the ISO partitions or the European Sovereign Cloud."
+  }
+
+  validation {
+    condition = (length(distinct(var.sealing_kms_key_arns)) == length(var.sealing_kms_key_arns) &&
+    length(distinct([for arn in var.sealing_kms_key_arns : try(split(":", arn)[1], "")])) <= 1)
+    error_message = "sealing_kms_key_arns names each key once, and all of them in one partition, which one role is in."
   }
 
   validation {

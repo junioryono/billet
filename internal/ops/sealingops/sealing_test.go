@@ -777,12 +777,12 @@ func TestAKeyFileIsNeverActedOnUnderAnIdentityStore(t *testing.T) {
 func TestAnUnaskedKeyInKMSIsNotSaidToAnswer(t *testing.T) {
 	t.Parallel()
 
-	got := remoteWords(nil, false, "arn")
+	got := remoteWords(nil, false, true, "arn")
 	if !strings.Contains(got, "not asked here") || strings.Contains(got, "answers") {
 		t.Errorf("an unasked key in KMS: %q", got)
 	}
 
-	if got := remoteWords(nil, true, "arn"); !strings.Contains(got, "answers from this host") {
+	if got := remoteWords(nil, true, true, "arn"); !strings.Contains(got, "answers from this host") {
 		t.Errorf("an asked key in KMS that answered: %q", got)
 	}
 }

@@ -11,6 +11,7 @@ import (
 	"github.com/junioryono/billet/internal/alloc"
 	"github.com/junioryono/billet/internal/app"
 	"github.com/junioryono/billet/internal/awspolicy"
+	"github.com/junioryono/billet/internal/cli"
 	"github.com/junioryono/billet/internal/config"
 	"github.com/junioryono/billet/internal/state"
 )
@@ -169,7 +170,11 @@ func TestInitIAMPrintsTheControlPlanesSealingGrantFromItsLedger(t *testing.T) {
 		} `json:"Statement"`
 	}
 
-	out, _ = sealingGrant(t, path)
+	out, err = sealingGrant(t, path)
+	if err != nil {
+		t.Fatalf("the grant: %v", err)
+	}
+
 	if err := json.Unmarshal([]byte(out), &doc); err != nil || len(doc.Statement) != 1 {
 		t.Fatalf("the grant is not one statement: %v\n%s", err, out)
 	}
@@ -196,5 +201,128 @@ func TestInitIAMSealingGrantNeedsAKeyInKMS(t *testing.T) {
 	if out, err := sealingGrant(t, path); err == nil || !strings.Contains(err.Error(), "a key file under the identity "+
 		"directory needs none") {
 		t.Errorf("a ledger whose key is a file printed %v:\n%s", err, out)
+	}
+}
+
+// rawLedger runs one statement on the config's ledger, as a ledger writer could.
+func rawLedger(t *testing.T, path, stmt string, args ...any) {
+	t.Helper()
+
+	withLedger(t, path, func(_ *alloc.Allocator, db *state.DB) {
+		if err := db.Tx(t.Context(), func(tx *sql.Tx) error {
+			_, err := tx.ExecContext(t.Context(), stmt, args...)
+
+			return err
+		}); err != nil {
+			t.Fatalf("%s: %v", stmt, err)
+		}
+	})
+}
+
+// A LEDGER THE COMMAND CANNOT READ WHOLLY PRINTS NO GRANT: a data key under a key the
+// registry does not hold, and a key whose provider this billet does not know, are each
+// refused with nothing on stdout, never answered with a grant that leaves a key out.
+func TestInitIAMSealingGrantRefusesALedgerItCannotReadWholly(t *testing.T) {
+	const idA = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+
+	for name, tc := range map[string]struct {
+		stmt string
+		args []any
+		want string
+	}{
+		"a dangling data key": {`UPDATE sealing_data_keys SET key_id = ?`, []any{strings.Repeat("f", 32)},
+			"which its registry does not name"},
+		"an unknown provider": {`UPDATE sealing_keys SET provider = ? WHERE id = ?`, []any{"vault", idA},
+			"a provider this billet does not know"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			path := controllerConfig(t)
+
+			withLedger(t, path, func(a *alloc.Allocator, _ *state.DB) {
+				if err := a.RegisterKMSSealingKey(t.Context(), idA, sealingKeyA, "test"); err != nil {
+					t.Fatalf("RegisterKMSSealingKey: %v", err)
+				}
+
+				if _, err := a.RecordDataKey(t.Context(), alloc.DataKey{ID: strings.Repeat("c", 32),
+					Domain: "workspace-secrets", Owner: "repository:1", KeyID: idA, Wrapped: "wrapped"}); err != nil {
+					t.Fatalf("RecordDataKey: %v", err)
+				}
+			})
+
+			rawLedger(t, path, tc.stmt, tc.args...)
+
+			out, err := sealingGrant(t, path)
+			if err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Errorf("the grant = %v, want a refusal saying %q", err, tc.want)
+			}
+
+			if out != "" {
+				t.Errorf("a refused grant printed:\n%s", out)
+			}
+		})
+	}
+}
+
+// THE GRANT'S PARTITION IS ITS KEYS': keys in two regions of one partition are granted
+// together, and keys in two partitions, which no one role can hold, are refused.
+func TestInitIAMSealingGrantHoldsItsKeysToOnePartition(t *testing.T) {
+	const idA, idB = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+
+	other := map[string]string{
+		"another region": strings.Replace(sealingKeyB, "us-west-2", "eu-west-1", 1),
+		"another partition": strings.Replace(strings.Replace(sealingKeyB, "arn:aws:", "arn:aws-cn:", 1), "us-west-2",
+			"cn-north-1", 1),
+	}
+
+	for name, key := range other {
+		t.Run(name, func(t *testing.T) {
+			path := controllerConfig(t)
+
+			withLedger(t, path, func(a *alloc.Allocator, _ *state.DB) {
+				if err := a.RegisterKMSSealingKey(t.Context(), idA, sealingKeyA, "test"); err != nil {
+					t.Fatalf("RegisterKMSSealingKey: %v", err)
+				}
+
+				if _, err := a.RotateToKMSSealingKey(t.Context(), idA, idB, key, "test", nil, nil); err != nil {
+					t.Fatalf("RotateToKMSSealingKey: %v", err)
+				}
+			})
+
+			out, err := sealingGrant(t, path)
+
+			if name == "another region" {
+				if err != nil || !strings.Contains(out, key) || !strings.Contains(out, sealingKeyA) {
+					t.Errorf("keys in two regions of one partition: %v\n%s", err, out)
+				}
+
+				return
+			}
+
+			if err == nil || out != "" {
+				t.Errorf("keys in two partitions printed a grant: %v\n%s", err, out)
+			}
+		})
+	}
+}
+
+// A GRANT THAT COULD NOT BE WRITTEN IS A FAILURE: an automation reading a policy cut
+// short must be told.
+func TestInitIAMSealingGrantThatCouldNotBeWrittenFails(t *testing.T) {
+	path := controllerConfig(t)
+
+	withLedger(t, path, func(a *alloc.Allocator, _ *state.DB) {
+		if err := a.RegisterKMSSealingKey(t.Context(), strings.Repeat("a", 32), sealingKeyA, "test"); err != nil {
+			t.Fatalf("RegisterKMSSealingKey: %v", err)
+		}
+	})
+
+	cfg, err := config.Load(path)
+	if err != nil {
+		t.Fatalf("load: %v", err)
+	}
+
+	if err := printControlPlaneSealingIAM(t.Context(), cli.Env{Stdout: failingWriter{}, Stderr: failingWriter{}},
+		cfg); err == nil || !strings.Contains(err.Error(), "write the policy") {
+		t.Errorf("a grant written to a failing stdout = %v, want the write's failure", err)
 	}
 }

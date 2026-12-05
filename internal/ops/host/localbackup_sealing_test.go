@@ -1055,8 +1055,18 @@ func TestCheckNamesASealingKeyThisHostLacks(t *testing.T) {
 		})
 	}
 
-	if out := check(); !strings.Contains(out, "holds every one of the ledger's 1 sealing keys") {
-		t.Errorf("check does not say the one key is held:\n%s", out)
+	// THE KEY IT HOLDS, BY ITS FINGERPRINT, what an operator compares between two
+	// controllers before retiring one (#1531): the file's own, computed from the key.
+	k, err := sealing.Read(sealing.Dir(f.stateDir), f.deployment, keyID)
+	if err != nil {
+		t.Fatalf("read the key: %v", err)
+	}
+
+	held := "holds key " + keyID + " (current), fingerprint " + sealing.Fingerprint(f.deployment, keyID, k)
+
+	if out := check(); !strings.Contains(out, "holds every one of the ledger's 1 sealing keys") ||
+		!strings.Contains(out, held) {
+		t.Errorf("check does not say the one key is held, by its fingerprint:\n%s", out)
 	}
 
 	keyPath := filepath.Join(sealing.Dir(f.stateDir), sealing.FileName(keyID))
@@ -1064,8 +1074,13 @@ func TestCheckNamesASealingKeyThisHostLacks(t *testing.T) {
 		t.Fatalf("move the key away: %v", err)
 	}
 
-	if out := check(); !strings.Contains(out, "WARN key "+keyID) || !strings.Contains(out, "is absent here") {
+	out := check()
+	if !strings.Contains(out, "WARN key "+keyID) || !strings.Contains(out, "is absent here") {
 		t.Errorf("check does not name the key this host lacks:\n%s", out)
+	}
+
+	if strings.Contains(out, "holds key "+keyID) {
+		t.Errorf("check lists a key this host no longer holds:\n%s", out)
 	}
 }
 

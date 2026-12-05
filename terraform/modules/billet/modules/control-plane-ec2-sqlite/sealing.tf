@@ -17,7 +17,7 @@
 locals {
   sealing_placeholder = "\"arn:aws:kms:us-east-1:000000000000:key/TFSEALINGKEYS\""
   sealing_policy = replace(file("${path.module}/policy/sealing-policy.json"), local.sealing_placeholder,
-  join(", ", [for arn in var.sealing_kms_key_arns : jsonencode(arn)]))
+  join(", ", [for arn in sort(var.sealing_kms_key_arns) : jsonencode(arn)]))
 
   # ON WHICHEVER ROLE THE CONTROLLER RUNS WITH, as the backup grant: this child's own, or
   # the role behind the profile it was given.

@@ -2,10 +2,12 @@ package host
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/junioryono/billet/internal/alloc"
@@ -90,10 +92,7 @@ func TestAPromotedStandbyOpensWhatItsPredecessorSealedOnceItHoldsTheKeys(t *test
 	archive := exportedKeys(t, f.configPath)
 
 	// THE ACTIVE CONTROLLER, host A: the claim held on a session of its own.
-	active, err := state.OpenPostgres(t.Context(), f.stateDir, dsn)
-	if err != nil {
-		t.Fatalf("open host A's ledger: %v", err)
-	}
+	active, closeActive := openHeld(t, f.stateDir, dsn, state.OpenPostgres)
 
 	claimA, err := active.ClaimController(t.Context(), "host-a", f.deployment)
 	if err != nil {
@@ -113,19 +112,14 @@ func TestAPromotedStandbyOpensWhatItsPredecessorSealedOnceItHoldsTheKeys(t *test
 
 	standbyCfg := pgConfig(t, standbyDir, f.keyPath)
 
-	standby, err := state.OpenPostgresStandby(t.Context(), standbyDir, dsn)
-	if err != nil {
-		t.Fatalf("open host B as a standby: %v", err)
-	}
+	standby, closeStandby := openHeld(t, standbyDir, dsn, state.OpenPostgresStandby)
 
 	if _, err := controllerOpen(t, standbyCfg, f.deployment, standby, v); !errors.Is(err, sealing.ErrKeyAbsent) {
 		t.Fatalf("a standby without the keys opened the value: %v", err)
 	}
 
 	// HOST A GOES: its session ends, and with it the claim.
-	if err := active.Close(); err != nil {
-		t.Fatalf("close host A: %v", err)
-	}
+	closeActive()
 
 	claimB, err := standby.ClaimController(t.Context(), "host-b", f.deployment)
 	if err != nil {
@@ -141,24 +135,19 @@ func TestAPromotedStandbyOpensWhatItsPredecessorSealedOnceItHoldsTheKeys(t *test
 		t.Fatalf("a promoted standby without the keys opened the value: %v", err)
 	}
 
-	if err := standby.Close(); err != nil {
-		t.Fatalf("close host B: %v", err)
-	}
-
+	// THE KEYS IMPORTED WHILE IT RUNS, and opened on the very handle that was promoted: a
+	// controller missing a key opens what is sealed under it from the moment it is
+	// imported, with no restart.
 	out, err := runSealingKeys(t, "key", "import", "--config", standbyCfg, "--from", archive)
 	if err != nil || !strings.Contains(out, "imported sealing key "+keyID) {
 		t.Fatalf("key import on host B: %v\n%s", err, out)
 	}
 
-	promoted := reclaim(t, standbyDir, dsn, "host-b", f.deployment)
-
-	if got, err := controllerOpen(t, standbyCfg, f.deployment, promoted, v); err != nil || got != "promoted-value" {
+	if got, err := controllerOpen(t, standbyCfg, f.deployment, standby, v); err != nil || got != "promoted-value" {
 		t.Fatalf("the promoted standby, holding the keys, opened %q, %v", got, err)
 	}
 
-	if err := promoted.Close(); err != nil {
-		t.Fatalf("close host B: %v", err)
-	}
+	closeStandby()
 
 	// A ROTATION ON THE NEW CONTROLLER re-wraps every data key under a key only it holds:
 	// the old controller, now its standby, opens nothing until it imports again, and the
@@ -168,17 +157,10 @@ func TestAPromotedStandbyOpensWhatItsPredecessorSealedOnceItHoldsTheKeys(t *test
 		t.Fatalf("key rotate on host B: %v\n%s", err, out)
 	}
 
-	formerActive, err := state.OpenPostgresStandby(t.Context(), f.stateDir, dsn)
-	if err != nil {
-		t.Fatalf("open host A as a standby: %v", err)
-	}
+	formerActive, closeFormer := openHeld(t, f.stateDir, dsn, state.OpenPostgresStandby)
 
 	if _, err := controllerOpen(t, f.configPath, f.deployment, formerActive, v); !errors.Is(err, sealing.ErrKeyAbsent) {
 		t.Fatalf("host A opened a value re-wrapped under a key it never imported: %v", err)
-	}
-
-	if err := formerActive.Close(); err != nil {
-		t.Fatalf("close host A: %v", err)
 	}
 
 	rotated := exportedKeys(t, standbyCfg)
@@ -187,32 +169,37 @@ func TestAPromotedStandbyOpensWhatItsPredecessorSealedOnceItHoldsTheKeys(t *test
 		t.Fatalf("key import on host A: %v\n%s", err, out)
 	}
 
-	formerActive, err = state.OpenPostgresStandby(t.Context(), f.stateDir, dsn)
-	if err != nil {
-		t.Fatalf("open host A as a standby: %v", err)
-	}
-	defer func() { _ = formerActive.Close() }()
-
 	if got, err := controllerOpen(t, f.configPath, f.deployment, formerActive, v); err != nil || got != "promoted-value" {
 		t.Errorf("host A, holding the rotated key, opened %q, %v", got, err)
 	}
+
+	closeFormer()
 }
 
-// reclaim opens the host's ledger again and takes the claim, as a restarted controller
-// does.
-func reclaim(t *testing.T, stateDir string, dsn state.DSN, holder, deployment string) *state.DB {
+// openHeld opens a host's ledger with open, and answers it and a close that runs once,
+// whether the test calls it or ends first: a failed assertion leaves no session open, and
+// none holding the controller claim, while the schema is dropped.
+func openHeld(t *testing.T, stateDir string, dsn state.DSN,
+	open func(context.Context, string, state.DSN, ...state.OpenOption) (*state.DB, error),
+) (*state.DB, func()) {
 	t.Helper()
 
-	db, err := state.OpenPostgres(t.Context(), stateDir, dsn)
+	db, err := open(t.Context(), stateDir, dsn)
 	if err != nil {
-		t.Fatalf("open %s's ledger: %v", holder, err)
+		t.Fatalf("open %s's ledger: %v", stateDir, err)
 	}
 
-	if _, err := db.ClaimController(t.Context(), holder, deployment); err != nil {
-		_ = db.Close()
+	var once sync.Once
 
-		t.Fatalf("%s's claim: %v", holder, err)
+	closeDB := func() {
+		once.Do(func() {
+			if err := db.Close(); err != nil {
+				t.Errorf("close %s's ledger: %v", stateDir, err)
+			}
+		})
 	}
 
-	return db
+	t.Cleanup(closeDB)
+
+	return db, closeDB
 }

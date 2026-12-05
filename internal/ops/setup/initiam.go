@@ -649,29 +649,35 @@ func printControlPlaneSealingIAM(ctx context.Context, env cli.Env, cfg *config.C
 	}
 
 	if len(dangling) > 0 {
-		return fmt.Errorf("the ledger holds data keys wrapped under %s, which its registry does not name; "+
-			"`billet sealing key status` says more, and no grant is printed until that is resolved",
-			strings.Join(dangling, ", "))
+		return fmt.Errorf("the ledger holds data keys wrapped under %q, which its registry does not name; "+
+			"`billet sealing key status` says more, and no grant is printed until that is resolved", dangling)
 	}
 
 	var arns []string
 
 	for i := range keys {
 		k := &keys[i]
-		if k.Provider != alloc.SealingAWSKMS {
-			continue
-		}
 
-		if k.State == alloc.SealingKeyRetired && k.UseKnown && k.Wraps == 0 {
-			continue
+		switch k.Provider {
+		case alloc.SealingAWSKMS:
+			if app.WaitedOn(*k) {
+				arns = append(arns, k.Ref)
+			}
+		case alloc.SealingLocal:
+		default:
+			// A PROVIDER BILLET DOES NOT KNOW could hold a key in KMS by another name: a grant
+			// written without it is could-not-tell, never a grant of everything values need.
+			return fmt.Errorf("the ledger names sealing key %s with a provider this billet does not know (%q), so "+
+				"whether its control plane needs a grant for it cannot be told; no grant is printed", k.ID, k.Provider)
 		}
-
-		arns = append(arns, k.Ref)
 	}
 
 	if len(arns) == 0 {
 		return errors.New("the ledger names no sealing key held in AWS KMS that values wait on, so its control " +
-			"plane needs no KMS grant for sealing; a key file under the identity directory needs none")
+			"plane needs no KMS grant for sealing yet; a key file under the identity directory needs none. Before " +
+			"`billet sealing key init --kms` or `key rotate --kms`, grant the new key first (its ARN in the " +
+			"Terraform module's sealing_kms_key_arns, or the statement in docs/operating/sealing.md): both ask KMS " +
+			"for a data key under it before the ledger names it")
 	}
 
 	slices.Sort(arns)
@@ -692,7 +698,10 @@ func printControlPlaneSealingIAM(ctx context.Context, env cli.Env, cfg *config.C
 		return fmt.Errorf("render the policy: %w", err)
 	}
 
-	fmt.Fprintln(env.Stdout, string(body))
+	// A POLICY CUT SHORT IS NO POLICY: an automation reading it must see the failure.
+	if _, err := fmt.Fprintln(env.Stdout, string(body)); err != nil {
+		return fmt.Errorf("write the policy: %w", err)
+	}
 
 	return nil
 }
