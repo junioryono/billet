@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -18,6 +19,13 @@ type KeyGenerations struct {
 	// names: a key with no pointer has superseded nothing anyone can tell.
 	Generations int
 	Superseded  int
+	// Of the superseded, Fresh is how many were used within the superseded grace,
+	// which eviction waits out, and Held how many a live active record names, which
+	// eviction keeps: the index's own reasons (#1523). The rest wait for a later
+	// generation of their lineage to go, each being the clone parent of the writer the
+	// next one was published from, or for the sweep; SupersededReasons says which.
+	Fresh int
+	Held  int
 	// Current is the generation the key's pointer names, "" when none does.
 	Current string
 	// LastUsed is the latest use any of its records gives.
@@ -31,6 +39,11 @@ type GenerationReport struct {
 	// Generations is how many distinct generations the pool holds that a record
 	// names: one shared by two keys counts once here and once in each key's row.
 	Generations int
+	// Unrecorded is how many generation images the pool holds that no record names:
+	// candidates whose publication has not recorded them yet or never will. One a
+	// node abandoned keeps every superseded generation of its lineage behind it until
+	// eviction takes it, an hour after it was made once no session names it (#1523).
+	Unrecorded int
 	// Unreadable is how many pointer and generation records could not be read, so
 	// how far the counts may fall short.
 	Unreadable int
@@ -47,6 +60,10 @@ type GenerationReport struct {
 // its record, and an interrupted pass leaves the record for the next. A record that
 // cannot be read is counted as unreadable, never as nothing.
 func (c *Client) KeyGenerations(ctx context.Context) (GenerationReport, error) {
+	return c.keyGenerationsAt(ctx, c.now())
+}
+
+func (c *Client) keyGenerationsAt(ctx context.Context, now time.Time) (GenerationReport, error) {
 	metadata, err := c.cacheIndexMetadata(ctx)
 	if err != nil {
 		return GenerationReport{}, err
@@ -68,6 +85,9 @@ func (c *Client) KeyGenerations(ctx context.Context) (GenerationReport, error) {
 	byKey := map[string]*KeyGenerations{}
 	handles := map[string]map[string]bool{}
 	all := map[string]bool{}
+	named := map[string]bool{}
+	held := map[string]bool{}
+	used := map[string]time.Time{}
 
 	entry := func(key string) *KeyGenerations {
 		if byKey[key] == nil {
@@ -82,6 +102,15 @@ func (c *Client) KeyGenerations(ctx context.Context) (GenerationReport, error) {
 		pointer := strings.HasPrefix(name, cacheMetaPrefix+"pointer.")
 		generation := strings.HasPrefix(name, cacheMetaPrefix+"generation.")
 
+		if strings.HasPrefix(name, cacheMetaPrefix+"active.") {
+			var active cacheActive
+			if json.Unmarshal([]byte(value), &active) == nil && now.Before(active.Expires) {
+				held[active.Handle] = true
+			}
+
+			continue
+		}
+
 		if !pointer && !generation {
 			continue
 		}
@@ -91,6 +120,11 @@ func (c *Client) KeyGenerations(ctx context.Context) (GenerationReport, error) {
 			report.Unreadable++
 
 			continue
+		}
+
+		named[record.Handle] = true
+		if record.UsedAt.After(used[record.Handle]) {
+			used[record.Handle] = record.UsedAt
 		}
 
 		e := entry(record.Key)
@@ -110,6 +144,12 @@ func (c *Client) KeyGenerations(ctx context.Context) (GenerationReport, error) {
 		}
 	}
 
+	for _, name := range images {
+		if kind, _, ok := cacheImageName(name); ok && kind == "g" && !named[c.cfg.CachePool+"/"+name] {
+			report.Unrecorded++
+		}
+	}
+
 	report.Generations = len(all)
 	report.Keys = make([]KeyGenerations, 0, len(byKey))
 
@@ -122,8 +162,17 @@ func (c *Client) KeyGenerations(ctx context.Context) (GenerationReport, error) {
 		// generation record and its pointer has superseded nothing.
 		if e.Current != "" {
 			for handle := range handles[key] {
-				if handle != e.Current {
-					e.Superseded++
+				if handle == e.Current {
+					continue
+				}
+
+				e.Superseded++
+
+				switch {
+				case held[handle]:
+					e.Held++
+				case now.Sub(used[handle]) < supersededGrace:
+					e.Fresh++
 				}
 			}
 		}
@@ -142,4 +191,176 @@ func (c *Client) KeyGenerations(ctx context.Context) (GenerationReport, error) {
 	})
 
 	return report, nil
+}
+
+// SupersededReason is why a superseded generation is still in the pool.
+type SupersededReason string
+
+// The reasons, from the index first and then from rbd. A reason that cannot be read is
+// ReasonUnread, never one that says the generation could go.
+const (
+	ReasonHeld   SupersededReason = "held by a job's active record"
+	ReasonFresh  SupersededReason = "used within the superseded grace"
+	ReasonMapped SupersededReason = "mapped on this host"
+	ReasonClone  SupersededReason = "read by a clone"
+	ReasonSweep  SupersededReason = "nothing holds it; the next sweep takes it"
+	ReasonUnread SupersededReason = "could not tell"
+	// ReasonGone is a generation whose image is no longer in the pool, which a report
+	// leaves out: eviction removes the image before its record.
+	ReasonGone SupersededReason = "gone"
+)
+
+// GenerationReason is one superseded generation of a key and why it is kept.
+type GenerationReason struct {
+	Handle string
+	Reason SupersededReason
+	// Detail is what holds it: the clone that reads it, and whether that clone is in
+	// the trash, a retired writer waiting for the generation published from it to go;
+	// or why rbd could not tell.
+	Detail string
+}
+
+// SupersededReasons says why each superseded generation of key is still in the pool:
+// the index's reasons, then this host's mappings, then the clones that read each of its
+// snapshots (`rbd children --all`, the trash included). Asked of one key, since it costs
+// a few rbd commands a generation.
+func (c *Client) SupersededReasons(ctx context.Context, key string) ([]GenerationReason, error) {
+	if err := checkCacheKey(key); err != nil {
+		return nil, err
+	}
+
+	now := c.now()
+
+	metadata, err := c.cacheIndexMetadata(ctx)
+	if err != nil {
+		return nil, err
+	}
+
+	current := ""
+	held := map[string]bool{}
+	used := map[string]time.Time{}
+
+	var handles []string
+
+	for name, value := range metadata {
+		pointer := strings.HasPrefix(name, cacheMetaPrefix+"pointer.")
+
+		switch {
+		case strings.HasPrefix(name, cacheMetaPrefix+"active."):
+			var active cacheActive
+			if json.Unmarshal([]byte(value), &active) == nil && now.Before(active.Expires) {
+				held[active.Handle] = true
+			}
+		case pointer, strings.HasPrefix(name, cacheMetaPrefix+"generation."):
+			var record cachePointer
+			if json.Unmarshal([]byte(value), &record) != nil || record.Key != key || record.Handle == "" {
+				continue
+			}
+
+			if pointer {
+				current = record.Handle
+
+				continue
+			}
+
+			handles = append(handles, record.Handle)
+			if record.UsedAt.After(used[record.Handle]) {
+				used[record.Handle] = record.UsedAt
+			}
+		}
+	}
+
+	if current == "" {
+		return nil, nil
+	}
+
+	slices.Sort(handles)
+	handles = slices.Compact(handles)
+
+	var reasons []GenerationReason
+
+	for _, handle := range handles {
+		if handle == current {
+			continue
+		}
+
+		reason := GenerationReason{Handle: handle}
+
+		switch {
+		case held[handle]:
+			reason.Reason = ReasonHeld
+		case now.Sub(used[handle]) < supersededGrace:
+			reason.Reason = ReasonFresh
+		default:
+			reason.Reason, reason.Detail = c.supersededHold(ctx, handle)
+		}
+
+		if reason.Reason != ReasonGone {
+			reasons = append(reasons, reason)
+		}
+	}
+
+	return reasons, nil
+}
+
+// supersededHold asks rbd what keeps a superseded generation nothing in the index
+// holds.
+func (c *Client) supersededHold(ctx context.Context, handle string) (SupersededReason, string) {
+	_, name, _ := strings.Cut(handle, "/")
+
+	mapped, err := c.mappedDevices(ctx, name)
+	if err != nil {
+		return ReasonUnread, err.Error()
+	}
+
+	if len(mapped) > 0 {
+		return ReasonMapped, strings.Join(mapped, ", ")
+	}
+
+	out, err := c.rbdCmd(ctx, true, "snap", "ls", "--all", handle)
+	if err != nil && isNoSuchFile(err) {
+		return ReasonGone, ""
+	}
+
+	if err != nil {
+		return ReasonUnread, err.Error()
+	}
+
+	var snapshots []struct {
+		ID *uint64 `json:"id"`
+	}
+	if err := json.Unmarshal(out, &snapshots); err != nil || snapshots == nil {
+		return ReasonUnread, "rbd did not list its snapshots as json"
+	}
+
+	for _, snapshot := range snapshots {
+		if snapshot.ID == nil {
+			return ReasonUnread, "rbd listed a snapshot without its id"
+		}
+
+		out, err := c.rbdCmd(ctx, true, "children", "--all", handle, "--snap-id",
+			strconv.FormatUint(*snapshot.ID, 10))
+		if err != nil {
+			return ReasonUnread, err.Error()
+		}
+
+		var children []struct {
+			Image string `json:"image"`
+			Trash bool   `json:"trash"`
+		}
+		if err := json.Unmarshal(out, &children); err != nil || children == nil {
+			return ReasonUnread, "rbd did not list its clones as json"
+		}
+
+		if len(children) > 0 {
+			where := ""
+			if children[0].Trash {
+				where = " (in the trash)"
+			}
+
+			return ReasonClone, children[0].Image + where
+		}
+	}
+
+	return ReasonSweep, ""
 }

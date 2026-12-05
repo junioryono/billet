@@ -867,6 +867,14 @@ func (s *CacheService) releaseCASVolume(
 			return false, err
 		}
 
+		// ITS CANDIDATE GOES WITH IT, unless a publication of it is unsettled.
+		if err := s.discardCandidate(ctx, hv.Volume.Key, &journal.CandidateName, journal.Unsettled,
+			func() error { return s.persistSession(session) }); err != nil {
+			s.log.Warn("could not give back the candidate of an abandoned cache publication; the store's "+
+				"eviction takes it once this session has ended", "instance", session.instance, "kind", hv.Kind,
+				"error", err)
+		}
+
 		return s.discardCASVolumes(ctx, session, hv, true)
 	}
 	switch journal.Phase {
@@ -1006,7 +1014,14 @@ func (s *CacheService) mergeCASVolume(
 		if !s.sessionKindAllowed(ctx, session, hv.Kind) {
 			return release(errors.New("the cache was disabled before its publication"))
 		}
+		// UNSETTLED BEFORE THE CALL, so a crash in it leaves a candidate no abandonment
+		// gives back, and settled by an answer that says it did not land.
+		hv.Journal.Unsettled = true
+		if err := s.persistSession(session); err != nil {
+			return release(err)
+		}
 		err := s.store.PublishCAS(ctx, key, current, candidate, lease, fence)
+		hv.Journal.Unsettled = !publicationSettled(err)
 		s.countedPublish(session.instance, err)
 		if err != nil {
 			return release(fmt.Errorf("publish: %w", err))
@@ -1017,7 +1032,8 @@ func (s *CacheService) mergeCASVolume(
 
 	// snapshot is one step of the publication, counted as every other is.
 	snapshot := func(volume storecontract.Volume) (storecontract.Candidate, error) {
-		candidate, err := s.store.Snapshot(ctx, volume)
+		candidate, err := s.snapshotNamed(ctx, volume, &hv.Journal.CandidateName, &hv.Journal.Unsettled,
+			func() error { return s.persistSession(session) })
 		s.countedPublication(session.instance, "a cache snapshot", err)
 
 		return candidate, err

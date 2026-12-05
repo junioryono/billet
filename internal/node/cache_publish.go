@@ -65,6 +65,15 @@ type publishJournal struct {
 	Consumed bool   `json:"consumed,omitempty"`
 	Attempts int    `json:"attempts,omitempty"`
 	Reason   string `json:"reason,omitempty"`
+	// CandidateName is the candidate the publication makes, or made, written before
+	// its Snapshot (storecontract.NamedCandidates): a crash at any point leaves the name
+	// of what may exist, and the candidate is discarded once the publication is given
+	// up (#1523). Unsettled says a PublishCAS of it may have landed and not been
+	// answered, written before the call and cleared by an answer that says it did not
+	// land: such a candidate is never discarded here, and the store's eviction takes it
+	// once no session names it, by which time any late write has landed.
+	CandidateName string `json:"candidate_name,omitempty"`
+	Unsettled     bool   `json:"unsettled,omitempty"`
 }
 
 // publishDeferred advances one authorised attachment of a closed session as
@@ -83,11 +92,20 @@ func (s *CacheService) publishDeferred(
 		attachment.Journal = journal
 	}
 
+	persist := func() error { return s.persistSession(session) }
 	abandon := func(reason string) (bool, error) {
 		journal.Phase, journal.Reason = phaseAbandoned, reason
 		s.log.Info("a cache publication was abandoned; the writes are discarded",
 			"instance", session.instance, "slot", slot, "key", attachment.Volume.Key,
 			"reason", reason)
+
+		// ITS CANDIDATE GOES WITH IT, unless a publication of it is unsettled.
+		if err := s.discardCandidate(ctx, attachment.Volume.Key, &journal.CandidateName, journal.Unsettled,
+			persist); err != nil {
+			s.log.Warn("could not give back the candidate of an abandoned cache publication; the store's "+
+				"eviction takes it once this session has ended", "instance", session.instance, "slot", slot,
+				"key", attachment.Volume.Key, "error", err)
+		}
 
 		return true, s.persistSession(session)
 	}
@@ -134,7 +152,8 @@ func (s *CacheService) publishDeferred(
 		if err := s.persistSession(session); err != nil {
 			return false, err
 		}
-		candidate, err := s.store.Snapshot(ctx, attachment.Volume)
+		candidate, err := s.snapshotNamed(ctx, attachment.Volume, &journal.CandidateName, &journal.Unsettled,
+			persist)
 		s.countedPublication(session.instance, "a cache snapshot", err)
 		if errors.Is(err, storecontract.ErrVolumeGone) {
 			// NOTHING IS LEFT TO RETRY: an earlier attempt's failure took the clone,
@@ -184,7 +203,7 @@ func (s *CacheService) publishDeferred(
 
 		return abandon(reason)
 	}
-	journal.Phase = phasePublishing
+	journal.Phase, journal.Unsettled = phasePublishing, true
 	if err := s.persistSession(session); err != nil {
 		return false, errors.Join(err, s.releaseWriter(ctx, lease, fence))
 	}
@@ -208,6 +227,7 @@ func (s *CacheService) publishDeferred(
 
 		return allowed
 	})
+	journal.Unsettled = !publicationSettled(err)
 	if errors.Is(err, errPublicationRefused) {
 		if err := s.releaseWriter(ctx, lease, fence); err != nil {
 			s.log.Warn("could not release a cache writer", "key", key, "error", err)

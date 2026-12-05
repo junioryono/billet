@@ -1277,6 +1277,15 @@ func (s *CacheService) cleanupSession(
 				continue
 			}
 		}
+		// A CANDIDATE ITS FINALIZATION NAMED AND NEVER MADE A RECEIPT'S, a crash between
+		// the two having left it (#1523).
+		if err := s.discardCandidate(ctx, archive.StoreKey, &archive.CandidateName, false,
+			func() error { return s.persistSession(session) }); err != nil {
+			failures = append(failures, fmt.Errorf("actions cache %s give back its candidate: %w", id, err))
+			archive.mu.Unlock()
+
+			continue
+		}
 		if err := s.store.Discard(ctx, archive.Volume); err != nil {
 			failures = append(failures, fmt.Errorf("actions cache %s discard: %w", id, err))
 			archive.mu.Unlock()
@@ -1308,6 +1317,21 @@ func (s *CacheService) cleanupSession(
 			if err := s.store.ReleaseWriter(releaseCtx, receipt.Lease, receipt.Fence); err != nil {
 				s.log.Warn("could not give back an unpublished Actions cache entry's writer; it ends with its lease",
 					"instance", session.instance, "key", receipt.StoreKey, "error", err)
+			}
+		}
+		// AND ITS CANDIDATE, which no publication answered as current (#1523): one that
+		// landed is kept by the store's record of it, and one whose publication is
+		// unsettled is the store's eviction's once this session has ended.
+		if receipt.Upload == "" && !receipt.OK && !receipt.CandidateGone && releaseCtx.Err() == nil {
+			name := candidateNameOf(receipt.Candidate.Handle)
+			if err := s.discardCandidate(releaseCtx, receipt.StoreKey, &name, receipt.Unsettled, func() error {
+				receipt.CandidateGone = true
+
+				return s.persistSession(session)
+			}); err != nil {
+				s.log.Warn("could not give back an unpublished Actions cache entry's candidate; the store's "+
+					"eviction takes it once this session has ended", "instance", session.instance,
+					"key", receipt.StoreKey, "error", err)
 			}
 		}
 	}
