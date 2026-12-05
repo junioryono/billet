@@ -521,7 +521,7 @@ func TestNoHomeNamesNoPersistedDirectories(t *testing.T) {
 
 	// NOTHING TO PERSIST WITHOUT A HOME, so nothing a golden older than the links fails to do.
 	if inst.HomePersistUnsupported {
-		t.Error("a workspace with no home answered its home persisting nothing")
+		t.Error("a workspace with no home answered that its golden predates the persisted directories' links")
 	}
 
 	body, ok := vmm.bodyPut("/mmds")

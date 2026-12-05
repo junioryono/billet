@@ -59,7 +59,8 @@ func TestTheWorkspaceLinksItsHomesPersistedDirectoriesAsItsAccount(t *testing.T)
 	}{
 		{name: "no list", calls: []string{"fetch home-persist"}},
 		{name: "a list", persist: list, status: "0", calls: []string{"fetch home-persist", run},
-			said: []string{linked}, unsaid: []string{unknown, cut}},
+			said:   []string{linked, "billet-agent: not persisted .config/gcloud: link_in_path"},
+			unsaid: []string{unknown, cut, "of no entry"}},
 		{name: "a read that got no answer, then the list", persist: "?-" + list, status: "0",
 			calls: []string{"fetch home-persist", "remint", "fetch home-persist", run},
 			said:  []string{linked}, unsaid: []string{unknown}},
@@ -132,6 +133,12 @@ remint() {
 }
 sleep() {
 	echo "sleep $*" >>"$SLEEPS"
+	# A STUCK STAND-IN HAS WRITTEN ITS LINE BEFORE THE FIRST POLL IS COUNTED, however slowly a
+	# loaded machine starts it.
+	if [ "$STATUS" = stuck ]; then
+		local i=0
+		while [ ! -e "$READY" ] && [ "$i" -lt 500 ]; do command sleep 0.01; i=$((i + 1)); done
+	fi
 	command sleep 0.02
 }
 kill() {
@@ -154,11 +161,12 @@ fetch() {
 timeout() {
 	echo "timeout ${*//$GUEST_BILLET/BILLET}" >>"$CALLS"
 	case "$STATUS" in
-	0) echo "persisted .aws/sso" ;;
+	0) printf 'persisted .aws/sso\nnot persisted .config/gcloud: link_in_path\n' ;;
 	1) echo "billet guest home persist: the home is not mounted" >&2 ;;
 	124 | 137) printf 'persisted .aws/sso\nnot persisted .kube: fail' ;;
 	stuck)
 		echo "persisted .aws/sso"
+		: >"$READY"
 		while [ ! -e "$RELEASE" ]; do command sleep 0.05; done
 		: >"$GONE"
 		;;
@@ -182,7 +190,7 @@ echo after >>"$CALLS"
 			cmd.Env = append(os.Environ(), "CALLS="+calls, "SAID="+said, "PERSIST="+tc.persist, "STATUS="+tc.status,
 				"GUEST_BILLET="+billet, "REMINTED="+filepath.Join(dir, "reminted"), "BILLET_PERSIST_OUT="+out,
 				"BILLET_PERSIST_BOUND="+cmp.Or(tc.bound, "1"), "RELEASE="+release, "KILLS="+kills, "GONE="+gone,
-				"SLEEPS="+sleeps)
+				"SLEEPS="+sleeps, "READY="+filepath.Join(dir, "ready"))
 
 			if raw, err := cmd.CombinedOutput(); err != nil {
 				t.Fatalf("the block failed the workspace's branch, or waited past its bound: %v\n%s", err, raw)

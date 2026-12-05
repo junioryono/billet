@@ -167,7 +167,8 @@ func TestALinkElsewhereIsKept(t *testing.T) {
 func TestTheHomesDirectoryIsHeldPrivate(t *testing.T) {
 	f := newPersistFixture(t)
 
-	modes := map[string]os.FileMode{".aws/sso": 0o755, ".kube": 0o500, ".docker": 0o300, ".npm": 0o000}
+	modes := map[string]os.FileMode{".aws/sso": 0o755, ".kube": 0o500, ".docker": 0o300, ".npm": 0o000,
+		".m2": 0o700 | os.ModeSticky}
 
 	for dir, mode := range modes {
 		path := filepath.Join(f.home, "persist", dir)
@@ -182,13 +183,15 @@ func TestTheHomesDirectoryIsHeldPrivate(t *testing.T) {
 
 	// A COMPONENT THE ACCOUNT MAY SEARCH AND NOT READ (0300) OR NEITHER (0000) IS ITS OWN,
 	// passed by a handle that reads nothing and put back to 0700.
-	out, err := PersistHome(f.home, f.own, []string{".aws/sso", ".kube", ".docker", ".npm"}, nil)
-	if err != nil || reasons(out) != ".aws/sso=linked .kube=linked .docker=linked .npm=linked" {
+	out, err := PersistHome(f.home, f.own, []string{".aws/sso", ".kube", ".docker", ".npm", ".m2"}, nil)
+	if err != nil || reasons(out) != ".aws/sso=linked .kube=linked .docker=linked .npm=linked .m2=linked" {
 		t.Fatalf("PersistHome = %s, %v", reasons(out), err)
 	}
 
 	for dir := range modes {
-		if st, err := os.Stat(filepath.Join(f.home, "persist", dir)); err != nil || st.Mode().Perm() != 0o700 {
+		// EVERY MODE BIT, sticky, setuid and setgid among them.
+		if st, err := os.Stat(filepath.Join(f.home, "persist", dir)); err != nil ||
+			st.Mode()&(os.ModePerm|os.ModeSticky|os.ModeSetuid|os.ModeSetgid) != 0o700 {
 			t.Errorf("the home's %s is %v (%v), want it held to 0700", dir, st, err)
 		}
 	}

@@ -2058,8 +2058,8 @@ persist_home() {
 	if [ "$persist_read" -ne 0 ] || [ -z "$persist" ]; then
 		return 0
 	fi
-	# A FILE OF ITS OWN, made new and never through what is at its name (noclobber): nothing an
-	# earlier start left is read as this one's, nor followed.
+	# A FILE OF ITS OWN, made new, 0600, in root's /run: nothing an earlier start left is read as
+	# this one's.
 	if ! mkdir -p "${persist_out%/*}" || ! rm -f "$persist_out" ||
 		! (umask 077 && set -o noclobber && : >"$persist_out"); then
 		log "the directories the owner's home persists were not linked: their outcome could not be written"
@@ -2088,7 +2088,7 @@ persist_home() {
 	# what a full /run joined to a line cut short) is said as of no entry. A last line with no
 	# newline is one cut short (billet writes each whole): said as that, never as the outcome
 	# it begins like, which may name another entry.
-	local persist_outcome='^(persisted|not persisted) [A-Za-z0-9._/-]+(: [a-z_]+)?$'
+	local LC_ALL=C persist_outcome='^(persisted [A-Za-z0-9._/-]+|not persisted [A-Za-z0-9._/-]+: (exists|link_in_path|failed))$'
 	while IFS= read -r persist_line; do
 		if [ -z "$persist_line" ]; then
 			continue

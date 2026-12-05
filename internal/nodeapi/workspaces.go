@@ -552,8 +552,8 @@ type HomeDelivery struct {
 	Ceph *CephHomeDelivery `json:"ceph,omitempty"`
 	// Persist are the directories under the workspace account's ~ the home keeps, from
 	// VersionHomePersist (#1339): server.workspaces.homes.persist, held to
-	// config.CheckHomePersist, on a start alone, and refused on anything a destroy or a
-	// removal names.
+	// config.CheckHomePersist, on a launch or a fork alone, and refused on anything a destroy
+	// or a removal names.
 	Persist []string `json:"persist,omitempty"`
 }
 
