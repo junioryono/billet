@@ -1865,6 +1865,13 @@ func metadata(spec provider.Spec) (map[string]any, error) {
 			billet["workspace-name"] = spec.Workspace.Name
 		}
 
+		// THE OWNER'S GITHUB ID, beside their login, from which the guest gives git their
+		// identity and GitHub's noreply address (#1521). An optional key: a guest given none
+		// gives git no identity, and an image older than this reads none.
+		if spec.Workspace.OwnerID > 0 {
+			billet["owner-id"] = strconv.FormatInt(spec.Workspace.OwnerID, 10)
+		}
+
 		// THE GOLDEN IT IS RESTORED FROM, which the guest names in what it writes of which
 		// workspace it is (#518). An optional key: an image older than this writes nothing of
 		// it, and a resume, which restores its own suspension, names none.

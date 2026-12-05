@@ -18,11 +18,15 @@ func TestAForkThatTakesNoTaskIsRefusedItsPrompt(t *testing.T) {
 	for name, c := range map[string]struct {
 		revision int
 		prompt   string
-		refused  bool
+		refused  error
 	}{
-		"an older golden asked a prompt":      {guesthold.ForkRevision, "Fix the flaky test.", true},
-		"an older golden asked nothing":       {guesthold.ForkRevision, "", false},
-		"this billet's golden asked a prompt": {guesthold.TaskRevision, "Fix the flaky test.", false},
+		"an older golden asked a prompt": {guesthold.ForkRevision, "Fix the flaky test.", errTaskUnsupported},
+		"an older golden asked nothing":  {guesthold.ForkRevision, "", nil},
+		"a golden that takes a task but neither trusts nor identifies, asked a prompt": {guesthold.UnattendedRevision - 1,
+			"Fix the flaky test.", errUnattendedUnsupported},
+		"a golden that takes a task but neither trusts nor identifies, asked nothing": {guesthold.UnattendedRevision - 1,
+			"", nil},
+		"this billet's golden asked a prompt": {guesthold.UnattendedRevision, "Fix the flaky test.", nil},
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
@@ -42,21 +46,61 @@ func TestAForkThatTakesNoTaskIsRefusedItsPrompt(t *testing.T) {
 
 			_, err := launch(spec)
 
+			refused := c.refused != nil
+
 			switch {
-			case c.refused && (!errors.Is(err, errTaskUnsupported) || !strings.Contains(err.Error(),
-				"build the golden again")):
-				t.Errorf("the start answered %v, want errTaskUnsupported", err)
-			case !c.refused && err != nil:
+			case refused && (!errors.Is(err, c.refused) || !strings.Contains(err.Error(), "build the golden again")):
+				t.Errorf("the start answered %v, want %v", err, c.refused)
+			case !refused && err != nil:
 				t.Errorf("the start answered %v, want it started", err)
 			}
 
-			if _, found, ferr := h.p.Find(t.Context(), theInstance); ferr != nil || found == c.refused {
-				t.Errorf("the fork is found %t (%v), want %t", found, ferr, !c.refused)
+			if _, found, ferr := h.p.Find(t.Context(), theInstance); ferr != nil || found == refused {
+				t.Errorf("the fork is found %t (%v), want %t", found, ferr, !refused)
 			}
 
 			// A REFUSED FORK IS NEVER RELEASED, so its agent never starts.
-			if want := map[bool]int32{true: 0, false: 1}[c.refused]; released.Load() != want {
+			if want := map[bool]int32{true: 0, false: 1}[refused]; released.Load() != want {
 				t.Errorf("the fork was released %d times, want %d", released.Load(), want)
+			}
+		})
+	}
+}
+
+// THE OWNER'S GITHUB ID REACHES THE GUEST BESIDE THEIR LOGIN (#1521), from which it gives git
+// their identity; a workspace with no id recorded is given none.
+func TestTheOwnersIDReachesTheMetadataBesideTheirLogin(t *testing.T) {
+	t.Parallel()
+
+	for name, id := range map[string]int64{"recorded": 583231, "none recorded": 0} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			_, r, launch := homeHarness(t)
+
+			spec := aHomeSpec(t)
+			spec.Workspace.Owner, spec.Workspace.OwnerID = "octocat", id
+
+			if _, err := launch(spec); err != nil {
+				t.Fatalf("LaunchWorkspace: %v", err)
+			}
+
+			body, ok := r.vmm().bodyPut("/mmds")
+			if !ok {
+				t.Fatal("the restore placed no metadata")
+			}
+
+			if got := metadataValue(body, "owner"); got != "octocat" {
+				t.Errorf("the metadata names the owner %q", got)
+			}
+
+			got, has := billetKeys(body)["owner-id"]
+
+			switch {
+			case id > 0 && got != "583231":
+				t.Errorf("the metadata names the owner's id %v, want 583231 as a string", got)
+			case id == 0 && has:
+				t.Errorf("a workspace with no id recorded was given one: %v", got)
 			}
 		})
 	}
