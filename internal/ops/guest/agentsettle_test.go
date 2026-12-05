@@ -9,7 +9,6 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
-	"testing/synctest"
 	"time"
 
 	"github.com/junioryono/billet/internal/guestcheckout"
@@ -119,7 +118,7 @@ func TestASettlesStartAgainIsByItsUnitsState(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
-			synctest.Test(t, func(t *testing.T) {
+			forkSafeBubble(t, func(t *testing.T) {
 				settleCase(t, c.states, c.begun, c.end, c.onReload, c.reloadErr,
 					c.notEnded, c.handed, c.ok, c.reloads)
 			})
@@ -328,7 +327,7 @@ func TestARestartHeldBackBySettleSaysSo(t *testing.T) {
 func TestASettleNamesTheAttemptItEnds(t *testing.T) {
 	t.Parallel()
 
-	synctest.Test(t, func(t *testing.T) {
+	forkSafeBubble(t, func(t *testing.T) {
 		st := newSettled(t, unitActive)
 
 		if err := st.s.ending(); err != nil {
@@ -476,7 +475,7 @@ func mustJSON(t *testing.T, v any) []byte {
 func TestASettlesRestartWaitsOutAnEndingSession(t *testing.T) {
 	t.Parallel()
 
-	synctest.Test(t, func(t *testing.T) {
+	forkSafeBubble(t, func(t *testing.T) {
 		asks := 0
 		ending := func(context.Context) (bool, error) { asks++; return asks < 4, nil }
 
@@ -541,7 +540,7 @@ func TestAStartASettleEndedIsTheSettles(t *testing.T) {
 func TestAnExitChosenAsTheRestartWaitedStands(t *testing.T) {
 	t.Parallel()
 
-	synctest.Test(t, func(t *testing.T) { testAnExitChosenAsTheRestartWaitedStands(t) })
+	forkSafeBubble(t, func(t *testing.T) { testAnExitChosenAsTheRestartWaitedStands(t) })
 }
 
 func testAnExitChosenAsTheRestartWaitedStands(t *testing.T) {
@@ -595,7 +594,7 @@ func testAnExitChosenAsTheRestartWaitedStands(t *testing.T) {
 func TestAWaitsBoundHoldsItsQuestions(t *testing.T) {
 	t.Parallel()
 
-	synctest.Test(t, func(t *testing.T) {
+	forkSafeBubble(t, func(t *testing.T) {
 		blocks := func(ctx context.Context) (bool, error) {
 			<-ctx.Done()
 
