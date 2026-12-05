@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/junioryono/billet/internal/appevent"
 	"github.com/junioryono/billet/internal/browser"
 	"github.com/junioryono/billet/internal/config"
 	"github.com/junioryono/billet/internal/workspace"
@@ -386,6 +387,28 @@ func TestNeedsSignInIsRaisedOncePerSignOut(t *testing.T) {
 
 	if !record(t, runOf(t), browser.SignInSignedOut, "") {
 		t.Error("a sign-out after a proved sign-in did not raise context.needs_sign_in")
+	}
+
+	// THE APPLICATION'S LOG SAYS IT TWICE, once a sign-out, each naming the context by both
+	// its ids and when it was probed, and nothing of the page.
+	var told []told
+
+	for _, e := range eventsOf(t, f.a, c.ApplicationID) {
+		if e.Type == appevent.ContextNeedsSignIn {
+			told = append(told, e)
+		}
+	}
+
+	if len(told) != 2 {
+		t.Fatalf("the log told context.needs_sign_in %d times, want 2", len(told))
+	}
+
+	for _, e := range told {
+		if e.Data["context_id"] != c.ID || e.Data["external_id"] != c.ExternalID || e.Data["probed_at"] == "" ||
+			len(e.Data) != 3 {
+			t.Errorf("context.needs_sign_in says %v, want its context %s (%s) and when it was probed", e.Data, c.ID,
+				c.ExternalID)
+		}
 	}
 }
 

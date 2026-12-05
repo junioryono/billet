@@ -57,6 +57,7 @@ adr-049-one-egress-owner
 adr-050-embeddable-live-view
 adr-051-sharing-a-workspace
 adr-052-scheduled-workspaces
+adr-053-application-events
 ```
 
 | Record | Decides |
@@ -113,3 +114,4 @@ adr-052-scheduled-workspaces
 | [ADR-050](adr-050-embeddable-live-view.md) | why an application's end user is shown a session's live view in an anonymous page the edge serves, handed its token by `postMessage` or the React Native wrapper's injected call and never in a URL; why the page's frame-ancestors are its application's embed origins, set by the operator or the application, and `'none'` whenever they cannot be proved; why a phone types through a native field mirroring the remote one; and why each view is held to a bandwidth budget between frames |
 | [ADR-051](adr-051-sharing-a-workspace.md) | how an owner shares a workspace with a person or with its repository's writers, as viewer or collaborator; why a share is proved again through GitHub at every use and revoked at once; why a collaborator is told they drive the agent on the owner's sign-in; and why an application's sign-in is brokered for the owner alone |
 | [ADR-052](adr-052-scheduled-workspaces.md) | why a schedule is its owner's request made in advance, fired once a slot by the controller and proved again by GitHub's ids before each run's workspace is created; why could-not-tell holds a run until its grace rather than starting it late; why the prompt rides only a launch that begins its conversation, and reaches the agent's command through a root-written file rather than tmux's; why the guest's word ends only its own run, and GitHub's says which pull request it opened |
+| [ADR-053](adr-053-application-events.md) | why an application's events are written in the transaction of the change each tells, from a closed set carrying nothing a guest or a site wrote; why each application's stream is numbered by a counter on its row; why its operator, never a key, sets its webhook, kept sealed; and why a delivery is signed as Standard Webhooks describes, sent through the alerts' bounded sender, retried eight times over about three hours and then reported |

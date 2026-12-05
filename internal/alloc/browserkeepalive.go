@@ -8,6 +8,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/junioryono/billet/internal/appevent"
 	"github.com/junioryono/billet/internal/browser"
 	"github.com/junioryono/billet/internal/state"
 	"github.com/junioryono/billet/internal/state/ledgerdb"
@@ -545,9 +546,13 @@ func (a *Allocator) endKeepAliveRunTx(ctx context.Context, q state.WriteOps, run
 }
 
 // contextNeedsSignInTx raises context.needs_sign_in for an application's context (#1028),
-// in the transaction that recorded the sign-out.
-func (a *Allocator) contextNeedsSignInTx(_ context.Context, _ state.WriteOps, _, _, _ string, _ time.Time) error {
-	return nil
+// in the transaction that recorded the sign-out: its context by id and by the external id
+// the application chose, and when it was probed, never what the page showed.
+func (a *Allocator) contextNeedsSignInTx(ctx context.Context, q state.WriteOps, applicationID, contextID,
+	externalID string, probedAt time.Time,
+) error {
+	return a.appendEventTx(ctx, q, appevent.Event{ApplicationID: applicationID, Type: appevent.ContextNeedsSignIn,
+		Data: appevent.Data{ContextID: contextID, ExternalID: externalID, ProbedAt: probedAt}})
 }
 
 // standingContextTx reads one of an application's standing contexts: another application's,

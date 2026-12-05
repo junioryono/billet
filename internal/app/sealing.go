@@ -585,6 +585,13 @@ func DataKeyFor(ctx context.Context, a *alloc.Allocator, ring sealing.Ring, doma
 			"never here")
 	}
 
+	// AN APPLICATION'S WEBHOOK'S DATA KEY IS MADE ONLY WHILE ITS APPLICATION STANDS (#1028),
+	// by the webhook's own path (webhookDataKey), so a removed application never has one
+	// again.
+	if domain == sealing.DomainApplicationWebhooks {
+		return alloc.DataKey{}, errors.New("an application's webhook data key is made with its webhook, never here")
+	}
+
 	for range prepareAttempts {
 		dk, err := a.ExistingDataKey(ctx, string(domain), owner)
 		if err == nil || !errors.Is(err, alloc.ErrNoDataKey) {

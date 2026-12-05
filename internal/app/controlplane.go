@@ -775,6 +775,11 @@ func (c *Controller) Schedule(
 		}
 
 		c.loops.Background("browser sessions", browsers.Run)
+
+		// AND WHAT APPLICATIONS' EVENTS OWE THEIR WEBHOOKS (#1028), on a loop of its own: a
+		// destination that hangs holds no session and no transaction, and only the
+		// controller sends, since a delivery's record is a write the claim's fence holds.
+		c.loops.Background("application webhooks", newWebhookDeliverer(cp.cfg, cp.allocator, cp.deployment).Run)
 	}
 
 	// AND THE SCHEDULES (#1321), on a loop of their own: only the controller fires a slot

@@ -296,6 +296,8 @@ type cdpLedger interface {
 	) ([]alloc.EndedBrowserLiveView, error)
 	ApplicationKey(ctx context.Context, id string) (alloc.ApplicationKey, error)
 	BrowserViewAdmission(ctx context.Context, id string) (alloc.BrowserViewAdmission, error)
+	// OpenBrowserView is a live view's last admission and the record of its open (#1028).
+	OpenBrowserView(ctx context.Context, id, sessionID, computeID string) (browser.Session, error)
 	// The embed origins a session's viewer page may be framed by (#1026).
 	BrowserSessionEmbedOrigins(ctx context.Context, id string) ([]string, error)
 }
@@ -336,7 +338,7 @@ func (e *edgeBrowserCDP) OpenCDP(ctx context.Context, g *webauth.Grant, id strin
 	*api.Refusal,
 ) {
 	o, refused := e.openStream(ctx, g.Principal.ApplicationID, id, nodeapi.StreamBrowserCDP,
-		g.Permits(webauth.ScopeBrowserContexts), e.sessionNow(id))
+		g.Permits(webauth.ScopeBrowserContexts), false, e.sessionNow(id))
 	if refused != nil {
 		return nil, refused
 	}
@@ -374,31 +376,27 @@ func (e *edgeBrowserCDP) OpenView(ctx context.Context, ref edge.ViewRef) (*edge.
 		kind = nodeapi.StreamBrowserInput
 	}
 
-	// THE LAST READ IS ONE STATEMENT, the token, its session and its key together, judged
-	// by one sample of the allocator's clock: a release, a revocation or a removal committed
-	// while the stream opened is seen.
+	// THE LAST ADMISSION IS ONE TRANSACTION, the token, its session and its key read
+	// together and judged by one sample of the allocator's clock, so a release, a revocation
+	// or a removal committed while the stream opened is seen; and only once admitted is the
+	// open recorded and told to the application (#1028), so a view refused has no event and
+	// one opened has exactly one.
 	// A VIEW OF A CONTEXT'S SESSION WAS ADMITTED AT ITS MINT, which the ledger refuses to a
 	// key without browser:contexts.
-	o, refused := e.openStream(ctx, ref.ApplicationID, ref.SessionID, kind, true,
-		func(open context.Context) (browser.Session, *api.Refusal) {
-			adm, err := e.a.BrowserViewAdmission(open, ref.ViewID)
+	o, refused := e.openStream(ctx, ref.ApplicationID, ref.SessionID, kind, true, true,
+		func(open context.Context, computeID string) (browser.Session, *api.Refusal) {
+			s, err := e.a.OpenBrowserView(open, ref.ViewID, ref.SessionID, computeID)
 
 			switch {
 			case errors.Is(err, alloc.ErrBrowserLiveViewNotFound):
 				return browser.Session{}, refuseViewNotFound
+			case errors.Is(err, alloc.ErrBrowserViewNotRunning):
+				return browser.Session{}, refuseCDPNotRunning
 			case err != nil:
 				return browser.Session{}, refuseCDPUnread
 			}
 
-			now := e.clock()
-			v, k := &adm.View, &adm.Key
-
-			if v.SessionID != ref.SessionID || !v.Mode.Valid() || !v.OpensAt(now) ||
-				k.ApplicationID != v.ApplicationID || !k.StandsAt(now) {
-				return browser.Session{}, refuseViewNotFound
-			}
-
-			return adm.Session, nil
+			return s, nil
 		})
 	if refused != nil {
 		return nil, refused
@@ -514,8 +512,8 @@ func (e *edgeBrowserCDP) Now() time.Time { return e.clock() }
 
 // sessionNow is the last read of a stream's session alone: its row, as a CDP stream
 // judges it.
-func (e *edgeBrowserCDP) sessionNow(id string) func(context.Context) (browser.Session, *api.Refusal) {
-	return func(open context.Context) (browser.Session, *api.Refusal) {
+func (e *edgeBrowserCDP) sessionNow(id string) func(context.Context, string) (browser.Session, *api.Refusal) {
+	return func(open context.Context, _ string) (browser.Session, *api.Refusal) {
 		s, err := e.a.BrowserSession(open, id)
 
 		switch {
@@ -534,8 +532,13 @@ func (e *edgeBrowserCDP) sessionNow(id string) func(context.Context) (browser.Se
 // caller that may reach a context (contexts): its use recorded, and then last the session
 // read again through last, which may read more beside it, so a release committed while it
 // opened admits none. The stream's life ends when its session stops running.
+//
+// A last that writes (lastWrites) records what it admits, a live view's open (#1028), so
+// THE OPEN'S BOUND IS ASKED BEFORE IT, NEVER AFTER: a write committed is never followed by
+// a refusal of what it recorded. Its own transaction runs within the bound, so one that
+// overran it committed nothing.
 func (e *edgeBrowserCDP) openStream(ctx context.Context, applicationID, id string, kind nodeapi.StreamKind,
-	contexts bool, last func(context.Context) (browser.Session, *api.Refusal),
+	contexts, lastWrites bool, last func(open context.Context, computeID string) (browser.Session, *api.Refusal),
 ) (*openedStream, *api.Refusal) {
 	s, err := e.a.BrowserSession(ctx, id)
 
@@ -583,16 +586,24 @@ func (e *edgeBrowserCDP) openStream(ctx context.Context, applicationID, id strin
 	// activity, which its idle timeout runs from.
 	e.used(open, id)
 
+	// A LAST THAT WRITES IS NOT BEGUN PAST THE OPEN'S BOUND.
+	if lastWrites && (open.Err() != nil || !time.Now().Before(openBy)) {
+		abort()
+
+		return nil, refuseCDPUnread
+	}
+
 	// READ AGAIN ONCE IT OPENED AND ITS USE IS RECORDED, the last thing before it is handed
 	// over: a release committed while the stream opened, which may take its whole bound,
 	// or while its use was recorded, admits no stream.
-	again, refused := last(open)
+	again, refused := last(open, cmp.ID)
 
 	switch {
 	case refused != nil:
 	// A LAST READ THAT ANSWERED PAST THE OPEN'S BOUND ADMITS NOTHING, however it answered:
-	// asked of the time itself, since the context's own timer may not have run yet.
-	case open.Err() != nil || !time.Now().Before(openBy):
+	// asked of the time itself, since the context's own timer may not have run yet. A last
+	// that wrote was asked its bound before it, and its transaction held it.
+	case !lastWrites && (open.Err() != nil || !time.Now().Before(openBy)):
 		refused = refuseCDPUnread
 	case again.ApplicationID != applicationID:
 		refused = refuseCDPNotFound

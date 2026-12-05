@@ -1,0 +1,183 @@
+package fleetops
+
+import (
+	"encoding/json"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/junioryono/billet/internal/alloc"
+	"github.com/junioryono/billet/internal/app"
+	"github.com/junioryono/billet/internal/config"
+	"github.com/junioryono/billet/internal/state"
+)
+
+const webhookDeployment = "0123456789abcdef0123456789abcdef"
+
+// webhookHost is a control plane's config over a state directory holding this
+// deployment's identity and its first sealing key, with application backend registered.
+func webhookHost(t *testing.T) string {
+	t.Helper()
+
+	stateDir := filepath.Join(t.TempDir(), "server")
+	if _, err := state.AdoptDeploymentID(stateDir, webhookDeployment); err != nil {
+		t.Fatalf("AdoptDeploymentID: %v", err)
+	}
+
+	cfgPath := writeJobsConfig(t, stateDir)
+
+	cfg, err := config.Load(cfgPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	a, _, closeDB, err := app.OpenOperatorWith(t.Context(), cfg)
+	if err != nil {
+		t.Fatalf("OpenOperatorWith: %v", err)
+	}
+
+	if _, _, _, err := app.MintSealingKey(t.Context(), a, cfg.Server.IdentityDir, webhookDeployment, "test"); err != nil {
+		t.Fatalf("MintSealingKey: %v", err)
+	}
+
+	closeDB()
+
+	apps(t, cfgPath, "", "create", "--name", "backend", "--owner", "acme")
+
+	return cfgPath
+}
+
+// The address a test sets: its path and query are the credential.
+const hookAddress = "https://hooks.example/v1/s3cr3t-path?token=t0k3n"
+
+func leaksAddress(text string) bool {
+	return strings.Contains(text, "s3cr3t") || strings.Contains(text, "t0k3n") || strings.Contains(text, "hooks.example")
+}
+
+// AN OPERATOR SETS AN APPLICATION'S WEBHOOK FROM STANDARD INPUT OR A FILE ONLY THEY READ,
+// IS SHOWN ITS SECRET ONCE ON STDOUT, AND NOTHING PRINTED SHOWS THE ADDRESS, its host
+// included; an address as an argument is refused unread, a file others can read refused.
+func TestAnOperatorSetsAWebhookAndSeesItsSecretOnce(t *testing.T) {
+	cfg := webhookHost(t)
+
+	secret, notes := apps(t, cfg, hookAddress+"\n", "webhook", "backend", "set", "--url-stdin")
+	secret = strings.TrimSpace(secret)
+
+	if !strings.HasPrefix(secret, "whsec_") || strings.Contains(secret, "\n") {
+		t.Fatalf("stdout carried %q; want the secret alone", secret)
+	}
+
+	if !strings.Contains(notes, "shown once") || strings.Contains(notes, secret) || leaksAddress(notes) {
+		t.Fatalf("stderr said %q", notes)
+	}
+
+	for _, args := range [][]string{
+		{"webhook", "backend", "set", hookAddress},
+		{"webhook", "backend", "set", "--url-file=" + hookAddress},
+		{"webhook", hookAddress, "show"},
+	} {
+		err := appsErr(t, cfg, "", args...)
+		if err == nil || !strings.Contains(err.Error(), "never given as an argument") || leaksAddress(err.Error()) {
+			t.Errorf("%v answered %v", args, err)
+		}
+	}
+
+	// A FILE OTHERS CAN READ IS REFUSED; ONE ONLY ITS OWNER READS IS TAKEN.
+	file := filepath.Join(t.TempDir(), "hook.url")
+	if err := os.WriteFile(file, []byte(hookAddress), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := appsErr(t, cfg, "", "webhook", "backend", "set", "--url-file", file); err == nil ||
+		leaksAddress(err.Error()) {
+		t.Errorf("a file others can read answered %v", err)
+	}
+
+	if err := os.Chmod(file, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	again, _ := apps(t, cfg, "", "webhook", "backend", "set", "--url-file", file)
+	if again = strings.TrimSpace(again); !strings.HasPrefix(again, "whsec_") || again == secret {
+		t.Fatalf("a second set printed %q; want a new secret", again)
+	}
+
+	// A PLAIN-HTTP ADDRESS TO ANOTHER HOST CARRIES ITS CREDENTIAL IN THE CLEAR.
+	if err := appsErr(t, cfg, "http://hooks.example/x\n", "webhook", "backend", "set", "--url-stdin"); err == nil ||
+		leaksAddress(err.Error()) {
+		t.Errorf("a plain-http address answered %v", err)
+	}
+
+	shown, _ := apps(t, cfg, "", "webhook", "backend", "show")
+	if leaksAddress(shown) || strings.Contains(shown, again) || !strings.Contains(shown, "version 2") {
+		t.Fatalf("show printed %q", shown)
+	}
+
+	asJSON, _ := apps(t, cfg, "", "webhook", "backend", "show", "--json")
+
+	var got webhookJSON
+	if err := json.Unmarshal([]byte(asJSON), &got); err != nil || !got.Configured || got.Version != 2 ||
+		leaksAddress(asJSON) {
+		t.Fatalf("show --json printed %s, %v", asJSON, err)
+	}
+}
+
+// A ROTATION PRINTS A NEW SECRET ONCE AND KEEPS THE OLD ONE SIGNING FOR ITS GRACE; A TEST
+// QUEUES AN EVENT THE WEBHOOK IS OWED; A REMOVAL GIVES UP ON IT AND LEAVES NO WEBHOOK.
+func TestAnOperatorRotatesTestsAndRemovesAWebhook(t *testing.T) {
+	cfg := webhookHost(t)
+
+	if err := appsErr(t, cfg, "", "webhook", "backend", "rotate-secret"); err == nil ||
+		!strings.Contains(err.Error(), "no webhook") {
+		t.Fatalf("a rotation with no webhook answered %v", err)
+	}
+
+	first, _ := apps(t, cfg, hookAddress, "webhook", "backend", "set", "--url-stdin")
+
+	rotated, notes := apps(t, cfg, "", "webhook", "backend", "rotate-secret")
+	if rotated = strings.TrimSpace(rotated); !strings.HasPrefix(rotated, "whsec_") ||
+		rotated == strings.TrimSpace(first) || !strings.Contains(notes, "24h") {
+		t.Fatalf("a rotation printed %q, %q", rotated, notes)
+	}
+
+	if shown, _ := apps(t, cfg, "", "webhook", "backend", "show"); !strings.Contains(shown, "still signs") {
+		t.Fatalf("show after a rotation printed %q", shown)
+	}
+
+	out, _ := apps(t, cfg, "", "webhook", "backend", "test", "--wait", "0")
+	if !strings.Contains(out, "Queued a webhook.test event") {
+		t.Fatalf("a test printed %q", out)
+	}
+
+	a := ledgerOf(t, cfg)
+
+	ap, err := a.ApplicationNamed(t.Context(), "backend")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if counts, err := a.WebhookDeliveryCounts(t.Context(), ap.ID); err != nil || counts[alloc.DeliveryPending] != 1 {
+		t.Fatalf("after a test the deliveries are %v, %v", counts, err)
+	}
+
+	removed, _ := apps(t, cfg, "", "webhook", "backend", "remove")
+	if !strings.Contains(removed, "Removed application") {
+		t.Fatalf("a removal printed %q", removed)
+	}
+
+	if counts, err := a.WebhookDeliveryCounts(t.Context(), ap.ID); err != nil || counts[alloc.DeliveryPending] != 0 ||
+		counts[alloc.DeliveryFailed] != 1 {
+		t.Fatalf("after the removal the deliveries are %v, %v", counts, err)
+	}
+
+	if shown, _ := apps(t, cfg, "", "webhook", "backend", "show"); !strings.Contains(shown, "has no webhook") ||
+		!strings.Contains(shown, "its webhook was removed") {
+		t.Fatalf("show after the removal printed %q", shown)
+	}
+
+	if err := appsErr(t, cfg, "", "webhook", "backend", "test"); err == nil ||
+		!strings.Contains(err.Error(), "no webhook") {
+		t.Fatalf("a test with no webhook answered %v", err)
+	}
+}

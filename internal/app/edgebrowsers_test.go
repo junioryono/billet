@@ -198,6 +198,10 @@ type cdpLedgerFake struct {
 	// keyReads counts the keys read, and onKey runs, under the lock, as each is read.
 	keyReads int
 	onKey    func(read int)
+	// clock is the time a view's open is judged by, the wall clock's when nil, and opened
+	// counts the opens admitted and recorded.
+	clock  func() time.Time
+	opened int
 }
 
 // BrowserSessionEmbedOrigins answers the one session's application as embedded nowhere.
@@ -267,15 +271,35 @@ func (l *cdpLedgerFake) ApplicationKey(_ context.Context, id string) (alloc.Appl
 	return k, nil
 }
 
-// BrowserViewAdmission is the token, its session and its key as one read: the key's read
-// counted and its hook run as ApplicationKey's are.
-func (l *cdpLedgerFake) BrowserViewAdmission(_ context.Context, id string) (alloc.BrowserViewAdmission, error) {
+// BrowserViewAdmission is the token, its session and its key as one read, which the edge
+// no longer asks: its open is judged and recorded in one transaction (OpenBrowserView).
+func (l *cdpLedgerFake) BrowserViewAdmission(context.Context, string) (alloc.BrowserViewAdmission, error) {
+	return alloc.BrowserViewAdmission{}, errors.New("the edge reads a view's admission through OpenBrowserView")
+}
+
+// OpenBrowserView is the token, its session and its key read as one and judged as the
+// ledger judges them (alloc.OpenBrowserView, whose own tests against a real ledger hold the
+// rule), by the fake's clock: the key's read counted and its hook run as ApplicationKey's
+// are, and a context that ended meanwhile a transaction that could not commit, recording
+// nothing. An admitted open is counted.
+func (l *cdpLedgerFake) OpenBrowserView(ctx context.Context, id, sessionID, computeID string) (browser.Session,
+	error,
+) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 
 	l.keyReads++
 	if l.onKey != nil {
 		l.onKey(l.keyReads)
+	}
+
+	if err := ctx.Err(); err != nil {
+		return browser.Session{}, err
+	}
+
+	now := time.Now()
+	if l.clock != nil {
+		now = l.clock()
 	}
 
 	for hash := range l.views {
@@ -285,14 +309,21 @@ func (l *cdpLedgerFake) BrowserViewAdmission(_ context.Context, id string) (allo
 		}
 
 		k, ok := l.keys[v.KeyID]
-		if !ok || l.session.ID != v.SessionID {
-			return alloc.BrowserViewAdmission{}, alloc.ErrBrowserLiveViewNotFound
+
+		switch {
+		case !ok, v.SessionID != sessionID, l.session.ID != v.SessionID, !v.Mode.Valid(), !v.OpensAt(now),
+			k.ApplicationID != v.ApplicationID, !k.StandsAt(now), l.session.ApplicationID != v.ApplicationID:
+			return browser.Session{}, alloc.ErrBrowserLiveViewNotFound
+		case l.session.State != browser.StateRunning, l.session.ComputeID != computeID:
+			return browser.Session{}, alloc.ErrBrowserViewNotRunning
 		}
 
-		return alloc.BrowserViewAdmission{View: v, Session: l.session, Key: k}, nil
+		l.opened++
+
+		return l.session, nil
 	}
 
-	return alloc.BrowserViewAdmission{}, alloc.ErrBrowserLiveViewNotFound
+	return browser.Session{}, alloc.ErrBrowserLiveViewNotFound
 }
 
 func newCDPLedger() *cdpLedgerFake {
@@ -750,6 +781,10 @@ func TestALiveViewsTokenOpensItsModesStream(t *testing.T) {
 
 		st.End()
 
+		if l, ok := e.a.(*cdpLedgerFake); !ok || l.opened != 1 {
+			t.Errorf("%s: the open was not recorded once", hash)
+		}
+
 		if len(streams.kinds) != 1 || streams.kinds[0] != want || ref.KeyID != "k1" || ref.ApplicationID != "app1" ||
 			ref.ViewID == "" || ref.Input != (want == nodeapi.StreamBrowserInput) {
 			t.Errorf("%s opened %v as %+v, want %s", hash, streams.kinds, ref, want)
@@ -876,8 +911,10 @@ func TestATokenExpiringAsItsKeyIsReadAdmitsNone(t *testing.T) {
 	}
 
 	streams := &cdpStreamsFake{}
+	clock := func() time.Time { mu.Lock(); defer mu.Unlock(); return now }
+	l.clock = clock
 	e := &edgeBrowserCDP{a: l, plane: streams, base: t.Context(), every: time.Minute,
-		log: slog.New(slog.DiscardHandler), now: func() time.Time { mu.Lock(); defer mu.Unlock(); return now }}
+		log: slog.New(slog.DiscardHandler), now: clock}
 
 	ref, refused := e.ResolveView(t.Context(), "s1", "h-input")
 	if refused != nil {
@@ -1009,6 +1046,38 @@ func TestALastReadPastTheOpensBoundAdmitsNone(t *testing.T) {
 
 	if got := streams.streams[0]; len(got.resets) != 1 || got.resets[0] != mux.ResetLost {
 		t.Errorf("the stream was reset %v, want reset as lost", got.resets)
+	}
+}
+
+// A VIEW'S OPEN IS NOT RECORDED PAST THE OPEN'S BOUND (#1028): its last admission writes
+// what it admits, so the bound is asked before it, and a stream that took its whole bound
+// to open is refused with nothing recorded, never recorded and then refused.
+func TestAViewsOpenIsNeverRecordedPastItsBound(t *testing.T) {
+	t.Parallel()
+
+	l := viewLedger()
+	streams := &cdpStreamsFake{during: func() { time.Sleep(300 * time.Millisecond) }}
+	e := &edgeBrowserCDP{a: l, plane: streams, base: t.Context(), every: time.Minute,
+		openWait: 100 * time.Millisecond, log: slog.New(slog.DiscardHandler)}
+
+	ref, refused := e.ResolveView(t.Context(), "s1", "h-input")
+	if refused != nil {
+		t.Fatalf("ResolveView: %v", refused)
+	}
+
+	l.mu.Lock()
+	reads := l.keyReads
+	l.mu.Unlock()
+
+	if st, refused := e.OpenView(t.Context(), ref); st != nil || refused != refuseCDPUnread {
+		t.Fatalf("a view whose stream opened past its bound = %v, %v", st, refused)
+	}
+
+	l.mu.Lock()
+	defer l.mu.Unlock()
+
+	if l.keyReads != reads || l.opened != 0 {
+		t.Fatalf("a view past its bound was admitted %d times (%d reads)", l.opened, l.keyReads-reads)
 	}
 }
 
