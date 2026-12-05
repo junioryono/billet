@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"slices"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -28,6 +29,24 @@ type Retention struct {
 	// generation's pairing, which a reap removes, and a golden whose kernel is gone
 	// can never be restored again, however much the ledger still names it.
 	Goldens []string
+	// ContractsBelow, when it is not zero, gives up the rollbacks of every guest
+	// contract below it (#1525): a verified generation of such a contract, or of none
+	// recorded, is removed unless a tier pins it or a golden is cloned from it, so a
+	// billet downgraded to that contract has no image to boot. Only an operator's
+	// explicit `billet images reap --contracts-below` sets it.
+	ContractsBelow int
+}
+
+// contractBelow says a generation's recorded contract is below limit: one recorded
+// none is, and one that is not a number is not, so it is kept.
+func contractBelow(contract string, limit int) bool {
+	if contract == "" {
+		return true
+	}
+
+	n, err := strconv.Atoi(contract)
+
+	return err == nil && n < limit
 }
 
 // Reapable is one generation and why it is being removed, or kept.
@@ -93,6 +112,13 @@ func PlanReap(
 			// A TIER SAYS IT BOOTS THIS ONE. Whether it was ever verified is not the
 			// question: somebody chose it, and the choice outranks this.
 			item.Reason = "a tier pins it"
+
+		// A CONTRACT WHOSE ROLLBACKS THE OPERATOR GAVE UP, before what verification keeps,
+		// so none of its generations is kept as a rollback; a golden still keeps its own.
+		case keep.ContractsBelow > 0 && contractBelow(contract, keep.ContractsBelow):
+			if slices.Contains(keep.Goldens, gen.Name) {
+				item.Reason = "a golden is cloned from it"
+			}
 
 		case verified[gen.Name] && keptByContract[contract] < keep.Keep:
 			keptByContract[contract]++

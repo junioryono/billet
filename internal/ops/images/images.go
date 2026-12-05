@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"maps"
 	"net"
 	"net/http"
 	"os"
@@ -21,6 +22,7 @@ import (
 	"github.com/junioryono/billet/internal/cli"
 	"github.com/junioryono/billet/internal/config"
 	"github.com/junioryono/billet/internal/deploymentid"
+	"github.com/junioryono/billet/internal/humanize"
 	"github.com/junioryono/billet/internal/provider"
 	"github.com/junioryono/billet/internal/provider/firecracker"
 	"github.com/junioryono/billet/internal/provider/tart"
@@ -1764,6 +1766,13 @@ func cmdImagesReap(ctx context.Context, env cli.Env, args []string) error {
 	dryRun := fs.Bool("dry-run", false, "print what would be removed and remove nothing")
 	kernelDir := fs.String("kernel-dir", "",
 		"where pulled kernels are kept; orphans there are reaped too (default: node config)")
+	untracked := fs.Bool("untracked", false,
+		"remove only the image's snapshots that are neither generations nor completion roots, and that no "+
+			"record names, no tier pins, nothing clones and are not its newest")
+	contractsBelow := fs.Int("contracts-below", 0,
+		"also give up every verified generation of a guest contract below this one, or of none recorded, so a "+
+			"billet downgraded to such a contract has no image to boot; at most the current contract, "+
+			firecracker.GuestContract)
 
 	rest, err := cli.ParseWithName(fs, args)
 	if err != nil {
@@ -1791,6 +1800,16 @@ func cmdImagesReap(ctx context.Context, env cli.Env, args []string) error {
 		return errors.New("billet images reap: this config names no ceph cluster")
 	}
 
+	if *untracked && *contractsBelow != 0 {
+		return errors.New("billet images reap: --untracked and --contracts-below are separate reaps; ask for one")
+	}
+
+	if current, err := strconv.Atoi(firecracker.GuestContract); *contractsBelow != 0 &&
+		(err != nil || *contractsBelow < 1 || *contractsBelow > current) {
+		return fmt.Errorf("billet images reap: --contracts-below %d is not a contract from 1 to the current %s",
+			*contractsBelow, firecracker.GuestContract)
+	}
+
 	image := rest
 	if image == "" {
 		image, err = firecrackerTierImage(cfg)
@@ -1808,12 +1827,17 @@ func cmdImagesReap(ctx context.Context, env cli.Env, args []string) error {
 		return err
 	}
 
+	if *untracked {
+		return runUntrackedReap(ctx, env, store, cfg, image, *dryRun)
+	}
+
 	dir := *kernelDir
 	if dir == "" {
 		dir = nodeKernelDir(cfg)
 	}
 
-	return runImagesReap(ctx, env, store, cfg, image, dir, *keep, *dryRun)
+	return runImagesReap(ctx, env, store, cfg, image, dir, ceph.Retention{Keep: *keep, ContractsBelow: *contractsBelow},
+		*dryRun)
 }
 
 // reapStore is what a reap needs from the cluster.
@@ -1839,6 +1863,9 @@ type reapStore interface {
 		image string,
 		generations []ceph.Generation,
 	) (map[string]bool, int, error)
+	SnapshotSizes(ctx context.Context, image string) (map[string]uint64, error)
+	PlanUntracked(ctx context.Context, image string, pinned []string) ([]ceph.UntrackedSnapshot, error)
+	ReapUntracked(ctx context.Context, image string, plan []ceph.UntrackedSnapshot, pinned []string) ([]string, error)
 }
 
 // openReapStore builds the cluster client this config names.
@@ -1865,7 +1892,7 @@ func runImagesReap(
 	store reapStore,
 	cfg *config.Config,
 	image, kernelDir string,
-	keep int,
+	keep ceph.Retention,
 	dryRun bool,
 ) error {
 	// A DRY RUN TAKES NO LOCK. It deletes nothing, so there is nothing to exclude,
@@ -1904,22 +1931,23 @@ func runImagesReap(
 		return err
 	}
 
-	// EVERY TIER'S IMAGE, not just the one being reaped: a deployment can pin
-	// several, and a generation kept for one tier is kept.
-	pinned := make([]string, 0, len(cfg.Tiers))
-	for i := range cfg.Tiers {
-		if image := cfg.Tiers[i].ImageFor(config.ProviderFirecracker); cfg.Tiers[i].AcceptsProvider(config.ProviderFirecracker) && image != "" {
-			pinned = append(pinned, image)
-		}
-	}
+	pinned := pinnedImages(cfg)
 
 	goldens, err := store.GoldenGenerations(ctx, image, all)
 	if err != nil {
 		return err
 	}
 
-	retention := ceph.Retention{Keep: keep, Pinned: pinned, Goldens: goldens}
+	retention := ceph.Retention{Keep: keep.Keep, Pinned: pinned, Goldens: goldens, ContractsBelow: keep.ContractsBelow}
 	plan := ceph.PlanReap(all, verified, contracts, retention)
+
+	// WHAT A CONTRACT'S ROLLBACKS COST TO GIVE UP, said before anything goes (#1525).
+	var sizes map[string]uint64
+	if keep.ContractsBelow > 0 {
+		if sizes, err = store.SnapshotSizes(ctx, image); err != nil {
+			return err
+		}
+	}
 
 	for _, item := range plan {
 		if item.Reason != "" {
@@ -1929,12 +1957,29 @@ func runImagesReap(
 
 	removing := 0
 
+	givenUp := map[string]bool{}
 	for _, item := range plan {
-		if item.Reason == "" {
-			removing++
-
-			fmt.Fprintf(env.Stdout, "  remove  %s\n", item.Generation.Name)
+		if item.Reason != "" {
+			continue
 		}
+
+		removing++
+
+		if keep.ContractsBelow > 0 && item.Verified {
+			givenUp[contractName(item.Contract)] = true
+			fmt.Fprintf(env.Stdout, "  remove  %s  (guest contract %s, %s provisioned)\n", item.Generation.Name,
+				contractName(item.Contract), humanize.Bytes(int64(min(sizes[item.Generation.Name], 1<<62))))
+
+			continue
+		}
+
+		fmt.Fprintf(env.Stdout, "  remove  %s\n", item.Generation.Name)
+	}
+
+	if len(givenUp) > 0 {
+		contracts := slices.Sorted(maps.Keys(givenUp))
+		fmt.Fprintf(env.Stdout, "\nthis gives up every rollback image of guest contract(s) %s: a billet downgraded "+
+			"to any of them will have no image to boot\n", strings.Join(contracts, ", "))
 	}
 
 	switch {
@@ -1960,6 +2005,70 @@ func runImagesReap(
 	// which is the common case -- would mean the kernels were never collected at
 	// all, and the directory grows by 46MB a week regardless.
 	return reapKernels(ctx, env, store, cfg, kernelDir, dryRun)
+}
+
+// contractName says a generation's guest contract, or that it recorded none.
+func contractName(contract string) string {
+	if contract == "" {
+		return "legacy/unrecorded"
+	}
+
+	return contract
+}
+
+// pinnedImages is every firecracker tier's image: a deployment can pin several, and
+// what one tier pins is kept whichever image is reaped.
+func pinnedImages(cfg *config.Config) []string {
+	pinned := make([]string, 0, len(cfg.Tiers))
+	for i := range cfg.Tiers {
+		if image := cfg.Tiers[i].ImageFor(config.ProviderFirecracker); cfg.Tiers[i].AcceptsProvider(config.ProviderFirecracker) && image != "" {
+			pinned = append(pinned, image)
+		}
+	}
+
+	return pinned
+}
+
+// runUntrackedReap removes image's snapshots that are neither generations nor completion
+// roots and that nothing names, pins or clones (#1525), saying each it keeps and why, and
+// each it takes. A dry run takes nothing; the reap replans under the publish lock.
+func runUntrackedReap(
+	ctx context.Context, env cli.Env, store reapStore, cfg *config.Config, image string, dryRun bool,
+) error {
+	pinned := pinnedImages(cfg)
+
+	plan, err := store.PlanUntracked(ctx, image, pinned)
+	if err != nil {
+		return err
+	}
+
+	taking := 0
+	for _, item := range plan {
+		size := humanize.Bytes(int64(min(item.Size, 1<<62)))
+		if item.Reason != "" {
+			fmt.Fprintf(env.Stdout, "  keep    %s  (%s, %s provisioned)\n", item.Name, item.Reason, size)
+
+			continue
+		}
+
+		taking++
+		fmt.Fprintf(env.Stdout, "  remove  %s  (no record names it, nothing clones it; %s provisioned)\n", item.Name, size)
+	}
+
+	switch {
+	case taking == 0:
+		fmt.Fprintln(env.Stdout, "no untracked snapshot needs reaping")
+	case dryRun:
+		fmt.Fprintf(env.Stdout, "\n%d untracked snapshot(s) would be removed; this was a dry run\n", taking)
+	default:
+		removed, reapErr := store.ReapUntracked(ctx, image, plan, pinned)
+
+		fmt.Fprintf(env.Stdout, "\nremoved %d untracked snapshot(s)\n", len(removed))
+
+		return reapErr
+	}
+
+	return nil
 }
 
 // reapKernels removes pulled kernels no surviving generation is paired with.
