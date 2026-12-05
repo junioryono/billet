@@ -507,6 +507,12 @@ func (c *Controller) Pass(ctx context.Context) error {
 
 	c.startSweep(ctx)
 
+	// KEEP-ALIVES FIRE AFTER THE OPEN SESSIONS ARE HANDED OUT (#1032): a slot's session is
+	// carried from the next pass, on a worker of its own as any context's session is.
+	if err := c.fireKeepAlives(ctx); err != nil && ctx.Err() == nil {
+		c.log.Warn("a browser context keep-alive pass did not finish; the next one carries on", "error", err)
+	}
+
 	return errors.Join(errs...)
 }
 
@@ -687,6 +693,11 @@ func (c *Controller) session(ctx context.Context, s browser.Session, cmp workspa
 		// answers the same start again with what it answered first.
 		if s.State == browser.StateStarting {
 			return c.answeredAgain(ctx, s, cmp)
+		}
+
+		// A KEEP-ALIVE'S SESSION IS PROBED, THEN RELEASED (#1032), by nobody but billet.
+		if s.KeepAliveRun != "" {
+			return c.keepAliveStep(ctx, s, cmp)
 		}
 	case workspace.PhaseStopping:
 		return c.computes.Stop(ctx, cmp)
