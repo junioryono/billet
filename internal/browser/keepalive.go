@@ -99,9 +99,9 @@ type KeepAlive struct {
 	SignOutVersion string
 	NeedsSignInAt  time.Time
 	Epoch          int64
-	// Settings names these settings, drawn afresh each time it is set: a run records the
-	// settings it was fired under, and an answer of others (set again since, or cleared and
-	// set) changes nothing of it.
+	// Settings names these settings, drawn afresh when it is set with another page or
+	// selector, or cleared and set again: a run records the settings it was fired under,
+	// and an answer of others changes nothing of it.
 	Settings  string
 	CreatedAt time.Time
 	CreatedBy string

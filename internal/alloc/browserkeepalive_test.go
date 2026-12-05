@@ -525,7 +525,7 @@ func TestARunWhoseSessionEndedUnansweredIsUnknown(t *testing.T) {
 	}
 
 	// ITS COMPUTE ENDED, AND IT BEGAN NO SAVE: no save was lost, and none is told failed.
-	if ended := sessionOf(t, f.a, s.ID); ended.SaveLost() || ended.Detail != KeepAliveNoSaveDetail || ended.Persist {
+	if ended := sessionOf(t, f.a, s.ID); ended.SaveLost() || ended.Detail != KeepAliveUnprovedDetail || ended.Persist {
 		t.Errorf("a keep-alive session ended before its probe reads %q (persist %t)", ended.Detail, ended.Persist)
 	}
 
@@ -632,9 +632,14 @@ func TestARunOfOlderSettingsChangesNothingOfTheNewer(t *testing.T) {
 		// ANOTHER INTERVAL ALONE KEEPS THE SETTINGS: it says nothing of what a probe answers.
 		every, err := f.a.SetKeepAlive(t.Context(), KeepAliveSet{ApplicationID: f.app.ID, ContextID: c.ID,
 			Every: 7 * time.Hour, Probe: k.Probe, NextAt: f.clock.Now().Add(time.Hour), By: "application"})
-		if !tc.clear && (err != nil || every.Settings != k.Settings) {
-			t.Fatalf("%s: another interval replaced the settings %q with %q (%v)", tc.name, k.Settings,
-				every.Settings, err)
+		switch {
+		case err != nil:
+			t.Fatalf("%s: SetKeepAlive: %v", tc.name, err)
+		case !tc.clear && every.Settings != k.Settings:
+			t.Fatalf("%s: another interval replaced the settings %q with %q", tc.name, k.Settings, every.Settings)
+		case tc.clear && every.Settings == k.Settings:
+			// CLEARED AND SET ANEW draws new settings, the same probe or not.
+			t.Fatalf("%s: a keep-alive cleared and set anew kept its settings %q", tc.name, every.Settings)
 		}
 
 		probe := k.Probe
@@ -716,5 +721,43 @@ func TestAChangedProbeForgetsWhatTheOldOneFound(t *testing.T) {
 	// ITS NEXT SLOT RUNS on the version the old probe found signed out.
 	if _, _, err := f.a.FireKeepAlive(t.Context(), f.fireOf(t, changed, time.Hour, 100)); err != nil {
 		t.Errorf("the corrected probe's slot = %v, want it fired", err)
+	}
+}
+
+// A KEEP-ALIVE THAT PROVED ITS SIGN-IN AND LOST ITS REFRESH SAYS SO, and tells nothing: its
+// session ended before its save began, so its READY version stands, and it says it lost the
+// save rather than that its probe proved no sign-in.
+func TestAProvedSignInWhoseSessionEndedSaysItsSaveWasLost(t *testing.T) {
+	f := newKeepAliveFixture(t)
+	c := f.readyContext(t, "user-1")
+
+	s, run, err := f.a.FireKeepAlive(t.Context(), f.fireOf(t, f.set(t, c), time.Minute, 100))
+	if err != nil {
+		t.Fatalf("FireKeepAlive: %v", err)
+	}
+
+	launchedAndRunning(t, f.a, s.ComputeID, computeEpoch(t, f.a, s.ComputeID))
+
+	if err := f.a.MarkBrowserStarted(t.Context(), s.ID, sessionOf(t, f.a, s.ID).Epoch, BrowserStarted{Launch: "l1",
+		Product: chrome158, Identity: `{"locale":"en-US"}`}); err != nil {
+		t.Fatalf("MarkBrowserStarted: %v", err)
+	}
+
+	if _, err := f.a.RecordKeepAliveProbe(t.Context(), run.ID, browser.SignInSignedIn, ""); err != nil {
+		t.Fatalf("RecordKeepAliveProbe: %v", err)
+	}
+
+	endedSession(t, f.a, sessionOf(t, f.a, s.ID))
+
+	if ended := sessionOf(t, f.a, s.ID); !ended.SaveLost() || ended.Persist ||
+		ended.Detail != browser.SaveLostDetail+saveLostWithCompute {
+		t.Errorf("a proved sign-in whose session ended reads %q (persist %t), want its save lost", ended.Detail,
+			ended.Persist)
+	}
+
+	for _, e := range eventsOf(t, f.a, f.app.ID) {
+		if e.Type == appevent.ContextSaveFailed {
+			t.Errorf("a keep-alive that began no save was told failed: %v", e.Data)
+		}
 	}
 }

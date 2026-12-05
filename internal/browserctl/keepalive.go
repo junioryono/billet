@@ -202,7 +202,7 @@ func (c *Controller) fire(ctx context.Context, k browser.KeepAlive, set config.K
 		// the keep-alive's back-off, so a context near the end of its sign-in is not left a
 		// whole interval for a moment's crowding.
 		retry := browser.RetryAfter(k.Attempts, k.Every)
-		next = c.now().Add(retry + jitter(min(set.Window, retry)/4))
+		next = c.now().Add(min(retry+jitter(min(set.Window, retry)/4), k.Every))
 	case "":
 		// ANY OTHER ANSWER is not run this slot, and tried again after the keep-alive's own
 		// back-off rather than next pass, so a context that cannot start never holds the head

@@ -191,12 +191,12 @@ func TestAProbeIsGivenNoMoreThanTheTimeLeftWhenItIsTaken(t *testing.T) {
 
 	<-answered
 
-	// TAKEN WITH LESS THAN A SECOND LEFT: never handed over.
-	answered = sendProbe(t, p, aProbeBody(), WorkspaceDispatch{ProbeBy: clock().Add(10 * time.Second)})
-	advance(9*time.Second + 500*time.Millisecond)
+	// TAKEN WITH LESS LEFT THAN THE ENGINE'S LEAST (9.5 s of 10 s): never handed over.
+	answered = sendProbe(t, p, aProbeBody(), WorkspaceDispatch{ProbeBy: clock().Add(20 * time.Second)})
+	advance(10*time.Second + 500*time.Millisecond)
 
 	if cmd, took, err := p.Poll(t.Context(), "n1", "current"); err != nil || took {
-		t.Fatalf("a probe with half a second left was handed over: %+v, %t, %v", cmd.Workspace, took, err)
+		t.Fatalf("a probe with 9.5s left was handed over: %+v, %t, %v", cmd.Workspace, took, err)
 	}
 
 	if res := <-answered; res.OK || !strings.Contains(res.Error, "bound passed") {

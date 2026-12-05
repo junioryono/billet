@@ -1171,13 +1171,18 @@ func (a *Allocator) DeclineKeepAliveSave(ctx context.Context, sessionID string) 
 	})
 }
 
-// KeepAliveNoSaveDetail is what a keep-alive session whose probe proved no sign-in says.
-const KeepAliveNoSaveDetail = "not saved: its keep-alive's probe proved no sign-in"
+// KeepAliveNoSaveDetail is what a keep-alive session whose probe proved no sign-in says, and
+// KeepAliveUnprovedDetail one whose probe proved nothing before its session ended.
+const (
+	KeepAliveNoSaveDetail   = "not saved: its keep-alive's probe proved no sign-in"
+	KeepAliveUnprovedDetail = "not saved: its keep-alive's probe proved nothing before its session ended"
+)
 
 // keepAliveNoSaveDetailTx is what keep-alive session s, which began no save, says it saved:
-// nothing because its probe proved no sign-in, or nothing for why when its probe proved one
-// and its session ended before the save began. Neither is told the application, whose READY
-// version stands either way.
+// nothing because its probe found it signed out, nothing because its probe proved nothing
+// (unknown, never answered, or a run that cannot be found), or nothing for why when its probe
+// proved a sign-in and its session ended before the save began. None is told the
+// application, whose READY version stands each way.
 func (a *Allocator) keepAliveNoSaveDetailTx(ctx context.Context, q state.WriteOps, s *browser.Session,
 	why string,
 ) (string, error) {
@@ -1185,14 +1190,16 @@ func (a *Allocator) keepAliveNoSaveDetailTx(ctx context.Context, q state.WriteOp
 
 	switch {
 	case errors.Is(err, sql.ErrNoRows):
-		return KeepAliveNoSaveDetail, nil
+		return KeepAliveUnprovedDetail, nil
 	case err != nil:
 		return "", fmt.Errorf("alloc: read keep-alive run %s: %w", s.KeepAliveRun, err)
 	case browser.SignIn(run.Answer) == browser.SignInSignedIn:
 		return browser.SaveLostDetail + why, nil
+	case browser.SignIn(run.Answer) == browser.SignInSignedOut:
+		return KeepAliveNoSaveDetail, nil
 	}
 
-	return KeepAliveNoSaveDetail, nil
+	return KeepAliveUnprovedDetail, nil
 }
 
 // saveFailedTx tells session s's application that s, which ran, was released without its
