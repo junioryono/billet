@@ -1198,34 +1198,38 @@ func TestAViewWhoseRecordFailedSaysWhatEndedAroundIt(t *testing.T) {
 		"its grant ended":      {func(vr *viewRig, _ context.CancelFunc) { vr.srv.views.held.end("v1") }, websocket.CloseAuthorisationEnded},
 		"its session stopping": {func(vr *viewRig, _ context.CancelFunc) { vr.views.stop() }, websocket.CloseMoved},
 	} {
-		base, stop := context.WithCancel(t.Context())
-		t.Cleanup(stop)
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
 
-		vr := newViewRigIn(t, base, false)
-		vr.views.life, vr.views.stop = context.WithCancel(base)
-		vr.views.markErr = errors.New("the ledger did not answer")
-		vr.views.markHook = func() { c.turn(vr, stop) }
+			base, stop := context.WithCancel(t.Context())
+			t.Cleanup(stop)
 
-		s, err := vr.open(t, viewToken)
-		if err != nil {
-			t.Fatalf("%s: open: %v", name, err)
-		}
+			vr := newViewRigIn(t, base, false)
+			vr.views.life, vr.views.stop = context.WithCancel(base)
+			vr.views.markErr = errors.New("the ledger did not answer")
+			vr.views.markHook = func() { c.turn(vr, stop) }
 
-		done := make(chan error, 1)
-
-		go func() {
-			_, err := io.ReadAll(s)
-			done <- err
-		}()
-
-		select {
-		case err := <-done:
-			// GOING AWAY READS AS THE STREAM'S CLEAN END to a client's stream.
-			if code := websocket.CloseCode(err); code != c.want && !(c.want == websocket.CloseGoingAway && err == nil) {
-				t.Errorf("%s: closed with %d (%v), want %d", name, code, err, c.want)
+			s, err := vr.open(t, viewToken)
+			if err != nil {
+				t.Fatalf("open: %v", err)
 			}
-		case <-time.After(10 * time.Second):
-			t.Fatalf("%s: the view was never ended", name)
-		}
+
+			done := make(chan error, 1)
+
+			go func() {
+				_, err := io.ReadAll(s)
+				done <- err
+			}()
+
+			select {
+			case err := <-done:
+				// GOING AWAY READS AS THE STREAM'S CLEAN END to a client's stream.
+				if code := websocket.CloseCode(err); code != c.want && (c.want != websocket.CloseGoingAway || err != nil) {
+					t.Errorf("closed with %d (%v), want %d", code, err, c.want)
+				}
+			case <-time.After(10 * time.Second):
+				t.Fatal("the view was never ended")
+			}
+		})
 	}
 }

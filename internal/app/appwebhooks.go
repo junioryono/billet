@@ -639,7 +639,8 @@ func (d *webhookDeliverer) open(ctx context.Context, applicationID string, due [
 		d.log.Warn("could not open an application's webhook; its deliveries wait", "application",
 			applicationID, "error", err)
 
-		if err := d.a.PostponeWebhookDeliveries(ctx, applicationID, d.now().Add(webhookUnreadWait)); err != nil &&
+		if err := d.a.PostponeWebhookDeliveries(ctx, alloc.WebhookTry{ApplicationID: applicationID, Version: w.Version,
+			DataKeyID: w.DataKeyID}, d.now().Add(webhookUnreadWait)); err != nil &&
 			ctx.Err() == nil {
 			d.log.Warn("could not postpone an application's webhook deliveries", "application", applicationID,
 				"error", err)

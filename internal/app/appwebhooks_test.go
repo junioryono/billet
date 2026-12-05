@@ -1524,9 +1524,9 @@ func TestAFailedTryOfAReplacedWebhookChargesTheNewOneNothing(t *testing.T) {
 	}
 }
 
-// AN OPERATOR'S TEST ASKS A DESTINATION WAITING OUT A FAILED TRY AT THE NEXT LOOK, and
-// what it answers tells for everything its webhook is owed: a destination fixed while it
-// waited is delivered at once, not at the end of its wait.
+// AN OPERATOR'S TEST ASKS A DESTINATION WAITING OUT A FAILED TRY AT THE NEXT LOOK, alone,
+// and its answer wakes what waited: a destination fixed while it waited is delivered at
+// the look after, not at the end of its wait.
 func TestAnOperatorsTestAsksAWaitingDestinationNow(t *testing.T) {
 	t.Parallel()
 
@@ -1550,13 +1550,51 @@ func TestAnOperatorsTestAsksAWaitingDestinationNow(t *testing.T) {
 		t.Fatalf("a destination waiting out a failed try was asked %d times", len(got))
 	}
 
+	// THE TEST IS ASKED ALONE, and its answer wakes what waited.
 	test := r.tell(t)
 	passed(t, d)
 
-	for _, id := range []string{first, test} {
-		if dl := r.delivery(t, id); dl.State != alloc.DeliveryDelivered {
-			t.Fatalf("after an operator's test a delivery reads %+v", dl)
-		}
+	if dl := r.delivery(t, test); dl.State != alloc.DeliveryDelivered {
+		t.Fatalf("an operator's test reads %+v", dl)
+	}
+
+	if dl := r.delivery(t, first); dl.State != alloc.DeliveryPending || dl.Attempts != 1 ||
+		!dl.NextAt.Equal(r.clock()) {
+		t.Fatalf("after the test was delivered, what waited reads %+v; want it due now", dl)
+	}
+
+	passed(t, d)
+
+	if dl := r.delivery(t, first); dl.State != alloc.DeliveryDelivered {
+		t.Fatalf("at the next look what waited reads %+v", dl)
+	}
+}
+
+// AN OPERATOR'S TEST OF A DESTINATION STILL FAILING IS ITS OWN TRY, never the backlog's:
+// testing it again and again while it is being mended spends none of what it is owed.
+func TestAFailedTestIsItsOwnTry(t *testing.T) {
+	t.Parallel()
+
+	r := newWebhookRig(t)
+	rc := newReceiver(t, http.StatusInternalServerError)
+	r.set(t, rc.srv.URL+"/hooks")
+	first := r.tell(t)
+
+	d := r.deliverer()
+	passed(t, d)
+
+	for range 5 {
+		r.advance(time.Second)
+		r.tell(t)
+		passed(t, d)
+	}
+
+	if got := rc.sent(); len(got) != 6 {
+		t.Fatalf("the destination was asked %d times; want the first and each test", len(got))
+	}
+
+	if dl := r.delivery(t, first); dl.State != alloc.DeliveryPending || dl.Attempts != 1 {
+		t.Fatalf("five failed tests left the first delivery %+v; want its one try alone", dl)
 	}
 }
 

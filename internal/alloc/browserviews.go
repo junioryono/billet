@@ -472,9 +472,10 @@ func (a *Allocator) AdmitBrowserView(ctx context.Context, applicationID, id, ses
 // that reconnects, which anyone holding the token may do in a loop, tells nothing past
 // the first. It judges the token, its key and its session again, as its admission did
 // but for the token's time: ErrBrowserLiveViewNotFound for a token not of applicationID,
-// revoked, or whose key or application ended, and ErrBrowserViewNotRunning for a session
-// that no longer runs, each recording nothing.
-func (a *Allocator) MarkBrowserViewOpened(ctx context.Context, applicationID, id string) error {
+// revoked, or whose key or application ended, and ErrBrowserViewNotRunning for session
+// sessionID no longer running (its end taking the token with it included), each
+// recording nothing.
+func (a *Allocator) MarkBrowserViewOpened(ctx context.Context, applicationID, id, sessionID string) error {
 	if !edgeSessionID.MatchString(id) || !edgeSessionID.MatchString(applicationID) {
 		return ErrBrowserLiveViewNotFound
 	}
@@ -483,6 +484,15 @@ func (a *Allocator) MarkBrowserViewOpened(ctx context.Context, applicationID, id
 		q := state.WriteQueries(tx)
 
 		adm, err := viewAdmissionTx(ctx, q, id)
+		if errors.Is(err, ErrBrowserLiveViewNotFound) {
+			// A SESSION'S END TAKES ITS VIEWS' TOKENS WITH IT: a token gone with a session
+			// that no longer runs is that session's stop, not the token's end.
+			if s, serr := readSessionTx(ctx, q, sessionID); errors.Is(serr, ErrBrowserSessionNotFound) ||
+				(serr == nil && s.ApplicationID == applicationID && s.State != browser.StateRunning) {
+				return fmt.Errorf("%w: session %s no longer runs", ErrBrowserViewNotRunning, sessionID)
+			}
+		}
+
 		if err != nil {
 			return err
 		}

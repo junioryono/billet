@@ -83,18 +83,30 @@ VALUES (@event_id, @application_id, @event_type, 'pending',
 -- name: PostponeApplicationWebhookDeliveries :execrows
 -- Moves what an application's webhook is owed and due before @next_at to @next_at,
 -- counting no try: a webhook billet could not tell opens waits a little, behind those
--- that can be sent, rather than holding the head of every look.
+-- that can be sent, rather than holding the head of every look. Only while the webhook
+-- that was read stands, by its version and data key: one set or tested since is not held
+-- back by the old one's fault.
 UPDATE application_webhook_deliveries
    SET next_at = @next_at
- WHERE application_id = @application_id AND state = 'pending' AND next_at < CAST(@next_at AS TEXT);
+ WHERE application_webhook_deliveries.application_id = @application_id AND state = 'pending'
+   AND next_at < CAST(@next_at AS TEXT)
+   AND EXISTS (SELECT 1 FROM application_webhooks w
+                WHERE w.application_id = application_webhook_deliveries.application_id
+                  AND w.version = @version AND w.data_key_id = @data_key_id);
 
 -- name: WakeApplicationWebhookDeliveries :execrows
--- Makes what an application's webhook is owed due at @now, its tries as they are: an
--- operator's test of the webhook asks its destination now, and what it answers tells for
--- everything it is owed.
+-- Makes what an application's webhook is owed due at @now, its tries as they are: its
+-- destination answered, so what waited out an earlier failure is sent at the next look.
 UPDATE application_webhook_deliveries
    SET next_at = @now
  WHERE application_id = @application_id AND state = 'pending' AND next_at > CAST(@now AS TEXT);
+
+-- name: WakeApplicationWebhookDelivery :execrows
+-- Makes one delivery due at @now: an operator's test asks its destination now, and alone,
+-- whatever the rest of what its webhook is owed waits for.
+UPDATE application_webhook_deliveries
+   SET next_at = @now
+ WHERE event_id = @event_id AND state = 'pending';
 
 -- name: RestartApplicationWebhookDeliveries :execrows
 -- Starts what an application's webhook is owed afresh at @now, its tries and its wait: a

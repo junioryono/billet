@@ -129,7 +129,7 @@ func addressLike(s string) bool {
 
 	switch {
 	case strings.Contains(s, "://") || strings.Contains(s, ":/") || strings.Contains(s, "whsec_"),
-		strings.HasPrefix(s, "//"), strings.Contains(s, "@") && strings.Contains(s, "/"):
+		strings.HasPrefix(s, "//"), userAndHost(s):
 		return true
 	case hostAndPath.MatchString(s) || hostAndPort.MatchString(s):
 		return true
@@ -138,6 +138,14 @@ func addressLike(s string) bool {
 	u, err := url.Parse(s)
 
 	return err == nil && u.Scheme != "" && u.Host != ""
+}
+
+// userAndHost says s holds a user part before something host-like: an address's
+// credentials and host, written without its scheme.
+func userAndHost(s string) bool {
+	at := strings.LastIndex(s, "@")
+
+	return at >= 0 && strings.ContainsAny(s[at+1:], ".:/")
 }
 
 // hostAndPath is a host name with a top-level domain, an IP address, localhost or a

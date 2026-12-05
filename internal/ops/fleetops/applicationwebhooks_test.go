@@ -99,6 +99,8 @@ func TestAnOperatorSetsAWebhookAndSeesItsSecretOnce(t *testing.T) {
 		{"webhook", "hooks.example:443/s3cr3t"},
 		{"webhook", "show", "//hooks.example/s3cr3t"},
 		{"webhook", "show", "user@hooks.example/s3cr3t"},
+		{"webhook", "show", "user:s3cr3t@hooks.example"},
+		{"webhook", "show", "s3cr3t@hooks.example:8443"},
 	} {
 		printed, err := webhookRefusal(t, cfg, args...)
 		if err == nil || !strings.Contains(err.Error(), "never given as an argument") || leaksAddress(err.Error()) ||

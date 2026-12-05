@@ -787,6 +787,8 @@ type WriteOps interface {
 		arg ledgerdb.PostponeApplicationWebhookDeliveriesParams) (int64, error)
 	WakeApplicationWebhookDeliveries(ctx context.Context,
 		arg ledgerdb.WakeApplicationWebhookDeliveriesParams) (int64, error)
+	WakeApplicationWebhookDelivery(ctx context.Context,
+		arg ledgerdb.WakeApplicationWebhookDeliveryParams) (int64, error)
 	FailApplicationWebhookDeliveriesOf(ctx context.Context,
 		arg ledgerdb.FailApplicationWebhookDeliveriesOfParams) (int64, error)
 	DeleteSettledApplicationWebhookDeliveriesBefore(ctx context.Context, before string) (int64, error)

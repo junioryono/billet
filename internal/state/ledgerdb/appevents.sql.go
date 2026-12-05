@@ -564,19 +564,32 @@ func (q *Queries) NextApplicationEventSeq(ctx context.Context, applicationID str
 const postponeApplicationWebhookDeliveries = `-- name: PostponeApplicationWebhookDeliveries :execrows
 UPDATE application_webhook_deliveries
    SET next_at = $1
- WHERE application_id = $2 AND state = 'pending' AND next_at < CAST($1 AS TEXT)
+ WHERE application_webhook_deliveries.application_id = $2 AND state = 'pending'
+   AND next_at < CAST($1 AS TEXT)
+   AND EXISTS (SELECT 1 FROM application_webhooks w
+                WHERE w.application_id = application_webhook_deliveries.application_id
+                  AND w.version = $3 AND w.data_key_id = $4)
 `
 
 type PostponeApplicationWebhookDeliveriesParams struct {
 	NextAt        string
 	ApplicationID string
+	Version       int64
+	DataKeyID     string
 }
 
 // Moves what an application's webhook is owed and due before @next_at to @next_at,
 // counting no try: a webhook billet could not tell opens waits a little, behind those
-// that can be sent, rather than holding the head of every look.
+// that can be sent, rather than holding the head of every look. Only while the webhook
+// that was read stands, by its version and data key: one set or tested since is not held
+// back by the old one's fault.
 func (q *Queries) PostponeApplicationWebhookDeliveries(ctx context.Context, arg PostponeApplicationWebhookDeliveriesParams) (int64, error) {
-	result, err := q.db.ExecContext(ctx, postponeApplicationWebhookDeliveries, arg.NextAt, arg.ApplicationID)
+	result, err := q.db.ExecContext(ctx, postponeApplicationWebhookDeliveries,
+		arg.NextAt,
+		arg.ApplicationID,
+		arg.Version,
+		arg.DataKeyID,
+	)
 	if err != nil {
 		return 0, err
 	}
@@ -782,11 +795,31 @@ type WakeApplicationWebhookDeliveriesParams struct {
 	ApplicationID string
 }
 
-// Makes what an application's webhook is owed due at @now, its tries as they are: an
-// operator's test of the webhook asks its destination now, and what it answers tells for
-// everything it is owed.
+// Makes what an application's webhook is owed due at @now, its tries as they are: its
+// destination answered, so what waited out an earlier failure is sent at the next look.
 func (q *Queries) WakeApplicationWebhookDeliveries(ctx context.Context, arg WakeApplicationWebhookDeliveriesParams) (int64, error) {
 	result, err := q.db.ExecContext(ctx, wakeApplicationWebhookDeliveries, arg.Now, arg.ApplicationID)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected()
+}
+
+const wakeApplicationWebhookDelivery = `-- name: WakeApplicationWebhookDelivery :execrows
+UPDATE application_webhook_deliveries
+   SET next_at = $1
+ WHERE event_id = $2 AND state = 'pending'
+`
+
+type WakeApplicationWebhookDeliveryParams struct {
+	Now     string
+	EventID string
+}
+
+// Makes one delivery due at @now: an operator's test asks its destination now, and alone,
+// whatever the rest of what its webhook is owed waits for.
+func (q *Queries) WakeApplicationWebhookDelivery(ctx context.Context, arg WakeApplicationWebhookDeliveryParams) (int64, error) {
+	result, err := q.db.ExecContext(ctx, wakeApplicationWebhookDelivery, arg.Now, arg.EventID)
 	if err != nil {
 		return 0, err
 	}

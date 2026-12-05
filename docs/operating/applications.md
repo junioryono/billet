@@ -238,7 +238,7 @@ WARNING: this secret is shown once and never again. Store it now where the recei
 
 The address must be https, or plain http to a literal loopback address. Both it and the signing secret are sealed in the ledger under the application's own data key, and nothing billet prints shows either: `billet applications webhook show backend` says whether one is set, by whom, and how its deliveries stand. `set` again replaces the address and makes a new secret; `rotate-secret` makes a new secret and keeps the old one signing beside it for 24 hours, so the receiver can move to it without missing a delivery; `remove` destroys both, gives up on what was still owed, and keeps the events for the stream. Removing the application removes its webhook too. A webhook needs a sealing key (`billet sealing key init`, [Sealing](sealing.md)).
 
-`billet applications webhook test backend` tells the webhook a `webhook.test` event and waits up to 30 seconds (`--wait`) for its delivery's outcome; a test is due at once, and wakes everything the webhook is owed with it, its tries as they are, so a receiver fixed while its webhook waited out a failed try is delivered at the next look; the controller sends it, so a control plane must be running.
+`billet applications webhook test backend` tells the webhook a `webhook.test` event and waits up to 30 seconds (`--wait`) for its delivery's outcome; a test is due at once and asked alone, so testing a receiver that still fails spends none of what its webhook is owed, and any delivered answer wakes everything that waited out an earlier failure, its tries as they are, so a receiver fixed meanwhile is delivered at the next look; the controller sends it, so a control plane must be running.
 
 ### Verifying a delivery
 

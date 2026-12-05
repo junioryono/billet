@@ -307,7 +307,7 @@ func (l *cdpLedgerFake) AdmitBrowserView(ctx context.Context, applicationID, id,
 }
 
 // MarkBrowserViewOpened records that the edge recorded a view's open.
-func (l *cdpLedgerFake) MarkBrowserViewOpened(_ context.Context, applicationID, id string) error {
+func (l *cdpLedgerFake) MarkBrowserViewOpened(_ context.Context, applicationID, id, _ string) error {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 

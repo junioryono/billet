@@ -425,7 +425,7 @@ func TestALiveViewsOpenIsToldOnlyOnceItOpened(t *testing.T) {
 	}
 
 	// ANOTHER APPLICATION'S RECORD OF IT IS REFUSED, and records nothing.
-	if err := wantErr(r.a.MarkBrowserViewOpened(t.Context(), strings.Repeat("6", 32), v.ID),
+	if err := wantErr(r.a.MarkBrowserViewOpened(t.Context(), strings.Repeat("6", 32), v.ID, r.session.ID),
 		ErrBrowserLiveViewNotFound); err != nil {
 		t.Errorf("another application's record: %v", err)
 	}
@@ -436,7 +436,7 @@ func TestALiveViewsOpenIsToldOnlyOnceItOpened(t *testing.T) {
 
 	// OPENED: told once, however often its viewer reopens.
 	for i := range 3 {
-		if err := r.a.MarkBrowserViewOpened(t.Context(), r.app.ID, v.ID); err != nil {
+		if err := r.a.MarkBrowserViewOpened(t.Context(), r.app.ID, v.ID, r.session.ID); err != nil {
 			t.Fatalf("record %d: %v", i, err)
 		}
 	}
@@ -453,7 +453,7 @@ func TestALiveViewsOpenIsToldOnlyOnceItOpened(t *testing.T) {
 		t.Fatalf("mint: %v", err)
 	}
 
-	if err := r.a.MarkBrowserViewOpened(t.Context(), r.app.ID, other.ID); err != nil {
+	if err := r.a.MarkBrowserViewOpened(t.Context(), r.app.ID, other.ID, r.session.ID); err != nil {
 		t.Fatalf("the second token's record: %v", err)
 	}
 
@@ -1123,7 +1123,8 @@ func TestANewEventJoinsItsDestinationsWaitAndASetStartsAfresh(t *testing.T) {
 }
 
 // A WEBHOOK BILLET COULD NOT TELL OPENS IS POSTPONED, counting no try, behind an
-// application owed since; an operator's test wakes everything its webhook is owed, its
+// application owed since, and only while it stands; an operator's test is due at once,
+// alone, and its destination answering wakes everything else its webhook is owed, its
 // tries as they are.
 func TestAPostponedWebhookWaitsAndATestWakesIt(t *testing.T) {
 	now := time.Date(2026, 12, 4, 12, 0, 0, 0, time.UTC)
@@ -1159,7 +1160,17 @@ func TestAPostponedWebhookWaitsAndATestWakesIt(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if err := a.PostponeWebhookDeliveries(t.Context(), stuck.ID, now.Add(time.Minute)); err != nil {
+	// A POSTPONE OF A WEBHOOK THAT NO LONGER STANDS MOVES NOTHING.
+	if err := a.PostponeWebhookDeliveries(t.Context(), WebhookTry{ApplicationID: stuck.ID, Version: try.Version + 1,
+		DataKeyID: try.DataKeyID}, now.Add(time.Minute)); err != nil {
+		t.Fatalf("PostponeWebhookDeliveries: %v", err)
+	}
+
+	if d, err := a.WebhookDeliveryOf(t.Context(), first); err != nil || !d.NextAt.Equal(now.Add(-time.Second)) {
+		t.Fatalf("a postpone of a webhook that no longer stands moved it to %v, %v", d.NextAt, err)
+	}
+
+	if err := a.PostponeWebhookDeliveries(t.Context(), try, now.Add(time.Minute)); err != nil {
 		t.Fatalf("PostponeWebhookDeliveries: %v", err)
 	}
 
@@ -1174,7 +1185,7 @@ func TestAPostponedWebhookWaitsAndATestWakesIt(t *testing.T) {
 	}
 
 	// A POSTPONE NEVER BRINGS ONE FORWARD.
-	if err := a.PostponeWebhookDeliveries(t.Context(), stuck.ID, now); err != nil {
+	if err := a.PostponeWebhookDeliveries(t.Context(), try, now); err != nil {
 		t.Fatal(err)
 	}
 
@@ -1182,14 +1193,26 @@ func TestAPostponedWebhookWaitsAndATestWakesIt(t *testing.T) {
 		t.Fatalf("a postpone to sooner moved it to %v, %v", d.NextAt, err)
 	}
 
-	// AN OPERATOR'S TEST WAKES WHAT IS OWED, its tries as they are.
-	if _, err := a.QueueWebhookTest(t.Context(), stuck.ID, "operator ops"); err != nil {
+	// AN OPERATOR'S TEST IS DUE NOW, ALONE: one that fails is its own try, never the
+	// backlog's.
+	test, err := a.QueueWebhookTest(t.Context(), stuck.ID, "operator ops")
+	if err != nil {
 		t.Fatal(err)
 	}
 
 	due, err := a.DueWebhookDeliveries(t.Context(), stuck.ID, now, 10)
-	if err != nil || len(due) != 2 || due[0].EventID != first || due[0].Attempts != 1 || due[1].Attempts != 0 {
-		t.Fatalf("after a test, owed now: %+v, %v", due, err)
+	if err != nil || len(due) != 1 || due[0].EventID != test {
+		t.Fatalf("after a test, owed now: %+v, %v; want the test alone", due, err)
+	}
+
+	// ITS DESTINATION ANSWERING WAKES WHAT WAITED, its tries as they are.
+	if ended, err := a.SettleWebhookDelivery(t.Context(), try, test, true, ""); err != nil || !ended {
+		t.Fatalf("SettleWebhookDelivery: %v, %v", ended, err)
+	}
+
+	due, err = a.DueWebhookDeliveries(t.Context(), stuck.ID, now, 10)
+	if err != nil || len(due) != 1 || due[0].EventID != first || due[0].Attempts != 1 {
+		t.Fatalf("after its destination answered, owed now: %+v, %v", due, err)
 	}
 }
 
@@ -1268,6 +1291,14 @@ func TestAViewsOpenIsRecordedOnlyWhileItMayStillOpen(t *testing.T) {
 				t.Fatalf("RequestBrowserRelease: %v", err)
 			}
 		}, ErrBrowserViewNotRunning},
+		// ITS SESSION'S END TOOK THE TOKEN WITH IT: the session's stop, not the token's end.
+		"its session ended": {func(r *viewRig, _ browser.LiveView) {
+			computeGone(t, r.a, sessionOf(t, r.a, r.session.ID))
+
+			if got := sessionOf(t, r.a, r.session.ID); got.State == browser.StateRunning {
+				t.Fatalf("the session still runs, so the case proves nothing")
+			}
+		}, ErrBrowserViewNotRunning},
 	} {
 		r := newViewRig(t)
 
@@ -1283,7 +1314,7 @@ func TestAViewsOpenIsRecordedOnlyWhileItMayStillOpen(t *testing.T) {
 		c.turn(r, v)
 		before := len(eventsOf(t, r.a, r.app.ID))
 
-		if err := wantErr(r.a.MarkBrowserViewOpened(t.Context(), r.app.ID, v.ID), c.want); err != nil {
+		if err := wantErr(r.a.MarkBrowserViewOpened(t.Context(), r.app.ID, v.ID, r.session.ID), c.want); err != nil {
 			t.Errorf("%s: %v", name, err)
 		}
 
