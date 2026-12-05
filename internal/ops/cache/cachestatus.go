@@ -2,6 +2,7 @@ package cache
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"maps"
@@ -24,15 +25,24 @@ func cmdCacheStatus(ctx context.Context, env cli.Env, args []string) error {
 	cfgPath := cli.AddConfigFlag(fs)
 	since := fs.Duration("since", 24*time.Hour, "how far back to count what the caches did")
 	why := fs.String("why", "", "a cache key whose superseded generations are each explained, asking rbd")
+	asJSON := fs.Bool("json", false, "describe the site's cache pool alone, as JSON: its fill and ceiling, every "+
+		"key's generations and their sums by repository")
 	if err := cli.Parse(fs, args); err != nil {
 		return err
 	}
 	if *since <= 0 {
 		return fmt.Errorf("--since must be positive, got %s", *since)
 	}
+	if *asJSON && *why != "" {
+		return errors.New("--why is not described in --json; ask for one or the other")
+	}
 	cfg, err := config.Load(*cfgPath)
 	if err != nil {
 		return err
+	}
+
+	if *asJSON {
+		return reportPoolJSON(ctx, env.Stdout, cfg)
 	}
 
 	printTierCaches(env.Stdout, cfg.Tiers)
