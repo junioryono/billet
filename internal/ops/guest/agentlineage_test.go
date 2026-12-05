@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/junioryono/billet/internal/guestagentstate"
@@ -43,7 +44,9 @@ func TestAnOwnersStartCountsRestartsFromNone(t *testing.T) {
 		t.Run(map[bool]string{true: "an owner's start", false: "a start by hand"}[owner], func(t *testing.T) {
 			t.Parallel()
 
-			forkSafeBubble(t, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				noForks(t)
+
 				sv := newSupervised(t)
 				sv.s.lineage = filepath.Join(filepath.Dir(sv.c.state), "agent-lineage")
 
@@ -161,7 +164,9 @@ func TestAnOwnersStartCountsRestartsFromNone(t *testing.T) {
 func TestAnOwnersStartDuringARestartCountsFromNone(t *testing.T) {
 	t.Parallel()
 
-	forkSafeBubble(t, func(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		noForks(t)
+
 		sv := newSupervised(t)
 		sv.s.lineage = filepath.Join(filepath.Dir(sv.c.state), "agent-lineage")
 
@@ -170,7 +175,9 @@ func TestAnOwnersStartDuringARestartCountsFromNone(t *testing.T) {
 
 	// A SCHEDULED RUN'S COUNT IS KEPT (#1464): its owner's start during a pending restart begins no
 	// new count for it.
-	forkSafeBubble(t, func(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		noForks(t)
+
 		sv := newSupervised(t)
 		sv.s.lineage = filepath.Join(filepath.Dir(sv.c.state), "agent-lineage")
 		sv.writeRequest(t, agentRequest{Checkout: "/work/acme/web", Name: "nightly", Conversation: conversation,
@@ -236,7 +243,9 @@ func TestAScheduledRunsRestartsAreCountedOverItsWholeRun(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
 
-			forkSafeBubble(t, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				noForks(t)
+
 				sv := newSupervised(t)
 				sv.ended(t, &agentExit{Code: 1})
 				sv.ticks(t.Context(), 4)
@@ -287,7 +296,9 @@ func TestAScheduledRunsFinishIsLatchedBeforeItsRestart(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
 
-			forkSafeBubble(t, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				noForks(t)
+
 				sv := newSupervised(t)
 				sv.s.finished = filepath.Join(filepath.Dir(sv.c.state), "agent-finished")
 				sv.c.finished = sv.s.finished

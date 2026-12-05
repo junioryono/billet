@@ -172,7 +172,9 @@ func (sv *supervised) reloaded() []time.Time {
 func TestACrashedAgentIsStartedAgainOnItsConversation(t *testing.T) {
 	t.Parallel()
 
-	forkSafeBubble(t, func(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		noForks(t)
+
 		sv := newSupervised(t)
 		request, err := os.ReadFile(sv.s.request)
 		if err != nil {
@@ -226,7 +228,9 @@ func TestACrashedAgentIsStartedAgainOnItsConversation(t *testing.T) {
 func TestAnAgentThatLeftAProcessRunningIsSeenToEnd(t *testing.T) {
 	t.Parallel()
 
-	forkSafeBubble(t, func(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		noForks(t)
+
 		sv := newSupervised(t)
 		a := started(t, sv.c)
 		withEvents(t, sv.c, "populated 1\n")
@@ -273,7 +277,9 @@ func TestAnAgentThatEndedOnPurposeIsLeftExited(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
 
-			forkSafeBubble(t, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				noForks(t)
+
 				sv := newSupervised(t)
 				sv.writeRequest(t, agentRequest{Checkout: "/work/acme/web", Name: "w", Conversation: c.conversation})
 
@@ -372,7 +378,9 @@ func TestWhatTheSupervisorCannotTellIsJudgedAgain(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
 
-			forkSafeBubble(t, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				noForks(t)
+
 				sv := newSupervised(t)
 				c.break_(t, sv)
 				sv.ended(t, &agentExit{Code: 1})
@@ -408,7 +416,9 @@ func TestAnEndSomethingElseCausedIsNotRestarted(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
 
-			forkSafeBubble(t, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				noForks(t)
+
 				sv := newSupervised(t)
 				sv.ended(t, &agentExit{Code: 1})
 				change(t, sv)
@@ -456,7 +466,9 @@ func TestAnEndUnderASettleIsTheSettles(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
 
-			forkSafeBubble(t, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				noForks(t)
+
 				sv := newSupervised(t)
 
 				if err := os.WriteFile(sv.s.marker, []byte(c.marker), 0o644); err != nil {
@@ -502,7 +514,9 @@ func TestAnEndUnderASettleIsTheSettles(t *testing.T) {
 func TestALapsedSettleHoldsNothing(t *testing.T) {
 	t.Parallel()
 
-	forkSafeBubble(t, func(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		noForks(t)
+
 		sv := newSupervised(t)
 
 		deadline := time.Now().Add(20 * time.Second).Unix()
@@ -557,7 +571,9 @@ func TestARestartASettleHeldBackIsAskedAgainUncharged(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
 
-			forkSafeBubble(t, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				noForks(t)
+
 				sv := newSupervised(t)
 				recovered := sv.start
 
@@ -673,7 +689,9 @@ func TestAStopASettleNamedIsTheSettlesHoweverLateItIsSeen(t *testing.T) {
 
 			named := c.named && !c.stopped
 
-			forkSafeBubble(t, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				noForks(t)
+
 				sv := newSupervised(t)
 				if c.stopped {
 					sv.state = unitInactive
@@ -712,7 +730,9 @@ func TestAStopASettleNamedIsTheSettlesHoweverLateItIsSeen(t *testing.T) {
 func TestARestartWaitsOutASettle(t *testing.T) {
 	t.Parallel()
 
-	forkSafeBubble(t, func(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		noForks(t)
+
 		sv := newSupervised(t)
 		sv.ended(t, &agentExit{Code: 1})
 		sv.s.step(t.Context())
@@ -754,7 +774,9 @@ func TestARestartWaitsOutASettle(t *testing.T) {
 func TestAnExitRecordedAsTheSessionEndsIsTheOwners(t *testing.T) {
 	t.Parallel()
 
-	forkSafeBubble(t, func(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		noForks(t)
+
 		sv := newSupervised(t)
 
 		if err := os.WriteFile(sv.s.marker, []byte("4102444800 idle\n"), 0o644); err != nil {
@@ -803,7 +825,9 @@ func TestAnExitRecordedAsTheSessionEndsIsTheOwners(t *testing.T) {
 func TestAnAttemptTakenUpAfterARestartIsJudged(t *testing.T) {
 	t.Parallel()
 
-	forkSafeBubble(t, func(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		noForks(t)
+
 		sv := newSupervised(t)
 		a := started(t, sv.c)
 		withEvents(t, sv.c, "populated 0\n")
@@ -835,7 +859,9 @@ func TestAMovingUnitIsAskedAgain(t *testing.T) {
 		t.Run(moving, func(t *testing.T) {
 			t.Parallel()
 
-			forkSafeBubble(t, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				noForks(t)
+
 				sv := newSupervised(t)
 				sv.state = moving
 				a := sv.ended(t, &agentExit{Code: 1})
@@ -866,7 +892,9 @@ func TestAMovingUnitIsAskedAgain(t *testing.T) {
 func TestAnUnreadableEndIsNoCrash(t *testing.T) {
 	t.Parallel()
 
-	forkSafeBubble(t, func(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		noForks(t)
+
 		sv := newSupervised(t)
 		a := sv.ended(t, nil)
 
@@ -902,7 +930,9 @@ func TestAnUnreadableEndIsNoCrash(t *testing.T) {
 func TestAnUntoldUnitIsJudgedAgain(t *testing.T) {
 	t.Parallel()
 
-	forkSafeBubble(t, func(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		noForks(t)
+
 		sv := newSupervised(t)
 		sv.stateErr = errors.New("systemd did not answer")
 		sv.ended(t, &agentExit{Code: 1})
@@ -938,7 +968,9 @@ func TestACrashLoopIsBackedOffAndEnds(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
 
-			forkSafeBubble(t, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				noForks(t)
+
 				sv := newSupervised(t)
 
 				sv.start = func() error {
@@ -995,7 +1027,9 @@ func TestACrashLoopIsBackedOffAndEnds(t *testing.T) {
 func TestARestartIsAskedOnce(t *testing.T) {
 	t.Parallel()
 
-	forkSafeBubble(t, func(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		noForks(t)
+
 		sv := newSupervised(t)
 		sv.ended(t, &agentExit{Code: 1})
 
@@ -1017,7 +1051,9 @@ func TestARestartIsAskedOnce(t *testing.T) {
 
 	// A RELOAD THAT ANSWERED AND BEGAN NO ATTEMPT is one more end, backed off as every other: never
 	// asked again at the next step.
-	forkSafeBubble(t, func(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		noForks(t)
+
 		sv := newSupervised(t)
 		sv.ended(t, &agentExit{Code: 1})
 		sv.start = func() error { return nil }
@@ -1031,7 +1067,9 @@ func TestARestartIsAskedOnce(t *testing.T) {
 		}
 	})
 
-	forkSafeBubble(t, func(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		noForks(t)
+
 		sv := newSupervised(t)
 		a := sv.ended(t, nil)
 		sv.s.step(t.Context())
@@ -1081,7 +1119,9 @@ func TestWhatComesWhileARestartWaitsDecides(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
 
-			forkSafeBubble(t, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				noForks(t)
+
 				sv := newSupervised(t)
 				sv.ended(t, &agentExit{Code: 1})
 				sv.s.step(t.Context())
@@ -1114,7 +1154,9 @@ func TestWhatComesWhileARestartWaitsDecides(t *testing.T) {
 func TestRestartsStopCountingOnlyOnceAnAttemptStaysUp(t *testing.T) {
 	t.Parallel()
 
-	forkSafeBubble(t, func(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		noForks(t)
+
 		sv := newSupervised(t)
 		sv.ended(t, &agentExit{Code: 1})
 		sv.ticks(t.Context(), 4)
@@ -1135,7 +1177,9 @@ func TestRestartsStopCountingOnlyOnceAnAttemptStaysUp(t *testing.T) {
 	// A STRETCH IT COULD NOT SEE BREAKS THE TEN MINUTES: an end record, or the attempt, it could not
 	// read for a moment starts the stretch again.
 	for _, broken := range []string{"its end record", "its attempt"} {
-		forkSafeBubble(t, func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			noForks(t)
+
 			sv := newSupervised(t)
 			sv.ended(t, &agentExit{Code: 1})
 			sv.ticks(t.Context(), 4)
@@ -1182,7 +1226,9 @@ func TestRestartsStopCountingOnlyOnceAnAttemptStaysUp(t *testing.T) {
 
 	// A RESET THAT CANNOT BE RECORDED KEEPS THE COUNT, whatever it is, so a successor never counts
 	// from nothing.
-	forkSafeBubble(t, func(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		noForks(t)
+
 		sv := newSupervised(t)
 		sv.s.restarts = 3
 		sv.ended(t, &agentExit{Code: 1})
@@ -1214,7 +1260,9 @@ func TestASuccessorTakesUpItsPredecessorsRecord(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
 
-			forkSafeBubble(t, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				noForks(t)
+
 				sv := newSupervised(t)
 				a := started(t, sv.c)
 				withEvents(t, sv.c, "populated 0\n")
