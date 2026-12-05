@@ -331,7 +331,7 @@
             "type": "string"
           },
           "release_reason": {
-            "description": "ReleaseReason is why its release was asked: explicit, idle_timeout, absolute_timeout, application_removed, failed_start, operator, context_deleted (its context was deleted before its start restored it) or context_unavailable (its context's version is kept where this control plane cannot read it).",
+            "description": "ReleaseReason is why its release was asked: explicit, idle_timeout, absolute_timeout, application_removed, failed_start, operator, context_deleted (its context was deleted before its start restored it), context_unavailable (its context's version is kept where this control plane cannot read it) or site_not_offered (it was placed at a site server.browsers.sites no longer names, and released before its start).",
             "type": "string"
           },
           "restore_ms": {

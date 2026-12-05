@@ -252,3 +252,53 @@ func TestABucketInARegionBilletKnowsNoEndpointOfTakesANamedOne(t *testing.T) {
 		t.Errorf("a bucket in us-iso-east-1 behind a named endpoint: %v, want it taken", err)
 	}
 }
+
+// browsersAtSites is validConfig declaring home and aws, its browsers block's sites as written.
+func browsersAtSites(sites string) string {
+	return browsersYAML(goodBrowsers+sites) + "\nsites:\n  - name: home\n    store: ceph\n  - name: aws\n    store: ceph\n"
+}
+
+// A SESSION RUNS AT THE SITES server.browsers.sites NAMES, each a declared site, once: absent is
+// every site; a list naming none, a site never declared, one named twice and one padded are
+// refused, each naming what it refuses.
+func TestBrowserSitesAreDeclaredSites(t *testing.T) {
+	t.Parallel()
+
+	cfg, err := Load(writeConfig(t, browsersAtSites("sites: [aws]\n")))
+	if err != nil {
+		t.Fatalf("a browsers block naming a declared site was refused: %v", err)
+	}
+
+	b := cfg.Server.Browsers
+	if !b.OffersSite("aws") || b.OffersSite("home") || b.OffersSite("") {
+		t.Errorf("sessions at aws alone offer aws %t, home %t, no site %t", b.OffersSite("aws"), b.OffersSite("home"),
+			b.OffersSite(""))
+	}
+
+	cfg, err = Load(writeConfig(t, browsersAtSites("")))
+	if err != nil {
+		t.Fatalf("a browsers block naming no sites was refused: %v", err)
+	}
+
+	if b := cfg.Server.Browsers; !b.OffersSite("home") || !b.OffersSite("aws") || !b.OffersSite("") {
+		t.Error("a browsers block naming no sites does not offer every site")
+	}
+
+	for name, c := range map[string]struct{ sites, says string }{
+		"an empty list":         {"sites: []\n", "names no site"},
+		"an undeclared site":    {"sites: [elsewhere]\n", `"elsewhere", which is not a declared site`},
+		"a site named twice":    {"sites: [aws, aws]\n", "names twice"},
+		"a padded site":         {"sites: [\" aws\"]\n", "server.browsers.sites[0]"},
+		"no sites block at all": {"sites: [aws]\n", "declares no sites"},
+	} {
+		body := browsersAtSites(c.sites)
+		if name == "no sites block at all" {
+			body = browsersYAML(goodBrowsers + c.sites)
+		}
+
+		_, err := Load(writeConfig(t, body))
+		if err == nil || !strings.Contains(err.Error(), c.says) {
+			t.Errorf("%s: Load = %v, want it refused saying %q", name, err, c.says)
+		}
+	}
+}

@@ -1126,3 +1126,50 @@ func TestAnInteractiveSessionsIdleTimeoutIsItsOwn(t *testing.T) {
 		t.Errorf("an interactive session of %s idle = %v, want refused", past, err)
 	}
 }
+
+// A SESSION PLACED AT A SITE server.browsers.sites NO LONGER NAMES IS RELEASED BEFORE ITS START
+// IS HANDED TO ITS NODE (site_not_offered), and is sent no start; one already started there
+// runs on until something else releases it.
+func TestASessionAtASiteNoLongerOfferedIsReleasedBeforeItsStart(t *testing.T) {
+	t.Parallel()
+
+	h := newHarness(t)
+
+	running, err := h.c.Start(t.Context(), StartRequest{ApplicationID: h.app.ID})
+	if err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+
+	h.pass(t)
+
+	if got := h.session(t, running.ID); got.State != browser.StateRunning {
+		t.Fatalf("the first session reads %s, want running", got.State)
+	}
+
+	placed, err := h.c.Start(t.Context(), StartRequest{ApplicationID: h.app.ID})
+	if err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+
+	launches := h.wire.count(nodeapi.CommandBrowserLaunch)
+
+	// THE HOST'S SITE ("", it names none) LEAVES THE LIST: the configuration now offers aws alone.
+	h.c.cfg.Sites = []string{"aws"}
+
+	h.pass(t)
+
+	if got := h.session(t, placed.ID); got.Request != browser.RequestRelease ||
+		got.Reason != browser.ReleaseSiteNotOffered {
+		t.Errorf("the session placed at a site no longer offered reads %s, %q, want released as %s", got.Request,
+			got.Reason, browser.ReleaseSiteNotOffered)
+	}
+
+	if n := h.wire.count(nodeapi.CommandBrowserLaunch); n != launches {
+		t.Errorf("the session placed at a site no longer offered was sent %d starts", n-launches)
+	}
+
+	if got := h.session(t, running.ID); got.Request == browser.RequestRelease || got.State != browser.StateRunning {
+		t.Errorf("the session running at a site no longer offered reads %s, %s, want it running on", got.State,
+			got.Request)
+	}
+}

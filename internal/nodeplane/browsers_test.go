@@ -305,3 +305,75 @@ func TestABrowserStreamToAProcessThatFellBelowTheWireIsRefused(t *testing.T) {
 		}
 	}
 }
+
+// A BROWSER LAUNCH GOES ONLY TO A PROCESS AT A SITE server.browsers.sites NAMES: one registered
+// at another site, as a host whose site left the list after its session was placed, is never
+// handed it, and the launch says it was not delivered; one at a named site takes it.
+func TestABrowserLaunchGoesOnlyToASiteThatRunsSessions(t *testing.T) {
+	t.Parallel()
+
+	p := New(slog.New(slog.DiscardHandler), deployment, time.Minute, WithRegistrar(&recordingRegistrar{}),
+		WithCommandTimeout(5*time.Second), WithBrowserSites([]string{"aws"}),
+		WithSites([]config.SiteConfig{{Name: "home", Store: config.SiteStoreCeph},
+			{Name: "aws", Store: config.SiteStoreCeph}}))
+	p.SetPollWindowForTest(50 * time.Millisecond)
+
+	register := func(site, incarnation string) {
+		t.Helper()
+
+		node := releasedNode()
+		node.Provider = config.ProviderFirecracker
+		node.Version, node.MinVersion, node.Incarnation, node.Site = nodeapi.Version, nodeapi.MinVersion,
+			incarnation, site
+
+		if _, err := p.Register(t.Context(), node); err != nil {
+			t.Fatalf("register at %s: %v", site, err)
+		}
+	}
+
+	send := func() chan nodeapi.CommandResult {
+		answered := make(chan nodeapi.CommandResult, 1)
+
+		go func() {
+			res, _, err := p.WorkspaceCommand(t.Context(), "n1", nodeapi.CommandBrowserLaunch, aBrowserStart(),
+				WorkspaceDispatch{})
+			if err != nil {
+				res.Error = err.Error()
+			}
+
+			answered <- res
+		}()
+
+		waitForQueued(t, p, "n1")
+
+		return answered
+	}
+
+	register("home", "at-home")
+	answered := send()
+
+	if cmd, took, err := p.Poll(t.Context(), "n1", "at-home"); err != nil || took {
+		t.Fatalf("a process at a site sessions do not run at was handed %s, %t, %v", cmd.Kind, took, err)
+	}
+
+	if res := <-answered; res.OK || !strings.Contains(res.Error, "server.browsers.sites") || res.Workspace == nil ||
+		!res.Workspace.NotAttempted {
+		t.Fatalf("the launch a process at another site was not handed answered %+v, want not delivered", res)
+	}
+
+	register("aws", "at-aws")
+	answered = send()
+
+	cmd, took, err := p.Poll(t.Context(), "n1", "at-aws")
+	if err != nil || !took || cmd.Kind != nodeapi.CommandBrowserLaunch {
+		t.Fatalf("a process at a site sessions run at polled %+v, %t, %v, want the launch", cmd, took, err)
+	}
+
+	if err := p.Result("n1", "at-aws", nodeapi.CommandResult{ID: cmd.ID, OK: true}); err != nil {
+		t.Fatalf("result: %v", err)
+	}
+
+	if res := <-answered; !res.OK {
+		t.Fatalf("the delivered launch answered %+v", res)
+	}
+}
