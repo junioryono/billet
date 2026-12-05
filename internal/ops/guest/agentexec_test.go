@@ -179,3 +179,68 @@ func TestAStartsTaskIsOneAScheduledRunMayGive(t *testing.T) {
 		}
 	}
 }
+
+// A SCHEDULED RUN'S AGENT STARTED AGAIN IS TOLD TO GO ON, IN BILLET'S WORDS (#1464): a resume that
+// restarts it carries the exec's --continuation, which reaches Claude Code as its last argument
+// after "--"; a begin carries its prompt instead, a resume that is no restart of a scheduled run
+// carries neither, and the exec refuses both at once.
+func TestAScheduledRunsRestartGoesOnWithItsTask(t *testing.T) {
+	t.Parallel()
+
+	c := agentStartConfig{claude: "/usr/local/bin/claude", name: "nightly", conversation: conversation,
+		task: "Fix the flaky test.", permissionMode: "acceptEdits", promptFile: "/run/billet/agent-prompt",
+		billet: "/usr/libexec/billet/billet", state: "/run/billet/agent", resume: true, continued: true}
+
+	got := c.command()
+	if i, j := slices.Index(got, "--continuation"), slices.Index(got, "--"); i < 0 || j < i ||
+		slices.Contains(got, "--prompt") || !slices.Contains(got, "--resume") {
+		t.Errorf("a scheduled run's restart's command is %q, want the exec's --continuation before its command", got)
+	}
+
+	for name, other := range map[string]agentStartConfig{
+		"a resume that is no restart": {claude: c.claude, name: c.name, conversation: conversation, task: c.task,
+			billet: c.billet, state: c.state, resume: true},
+		"a begin": {claude: c.claude, name: c.name, conversation: conversation, task: c.task, prompt: c.task,
+			promptFile: c.promptFile, billet: c.billet, state: c.state, continued: true},
+		"a begin with nothing to ask": {claude: c.claude, name: c.name, conversation: conversation, task: c.task,
+			billet: c.billet, state: c.state, continued: true},
+	} {
+		if slices.Contains(other.command(), "--continuation") {
+			t.Errorf("%s's command is %q, want no continuation", name, other.command())
+		}
+	}
+
+	var argv []string
+
+	env, _, _ := testEnv()
+
+	err := agentExec(t.Context(), env, []string{"--continuation", "--state", t.TempDir(), "--",
+		"/usr/local/bin/claude", "--resume", conversation},
+		func(_ context.Context, got, _ []string, _ <-chan os.Signal) (agentExit, error) {
+			argv = got
+
+			return agentExit{}, nil
+		}, func(iofs.FileInfo) bool { return true })
+	if err != nil {
+		t.Fatalf("agentExec: %v", err)
+	}
+
+	if want := []string{"/usr/local/bin/claude", "--resume", conversation, "--",
+		"Continue the task you were given; the session was restarted."}; !slices.Equal(argv, want) {
+		t.Errorf("the agent became %q, want %q", argv, want)
+	}
+
+	path := filepath.Join(t.TempDir(), "agent-prompt")
+	if err := os.WriteFile(path, []byte("Fix the flaky test."), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := agentExec(t.Context(), env, []string{"--continuation", "--prompt", path, "--state", t.TempDir(), "--",
+		"/usr/local/bin/claude"}, func(context.Context, []string, []string, <-chan os.Signal) (agentExit, error) {
+		t.Error("an agent was run with a prompt and a continuation both")
+
+		return agentExit{}, nil
+	}, func(iofs.FileInfo) bool { return true }); err == nil || !strings.Contains(err.Error(), "never both given") {
+		t.Errorf("a prompt and a continuation both answered %v, want them refused as never both given", err)
+	}
+}

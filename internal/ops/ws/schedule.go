@@ -361,6 +361,29 @@ func printSchedule(w io.Writer, s *apiwire.ScheduleResponse, runs []apiwire.RunR
 	return printRuns(w, runs)
 }
 
+// restartedWords says how its agent was started again, its guest's word: "" where it was not.
+func restartedWords(restarts, ownerStarts int) string {
+	var said []string
+
+	switch restarts {
+	case 0:
+	case 1:
+		said = append(said, "its agent restarted once after a crash")
+	default:
+		said = append(said, fmt.Sprintf("its agent restarted %d times after crashes", restarts))
+	}
+
+	switch ownerStarts {
+	case 0:
+	case 1:
+		said = append(said, "started again once by its owner")
+	default:
+		said = append(said, fmt.Sprintf("started again %d times by its owner", ownerStarts))
+	}
+
+	return strings.Join(said, "; ")
+}
+
 // printRuns writes a schedule's runs as a table.
 func printRuns(w io.Writer, runs []apiwire.RunResponse) error {
 	if len(runs) == 0 {
@@ -378,6 +401,12 @@ func printRuns(w io.Writer, runs []apiwire.RunResponse) error {
 		outcome := r.Outcome
 		if r.Reason != "" {
 			outcome += " (" + r.Reason + ")"
+		}
+
+		// ITS AGENT STARTED AGAIN, AS ITS GUEST SAID (#1464, #1462): a run that finished after a
+		// restart reads that way, never as one that ran straight through.
+		if again := restartedWords(r.AgentRestarts, r.AgentOwnerStarts); again != "" {
+			outcome = strings.TrimSpace(outcome + " [" + again + "]")
 		}
 
 		pr := "-"

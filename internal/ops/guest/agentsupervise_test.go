@@ -20,8 +20,9 @@ import (
 	"github.com/junioryono/billet/internal/guestcheckout"
 )
 
-// supervised is a supervisor over a served agent, its request a scheduled run's begin, its
-// unit active, and every reload of its unit what start says.
+// supervised is a supervisor over a served agent, its request a person's workspace's begin (a
+// test of a scheduled run's writes its own), its unit active, and every reload of its unit what
+// start says.
 type supervised struct {
 	s *agentSupervisor
 	c agentServeConfig
@@ -60,8 +61,8 @@ func newSupervised(t *testing.T) *supervised {
 			return start()
 		}}
 
-	sv.writeRequest(t, agentRequest{Checkout: "/work/acme/web", Name: "nightly", Conversation: conversation,
-		Prompt: "Fix the flaky test.", PermissionMode: "acceptEdits"})
+	// A WORKSPACE A PERSON OPENED: a scheduled run's request carries its prompt (#1464).
+	sv.writeRequest(t, agentRequest{Checkout: "/work/acme/web", Name: "nightly", Conversation: conversation})
 
 	// A RELOAD WHOSE START STARTS THE AGENT AGAIN, as the real start does: only of the attempt
 	// the supervisor's restart names, still the one recorded.
@@ -1656,6 +1657,102 @@ func TestTheServiceAnswersWhatTheSupervisorDecided(t *testing.T) {
 
 			if err := got.Check(); err != nil {
 				t.Errorf("the answer is one Check refuses: %v", err)
+			}
+		})
+	}
+}
+
+// A RESTART OF A SCHEDULED RUN'S AGENT GOES ON WITH ITS TASK (#1464): the supervisor's and a
+// settle's, whose resume carries billet's continuation; never an owner's, never a person's
+// workspace's, and never where the agent that ended recorded the run finished.
+func TestARestartOfAScheduledRunGoesOnUnlessItFinished(t *testing.T) {
+	t.Parallel()
+
+	task := "Fix the flaky test."
+
+	for name, c := range map[string]struct {
+		ticket   agentRestart
+		task     string
+		finished bool
+		// forged has the finished record under the attempt's name say another attempt; unread
+		// leaves the attempt's record unreadable; latch is a finish latched before ("another's",
+		// one of an earlier attempt, or "unreadable").
+		forged bool
+		unread bool
+		latch  string
+		want   bool
+	}{
+		// A RUN WHOSE FINISH IS LATCHED, OR MAY BE, IS NEVER TOLD TO GO ON, whatever attempt ended now.
+		"the supervisor's, a finish latched before": {task: task, latch: "another's"},
+		"the supervisor's, a latch unreadable":      {task: task, latch: "unreadable"},
+		// A RECORD THAT CANNOT BE READ MAY SAY IT FINISHED: could-not-tell sends nothing.
+		"the supervisor's, its record unreadable":       {task: task, unread: true},
+		"the supervisor's, a record of another attempt": {task: task, finished: true, forged: true, want: true},
+		"the supervisor's":                              {task: task, want: true},
+		"a settle's":                                    {ticket: agentRestart{Settle: true}, task: task, want: true},
+		"an owner's":                                    {ticket: agentRestart{Owner: true}, task: task},
+		"a person's workspace's":                        {},
+		"the supervisor's, finished":                    {task: task, finished: true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			sc := served(t)
+			a := started(t, sc)
+			path := filepath.Join(filepath.Dir(sc.state), "agent-restart")
+
+			if c.finished {
+				written := a
+				if c.forged {
+					written.id = strings.Repeat("cd", 16)
+				}
+
+				if err := writeAgentState(sc.state, "finished", written, hook("Stop", conversation),
+					time.Now()); err != nil {
+					t.Fatal(err)
+				}
+
+				if c.forged {
+					if err := os.Rename(filepath.Join(sc.state, recordName(written.id)),
+						filepath.Join(sc.state, recordName(a.id))); err != nil {
+						t.Fatal(err)
+					}
+				}
+			}
+
+			if c.unread {
+				if err := os.WriteFile(filepath.Join(sc.state, recordName(a.id)), []byte("{"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+
+			latch := filepath.Join(filepath.Dir(sc.state), "agent-finished")
+
+			switch c.latch {
+			case "another's":
+				if err := writeRootRecord(latch, agentFinish{Attempt: strings.Repeat("cd", 16),
+					At: time.Now().UTC()}); err != nil {
+					t.Fatal(err)
+				}
+			case "unreadable":
+				if err := os.WriteFile(latch, []byte("{"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+
+			ticket := c.ticket
+			ticket.Attempt, ticket.Request = a.id, strings.Repeat("ab", 16)
+
+			if err := writeRootRecord(path, ticket); err != nil {
+				t.Fatal(err)
+			}
+
+			cfg := agentStartConfig{attempt: sc.attempt, state: sc.state, conversation: conversation, task: c.task,
+				prompt: c.task, finished: latch}
+
+			got, _, err := restartOf(cfg, path, func(os.FileInfo) bool { return true })
+			if err != nil || got.continued != c.want || !got.resume || got.prompt != "" {
+				t.Errorf("the restart is %+v (%v), want a resume, continued %t", got, err, c.want)
 			}
 		})
 	}

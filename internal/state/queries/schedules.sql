@@ -70,7 +70,7 @@ SELECT id, schedule_id, owner_id, slot, manual, admitted, state, outcome, reason
        time_limit_s, end_policy, keep_hours, start_by, workspace_id, compute_id, workspace_name,
        renamed, conversation, launched_at, started_at, ended_at, agent_state, agent_event, agent_at, agent_seen_at,
        branch, branch_pushed, pr_number, pr_url, removal, remove_after, removal_detail, suspension,
-       created_at
+       created_at, agent_restarts, agent_owner_starts, agent_owner_start_request
   FROM workspace_schedule_runs WHERE id = @id;
 
 -- name: ListWorkspaceScheduleRuns :many
@@ -79,7 +79,7 @@ SELECT id, schedule_id, owner_id, slot, manual, admitted, state, outcome, reason
        time_limit_s, end_policy, keep_hours, start_by, workspace_id, compute_id, workspace_name,
        renamed, conversation, launched_at, started_at, ended_at, agent_state, agent_event, agent_at, agent_seen_at,
        branch, branch_pushed, pr_number, pr_url, removal, remove_after, removal_detail, suspension,
-       created_at
+       created_at, agent_restarts, agent_owner_starts, agent_owner_start_request
   FROM workspace_schedule_runs
  WHERE schedule_id = @schedule_id
  ORDER BY created_at DESC, id
@@ -91,7 +91,7 @@ SELECT id, schedule_id, owner_id, slot, manual, admitted, state, outcome, reason
        time_limit_s, end_policy, keep_hours, start_by, workspace_id, compute_id, workspace_name,
        renamed, conversation, launched_at, started_at, ended_at, agent_state, agent_event, agent_at, agent_seen_at,
        branch, branch_pushed, pr_number, pr_url, removal, remove_after, removal_detail, suspension,
-       created_at
+       created_at, agent_restarts, agent_owner_starts, agent_owner_start_request
   FROM workspace_schedule_runs
  WHERE state <> 'ended'
  ORDER BY created_at, id;
@@ -102,7 +102,7 @@ SELECT id, schedule_id, owner_id, slot, manual, admitted, state, outcome, reason
        time_limit_s, end_policy, keep_hours, start_by, workspace_id, compute_id, workspace_name,
        renamed, conversation, launched_at, started_at, ended_at, agent_state, agent_event, agent_at, agent_seen_at,
        branch, branch_pushed, pr_number, pr_url, removal, remove_after, removal_detail, suspension,
-       created_at
+       created_at, agent_restarts, agent_owner_starts, agent_owner_start_request
   FROM workspace_schedule_runs
  WHERE remove_after <> '' AND remove_after <= @now AND removal = ''
  ORDER BY remove_after, id;
@@ -114,7 +114,7 @@ SELECT id, schedule_id, owner_id, slot, manual, admitted, state, outcome, reason
        time_limit_s, end_policy, keep_hours, start_by, workspace_id, compute_id, workspace_name,
        renamed, conversation, launched_at, started_at, ended_at, agent_state, agent_event, agent_at, agent_seen_at,
        branch, branch_pushed, pr_number, pr_url, removal, remove_after, removal_detail, suspension,
-       created_at
+       created_at, agent_restarts, agent_owner_starts, agent_owner_start_request
   FROM workspace_schedule_runs
  WHERE suspension IN ('due', 'requested', 'refused')
  ORDER BY created_at, id;
@@ -125,7 +125,7 @@ SELECT id, schedule_id, owner_id, slot, manual, admitted, state, outcome, reason
        time_limit_s, end_policy, keep_hours, start_by, workspace_id, compute_id, workspace_name,
        renamed, conversation, launched_at, started_at, ended_at, agent_state, agent_event, agent_at, agent_seen_at,
        branch, branch_pushed, pr_number, pr_url, removal, remove_after, removal_detail, suspension,
-       created_at
+       created_at, agent_restarts, agent_owner_starts, agent_owner_start_request
   FROM workspace_schedule_runs
  WHERE removal = 'requested'
  ORDER BY created_at, id;
@@ -157,7 +157,8 @@ UPDATE workspace_schedule_runs
        agent_event = @agent_event, agent_at = @agent_at, agent_seen_at = @agent_seen_at,
        branch = @branch, branch_pushed = @branch_pushed, pr_number = @pr_number, pr_url = @pr_url,
        removal = @removal, remove_after = @remove_after, removal_detail = @removal_detail,
-       suspension = @suspension,
+       suspension = @suspension, agent_restarts = @agent_restarts, agent_owner_starts = @agent_owner_starts,
+       agent_owner_start_request = @agent_owner_start_request,
        epoch = epoch + 1
  WHERE id = @id AND epoch = @epoch;
 

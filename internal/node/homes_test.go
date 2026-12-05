@@ -1594,3 +1594,42 @@ func TestARecordOfAKeyTheControlPlaneRevokesNeedsNoBackend(t *testing.T) {
 		})
 	}
 }
+
+// learningSuspendingHost is a suspendingHost on a node that learns its own address; held says it
+// has learned one.
+type learningSuspendingHost struct {
+	*suspendingHost
+
+	held bool
+}
+
+func (h learningSuspendingHost) OwnAddress() (bool, bool) { return true, h.held }
+
+// A RESUME ON A NODE STILL LEARNING ITS OWN ADDRESS IS ASKED AGAIN, never refused (#1511): a
+// refused resume sends its workspace to recovery; once one is learned the resume goes ahead.
+func TestAResumeOnANodeStillLearningItsOwnAddressIsAskedAgain(t *testing.T) {
+	t.Parallel()
+
+	for _, held := range []bool{false, true} {
+		cmd := withGenerationKey(aLaunch())
+		cmd.GenerationEvidence = &nodeapi.GenerationEvidence{}
+
+		host := &suspendingHost{launchingHost: &launchingHost{fakeProvider: &fakeProvider{
+			kind: config.ProviderFirecracker, live: map[string]*provider.Instance{}}}}
+		a, node := newAllocatorWithHost(t)
+		r := New(workspaceLedger{Allocator: a}, node, &fakeJIT{setID: 7}, learningSuspendingHost{host, held}, nil,
+			WithGenerationSealers(fakeGenerationSealers))
+
+		res := r.WorkspaceCommand(t.Context(), nodeapi.CommandWorkspaceResume, cmd, false)
+
+		switch {
+		case !held && (res.OK || res.Workspace == nil || !res.Workspace.NotAttempted ||
+			!res.Workspace.NothingStarted || !strings.Contains(res.Error, "has learned none yet") || host.resumed != 0):
+			t.Errorf("a resume on a node still learning its address answered %+v (%s) after %d resumes",
+				res.Workspace, res.Error, host.resumed)
+		case held && host.resumed != 1:
+			t.Errorf("a resume on a node that has learned its address resumed %d times (%s), want once",
+				host.resumed, res.Error)
+		}
+	}
+}

@@ -145,16 +145,25 @@ func TestARunningWorkspaceIsRefusedAChangedOwnAddressAtTheNextSweep(t *testing.T
 	}
 }
 
-// A NODE THAT LEARNS ITS OWN ADDRESS AND HAS LEARNED NONE STARTS NO FULL WORKSPACE (#1437), and
-// starts a limited one; once it learns one, a full one starts. A node that learns none starts
-// either.
-func TestAFullWorkspaceWaitsForItsNodesOwnAddress(t *testing.T) {
+// A NODE THAT LEARNS ITS OWN ADDRESS AND HAS LEARNED NONE STARTS NO ROUTED GUEST (#1437, #1511):
+// a full workspace, a limited one (whose list could name a server that sees the address, then the
+// address) and one at none alike, and writes none of their rules; a guest on the tiers' bridge,
+// which is never refused the address, starts. Once it learns one, every level starts. A node that
+// learns none starts each.
+func TestEveryRoutedGuestWaitsForItsNodesOwnAddress(t *testing.T) {
 	t.Parallel()
 
 	limited, err := Compile([]string{"example.com"})
 	if err != nil {
 		t.Fatal(err)
 	}
+
+	none, err := Compile(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	levels := map[string]*Policy{"full": Public(), "limited": limited, "none": none}
 
 	f := newFakeNft()
 	h := aHost(t, f)
@@ -166,21 +175,33 @@ func TestAFullWorkspaceWaitsForItsNodesOwnAddress(t *testing.T) {
 		t.Fatalf("a node that learns and has learned nothing says learns %v, refuses %v", learns, refuses)
 	}
 
-	if err := h.Attach(t.Context(), aWorkspace(), Public()); !errors.Is(err, ErrOwnAddressUnlearned) {
-		t.Fatalf("a full workspace on a node with no own address learned attached: %v", err)
+	for level, p := range levels {
+		if err := h.Attach(t.Context(), aWorkspace(), p); !errors.Is(err, ErrOwnAddressUnlearned) {
+			t.Errorf("a %s workspace on a node with no own address learned answered %v, want ErrOwnAddressUnlearned",
+				level, err)
+		}
 	}
 
-	if scriptWith := len(f.allScripts()); slices.ContainsFunc(f.allScripts()[:scriptWith], func(s string) bool {
+	if slices.ContainsFunc(f.allScripts(), func(s string) bool {
 		return strings.Contains(s, "add chain inet billet_egress_routed job_"+guestKey)
 	}) {
-		t.Fatal("a refused full workspace's rules were written")
+		t.Fatal("a refused workspace's rules were written")
 	}
 
-	if err := h.Attach(t.Context(), aWorkspace(), limited); err != nil {
-		t.Fatalf("a limited workspace on a node with no own address learned: %v", err)
+	if err := h.Attach(t.Context(), aGuest(), limited); err != nil {
+		t.Fatalf("a tier's bridge guest on a node with no own address learned: %v", err)
 	}
 
-	h.Detach(t.Context(), guestKey)
+	h.Detach(t.Context(), aGuest().Key)
+
+	// AN OPEN TIER GUEST IS WATCHED as before: Attach answers nil for one it could not watch, so
+	// what it holds is what says.
+	if err := h.Attach(t.Context(), aGuest(), Observe()); err != nil || h.live[guestKey] == nil {
+		t.Fatalf("an open tier guest on a node with no own address learned: %v, watched %v", err,
+			h.live[guestKey] != nil)
+	}
+
+	h.Detach(t.Context(), aGuest().Key)
 
 	h.own.hold("203.0.113.7")
 
@@ -188,20 +209,28 @@ func TestAFullWorkspaceWaitsForItsNodesOwnAddress(t *testing.T) {
 		t.Fatalf("a node that learned an address says learns %v, refuses %v", learns, refuses)
 	}
 
-	if err := h.Attach(t.Context(), aWorkspace(), Public()); err != nil {
-		t.Fatalf("a full workspace once the own address is learned: %v", err)
+	for level, p := range levels {
+		if err := h.Attach(t.Context(), aWorkspace(), p); err != nil {
+			t.Errorf("a %s workspace once the own address is learned: %v", level, err)
+		}
+
+		h.Detach(t.Context(), guestKey)
 	}
 
-	none := aHost(t, newFakeNft())
-	none.locals = h.locals
-	none.Prepare(t.Context())
+	unlearning := aHost(t, newFakeNft())
+	unlearning.locals = h.locals
+	unlearning.Prepare(t.Context())
 
-	if learns, refuses := none.OwnAddress(); learns || refuses {
+	if learns, refuses := unlearning.OwnAddress(); learns || refuses {
 		t.Fatalf("a node that learns none says learns %v, refuses %v", learns, refuses)
 	}
 
-	if err := none.Attach(t.Context(), aWorkspace(), Public()); err != nil {
-		t.Fatalf("a full workspace on a node that learns no own address: %v", err)
+	for level, p := range levels {
+		if err := unlearning.Attach(t.Context(), aWorkspace(), p); err != nil {
+			t.Errorf("a %s workspace on a node that learns no own address: %v", level, err)
+		}
+
+		unlearning.Detach(t.Context(), guestKey)
 	}
 }
 

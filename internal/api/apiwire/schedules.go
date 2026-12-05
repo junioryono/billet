@@ -109,6 +109,11 @@ type RunResponse struct {
 	EndedAt      string `json:"ended_at,omitempty"`
 	// AgentState is what the agent's hooks last recorded, as its guest reported it.
 	AgentState string `json:"agent_state,omitempty"`
+	// AgentRestarts is how many times its guest's supervisor started its agent again after a
+	// crash, each told to go on with its task (#1464), and AgentOwnerStarts how many times its
+	// owner started it again (#1462): the guest's word, and none omitted.
+	AgentRestarts    int `json:"agent_restarts,omitempty"`
+	AgentOwnerStarts int `json:"agent_owner_starts,omitempty"`
 	// Branch is the branch its checkout was on, its guest's claim; BranchPushed what GitHub
 	// said of it (pushed, not_pushed or unknown); PRNumber and PRURL the pull request whose
 	// head GitHub said it is.

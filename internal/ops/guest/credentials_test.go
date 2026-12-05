@@ -730,7 +730,7 @@ func TestAnAgentThatEndsIsResumedOnlyFromABegin(t *testing.T) {
 				resume: c.resume, beganHere: c.beganHere, permissionMode: "acceptEdits"}
 
 			err := startAndWatch(want,
-				func(cfg agentStartConfig) (string, error) {
+				func(cfg agentStartConfig) (agentStartConfig, string, error) {
 					asked = append(asked, cfg.resume)
 
 					// THE SAME START, ITS MODE ALONE CHANGED: never another conversation, and its
@@ -745,7 +745,7 @@ func TestAnAgentThatEndsIsResumedOnlyFromABegin(t *testing.T) {
 						t.Errorf("a begin still says it is a resume of a conversation begun here: %+v", cfg)
 					}
 
-					return strconv.Itoa(len(asked) - 1), nil
+					return cfg, strconv.Itoa(len(asked) - 1), nil
 				}, func(agentStartConfig) (bool, error) {
 					up := c.up[watches]
 					watches++
@@ -803,10 +803,12 @@ func TestAnAgentStartsFailureIsItsAnswer(t *testing.T) {
 
 			starts := 0
 
-			err := startAndWatch(agentStartConfig{conversation: id}, func(agentStartConfig) (string, error) {
+			err := startAndWatch(agentStartConfig{conversation: id}, func(cfg agentStartConfig) (agentStartConfig,
+				string, error,
+			) {
 				starts++
 
-				return "", c.startErr
+				return cfg, "", c.startErr
 			}, func(agentStartConfig) (bool, error) {
 				return false, c.watchErr
 			}, func(string) (agentExit, error) {
@@ -815,6 +817,95 @@ func TestAnAgentStartsFailureIsItsAnswer(t *testing.T) {
 
 			if !errors.Is(err, failed) || starts != c.starts {
 				t.Errorf("the start answered %v after %d starts, want %v after %d", err, starts, failed, c.starts)
+			}
+		})
+	}
+}
+
+// A SCHEDULED RUN'S FALLBACKS GO ON WITH ITS TASK, OR ASK IT ITS FIRST TIME (#1464): a begin
+// refused, its conversation kept already (a guest's reboot), is resumed with billet's continuation,
+// an owner's never; a restart's resume of a conversation Claude Code never kept, which was never
+// asked its prompt, begins it with the run's prompt, an owner's without; and each attempt a
+// fallback begins says it replaced the one before.
+func TestAScheduledRunsFallbacksGoOnWithItsTask(t *testing.T) {
+	t.Parallel()
+
+	const id = "0f6c2b8e-3a4d-4c1e-9b7a-2d5e8f1a6c3b"
+
+	task := "Fix the flaky test."
+
+	for name, c := range map[string]struct {
+		start agentStartConfig
+		// finds is a finish the first attempt's begin found, and asked a record it found of the agent
+		// it replaced; continued, resume and prompt are the second attempt's start.
+		finds, asked      bool
+		continued, resume bool
+		prompt            string
+	}{
+		// A FINISH THE FIRST BEGIN FOUND HOLDS FOR EVERY FALLBACK AFTER IT.
+		"a scheduled run's begin refused, its first begin finding a finish": {start: agentStartConfig{
+			conversation: id, task: task, prompt: task}, finds: true, resume: true},
+		"a scheduled run's resume never kept, its first begin finding a finish": {start: agentStartConfig{
+			conversation: id, task: task, resume: true, beganHere: true, continued: true}, finds: true},
+		// AN AGENT A HOOK RECORDED WAS ASKED ITS PROMPT, and its resume is never begun again with it.
+		"a scheduled run's resume never kept, its replaced agent having recorded": {start: agentStartConfig{
+			conversation: id, task: task, resume: true, beganHere: true, continued: true}, asked: true},
+		"a scheduled run's begin refused": {start: agentStartConfig{conversation: id, task: task, prompt: task},
+			resume: true, continued: true},
+		// A PERSON'S WORKSPACE HAS NO RUN'S PROMPT TO WITHHOLD, and is never told of one.
+		"a person's resume never kept": {start: agentStartConfig{conversation: id, resume: true, beganHere: true}},
+		"an owner's begin refused": {start: agentStartConfig{conversation: id, task: task, owner: true},
+			resume: true},
+		"a person's begin refused": {start: agentStartConfig{conversation: id}, resume: true},
+		"a scheduled run's restart's resume never kept": {start: agentStartConfig{conversation: id, task: task,
+			resume: true, beganHere: true, continued: true}, prompt: task},
+		"an owner's resume never kept": {start: agentStartConfig{conversation: id, task: task, resume: true,
+			beganHere: true, owner: true}},
+		// A RUN WHOSE FINISH IS LATCHED, OR MAY BE, IS NEITHER TOLD TO GO ON NOR ASKED ITS PROMPT.
+		"a finished run's begin refused": {start: agentStartConfig{conversation: id, task: task, prompt: task,
+			finishedRun: true}, resume: true},
+		"a finished run's restart's resume never kept": {start: agentStartConfig{conversation: id, task: task,
+			resume: true, beganHere: true, finishedRun: true}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			var asked []agentStartConfig
+
+			up := []bool{false, true}
+			watches := 0
+
+			var said strings.Builder
+
+			err := startAndWatch(c.start, func(cfg agentStartConfig) (agentStartConfig, string, error) {
+				asked = append(asked, cfg)
+
+				began := cfg
+				began.finishedRun = began.finishedRun || c.finds && len(asked) == 1
+				began.promptAsked = began.promptAsked || c.asked && len(asked) == 1
+
+				return began, strconv.Itoa(len(asked) - 1), nil
+			}, func(agentStartConfig) (bool, error) {
+				watches++
+
+				return up[watches-1], nil
+			}, func(string) (agentExit, error) {
+				return agentExit{Code: 1}, nil
+			}, &said)
+			if err != nil || len(asked) != 2 {
+				t.Fatalf("the start answered %v after %d attempts, want two and done", err, len(asked))
+			}
+
+			if first, second := asked[0], asked[1]; first.replaced || !second.replaced ||
+				second.resume != c.resume || second.continued != c.continued || second.prompt != c.prompt {
+				t.Errorf("the second attempt was asked %+v, want replaced, resume %t, continued %t, prompt %q",
+					second, c.resume, c.continued, c.prompt)
+			}
+
+			// A SCHEDULED RUN'S PROMPT WITHHELD AS IT IS BEGUN AGAIN IS SAID.
+			withheld := c.start.beganHere && c.start.task != "" && !c.start.owner && c.prompt == ""
+			if got := strings.Contains(said.String(), "prompt is not asked again"); got != withheld {
+				t.Errorf("the start said %q, want the prompt said withheld %t", said.String(), withheld)
 			}
 		})
 	}
