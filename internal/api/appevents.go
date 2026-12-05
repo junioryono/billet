@@ -4,7 +4,10 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
+	"io"
 	"net/http"
+	"regexp"
 	"strconv"
 
 	"github.com/junioryono/billet/internal/webauth"
@@ -21,10 +24,11 @@ type Events interface {
 	After(ctx context.Context, applicationID string, after int64, limit int) ([]LoggedEvent, error)
 }
 
-// LoggedEvent is one event: its place in its application's stream, and its body as its
-// log keeps it.
+// LoggedEvent is one event: its place in its application's stream, its id, and its body
+// as its log keeps it.
 type LoggedEvent struct {
 	Seq     int64
+	ID      string
 	Payload []byte
 }
 
@@ -133,18 +137,18 @@ func (a *API) listEvents(w http.ResponseWriter, r *http.Request, g *webauth.Gran
 	out := EventList{Events: make([]EventResponse, 0, len(logged)), Next: strconv.FormatInt(after, 10)}
 
 	for _, e := range logged {
-		// THE BODY THE WEBHOOK IS SENT, read strictly: one billet did not write is
-		// could-not-tell, never a partial event.
-		var event EventResponse
+		event, ok := readEvent(e, g.Principal.ApplicationID)
+		if !ok {
+			// AN EVENT THAT DOES NOT READ ends the page before it: the events before it are
+			// answered, with next at the last of them, and the stream is refused only at that
+			// event itself, never answered past it.
+			if len(out.Events) == 0 {
+				a.writeRefusal(w, refuseEventsUnread)
 
-		dec := json.NewDecoder(bytes.NewReader(e.Payload))
-		dec.DisallowUnknownFields()
+				return
+			}
 
-		if err := dec.Decode(&event); err != nil || event.Seq != e.Seq ||
-			event.ApplicationID != g.Principal.ApplicationID {
-			a.writeRefusal(w, refuseEventsUnread)
-
-			return
+			break
 		}
 
 		out.Events = append(out.Events, event)
@@ -152,6 +156,39 @@ func (a *API) listEvents(w http.ResponseWriter, r *http.Request, g *webauth.Gran
 	}
 
 	WriteJSON(w, http.StatusOK, out)
+}
+
+// idShape is billet's ids: 32 lower-case hexadecimal digits.
+var idShape = regexp.MustCompile(`^[0-9a-f]{32}$`)
+
+// typeShape is an event type's: words of billet's, a full stop between two of them.
+var typeShape = regexp.MustCompile(`^[a-z][a-z_]{0,31}\.[a-z][a-z_]{0,31}$`)
+
+// readEvent is the body the webhook is sent, as the stream answers it: one JSON object and
+// nothing after it, of the application's own at its place, with its row's id and a type of
+// the event types' shape. A FIELD OR A TYPE THIS BILLET DOES NOT KNOW IS ANSWERED AS IT
+// READS, never a refusal: a newer billet adds them, and an older one serving its stream
+// after a rollback answers what it can rather than holding the stream at that event until
+// its retention. Anything else is could-not-tell, never a partial event.
+func readEvent(e LoggedEvent, applicationID string) (EventResponse, bool) {
+	var event EventResponse
+
+	dec := json.NewDecoder(bytes.NewReader(e.Payload))
+
+	if err := dec.Decode(&event); err != nil {
+		return EventResponse{}, false
+	}
+
+	if _, err := dec.Token(); !errors.Is(err, io.EOF) {
+		return EventResponse{}, false
+	}
+
+	if event.Seq != e.Seq || event.ApplicationID != applicationID || event.ID != e.ID ||
+		!idShape.MatchString(event.ID) || !typeShape.MatchString(event.Type) {
+		return EventResponse{}, false
+	}
+
+	return event, true
 }
 
 // eventsPage reads a page's place and size: after a non-negative place, absent the start;

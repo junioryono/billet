@@ -396,6 +396,7 @@ type ReadOps interface {
 	ListDueApplicationWebhookDeliveries(ctx context.Context,
 		arg ledgerdb.ListDueApplicationWebhookDeliveriesParams) ([]ledgerdb.ListDueApplicationWebhookDeliveriesRow, error)
 	ReadApplicationWebhookDelivery(ctx context.Context, eventID string) (ledgerdb.ApplicationWebhookDelivery, error)
+	WebhookDeliveryStillOwed(ctx context.Context, arg ledgerdb.WebhookDeliveryStillOwedParams) (int64, error)
 	CountApplicationWebhookDeliveriesOf(ctx context.Context,
 		applicationID string) ([]ledgerdb.CountApplicationWebhookDeliveriesOfRow, error)
 	CountApplicationWebhookDeliveries(ctx context.Context) ([]ledgerdb.CountApplicationWebhookDeliveriesRow, error)
@@ -452,6 +453,7 @@ type ReadOps interface {
 		arg ledgerdb.ListDueBrowserKeepAlivesParams) ([]ledgerdb.BrowserKeepaliveSchedule, error)
 	ReadBrowserKeepAliveRun(ctx context.Context, id string) (ledgerdb.BrowserKeepaliveRun, error)
 	LatestBrowserKeepAliveRun(ctx context.Context, contextID string) (ledgerdb.BrowserKeepaliveRun, error)
+	LatestBrowserKeepAliveSessionRun(ctx context.Context, contextID string) (string, error)
 	CountBrowserKeepAliveStartsSince(ctx context.Context, since string) (int64, error)
 	// Browser sessions' live views (migration 105, #1022).
 	CountStandingBrowserLiveViews(ctx context.Context, arg ledgerdb.CountStandingBrowserLiveViewsParams) (int64, error)
@@ -777,13 +779,18 @@ type WriteOps interface {
 	UpdateApplicationWebhook(ctx context.Context, arg ledgerdb.UpdateApplicationWebhookParams) (int64, error)
 	DeleteApplicationWebhook(ctx context.Context, applicationID string) (int64, error)
 	InsertApplicationWebhookDelivery(ctx context.Context, arg ledgerdb.InsertApplicationWebhookDeliveryParams) error
-	RetryApplicationWebhookDelivery(ctx context.Context, arg ledgerdb.RetryApplicationWebhookDeliveryParams) (int64,
-		error)
+	RetryApplicationWebhookDeliveries(ctx context.Context,
+		arg ledgerdb.RetryApplicationWebhookDeliveriesParams) (int64, error)
+	GiveUpSpentApplicationWebhookDeliveries(ctx context.Context,
+		arg ledgerdb.GiveUpSpentApplicationWebhookDeliveriesParams) (int64, error)
 	SettleApplicationWebhookDelivery(ctx context.Context, arg ledgerdb.SettleApplicationWebhookDeliveryParams) (int64,
+		error)
+	GiveUpApplicationWebhookDelivery(ctx context.Context, arg ledgerdb.GiveUpApplicationWebhookDeliveryParams) (int64,
 		error)
 	FailApplicationWebhookDeliveriesOf(ctx context.Context,
 		arg ledgerdb.FailApplicationWebhookDeliveriesOfParams) (int64, error)
 	DeleteSettledApplicationWebhookDeliveriesBefore(ctx context.Context, before string) (int64, error)
+	MarkBrowserLiveViewOpened(ctx context.Context, arg ledgerdb.MarkBrowserLiveViewOpenedParams) (int64, error)
 	InsertBrowserSession(ctx context.Context, arg ledgerdb.InsertBrowserSessionParams) error
 	SetBrowserSession(ctx context.Context, arg ledgerdb.SetBrowserSessionParams) (int64, error)
 	UpsertBrowserKeepAlive(ctx context.Context, arg ledgerdb.UpsertBrowserKeepAliveParams) error
@@ -794,7 +801,6 @@ type WriteOps interface {
 	SetBrowserKeepAliveRunAnswer(ctx context.Context, arg ledgerdb.SetBrowserKeepAliveRunAnswerParams) (int64, error)
 	EndBrowserKeepAliveRun(ctx context.Context, arg ledgerdb.EndBrowserKeepAliveRunParams) (int64, error)
 	PruneBrowserKeepAliveRuns(ctx context.Context, before string) error
-	LatestBrowserKeepAliveSessionRun(ctx context.Context, contextID string) (string, error)
 	InsertWorkspaceSchedule(ctx context.Context, arg ledgerdb.InsertWorkspaceScheduleParams) error
 	SetWorkspaceSchedule(ctx context.Context, arg ledgerdb.SetWorkspaceScheduleParams) (int64, error)
 	InsertWorkspaceScheduleRun(ctx context.Context, arg ledgerdb.InsertWorkspaceScheduleRunParams) error

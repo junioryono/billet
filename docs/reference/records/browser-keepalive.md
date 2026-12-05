@@ -12,15 +12,15 @@ The shared Linux test host (Ubuntu 24.04, kernel 7.0, 16 vCPU, 32 GiB), in an `u
 
 | Page | Answer | Time |
 |---|---|---|
-| the account page, signed out (the site's `302` to its form) | `signed_out` | 2.038 s |
-| a page showing both selectors, within 3 s | `unknown`, `both` | 3.001 s, the bound |
-| a page showing neither, within 3 s | `unknown`, `neither` | 3.001 s, the bound |
-| the account page with `signed_in` `div[` | `unknown`, `invalid_selector` | 36 ms |
-| the account page, once the profile signed in through the form | `signed_in` | 2.052 s |
-| a page that adds `#account` 1.5 s after it loads | `signed_in` | 3.558 s |
-| a port nothing listens on, within 5 s | `unknown`, `navigation_failed` or `not_loaded` | |
+| the account page, signed out (the site's `302` to its form) | `signed_out` | 2.073 s |
+| a page showing both selectors, within 10 s | `unknown`, `both` | 10.001 s, the bound |
+| a page showing neither, within 10 s | `unknown`, `neither` | 10.001 s, the bound |
+| the account page with `signed_in` `div[` | `unknown`, `invalid_selector` | 26 ms |
+| the account page, once the profile signed in through the form | `signed_in` | 2.072 s |
+| a page that adds `#account` 1.5 s after it loads | `signed_in` | 3.602 s |
+| a port nothing listens on, within 10 s | `unknown`, `navigation_failed` or `not_loaded` | |
 
-A sign-in or a sign-out is answered only once every reading has said it for two seconds, which is the two seconds each definite answer took beyond its first reading: before that settle was added, the same pages answered in 26 ms (`signed_out`), 44 ms (`signed_in`) and 1.536 s (the late render). So a redirect to a sign-in form is evidence of a sign-out, a selector the browser refuses is told apart from one that matches nothing, an ambiguous or empty page runs to its bound and answers `unknown` rather than guessing, and a page that renders its account late is still read signed in. The engine's log held neither the page's text nor a selector.
+The page is read from an isolated world of the probe's own on its main frame, which shares its DOM and none of its script's globals, and this run proved it works on a real page: every answer above was read there. A sign-in or a sign-out is answered only once every reading has said it for two seconds, which is the two seconds each definite answer took beyond its first reading: before that settle was added, the same pages answered in 26 ms (`signed_out`), 44 ms (`signed_in`) and 1.536 s (the late render). So a redirect to a sign-in form is evidence of a sign-out, a selector the browser refuses is told apart from one that matches nothing, an ambiguous or empty page runs to its bound and answers `unknown` rather than guessing, and a page that renders its account late is still read signed in. The engine's log held neither the page's text nor a selector.
 
 ## What the tests prove of the control plane
 

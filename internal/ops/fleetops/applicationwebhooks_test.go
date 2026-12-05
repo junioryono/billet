@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -61,7 +62,7 @@ func leaksAddress(text string) bool {
 func TestAnOperatorSetsAWebhookAndSeesItsSecretOnce(t *testing.T) {
 	cfg := webhookHost(t)
 
-	secret, notes := apps(t, cfg, hookAddress+"\n", "webhook", "backend", "set", "--url-stdin")
+	secret, notes := apps(t, cfg, hookAddress+"\n", "webhook", "set", "backend", "--url-stdin")
 	secret = strings.TrimSpace(secret)
 
 	if !strings.HasPrefix(secret, "whsec_") || strings.Contains(secret, "\n") {
@@ -73,13 +74,33 @@ func TestAnOperatorSetsAWebhookAndSeesItsSecretOnce(t *testing.T) {
 	}
 
 	for _, args := range [][]string{
-		{"webhook", "backend", "set", hookAddress},
-		{"webhook", "backend", "set", "--url-file=" + hookAddress},
-		{"webhook", hookAddress, "show"},
+		{"webhook", "set", "backend", hookAddress},
+		{"webhook", "set", "backend", "--url-file=" + hookAddress},
+		{"webhook", "show", hookAddress},
+		{"webhook", "set", "backend", "hooks.example/v1/s3cr3t-path"},
+		{"webhook", "show", "hooks.example:8443/s3cr3t-path"},
 	} {
 		err := appsErr(t, cfg, "", args...)
 		if err == nil || !strings.Contains(err.Error(), "never given as an argument") || leaksAddress(err.Error()) {
 			t.Errorf("%v answered %v", args, err)
+		}
+	}
+
+	// ANY OTHER ARGUMENT A COMMAND DOES NOT TAKE, OR A NAME NO APPLICATION HAS, IS REFUSED
+	// WITHOUT BEING QUOTED, since what was given may be an address however it is written.
+	for args, want := range map[[5]string]string{
+		{"webhook", "set", "backend", "--url-stdin", "s3cr3t-stray"}:  "not ones it takes",
+		{"webhook", "show", "backend", "--wait=s3cr3t", ""}:           "not ones it takes",
+		{"webhook", "show", "hooks.example-s3cr3t", "", ""}:           "no application has that id or name",
+		{"webhook", "rotate-secret", "s3cr3t.example", "", ""}:        "no application has that id or name",
+		{"webhook", "remove", "t0k3n", "", ""}:                        "no application has that id or name",
+		{"webhook", "test", "hooks.example/no-scheme-s3cr3t", "", ""}: "never given as an argument",
+	} {
+		given := slices.DeleteFunc(slices.Clone(args[:]), func(s string) bool { return s == "" })
+
+		err := appsErr(t, cfg, "", given...)
+		if err == nil || !strings.Contains(err.Error(), want) || leaksAddress(err.Error()) {
+			t.Errorf("%v answered %v; want %q, quoting nothing", given, err, want)
 		}
 	}
 
@@ -89,8 +110,8 @@ func TestAnOperatorSetsAWebhookAndSeesItsSecretOnce(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if err := appsErr(t, cfg, "", "webhook", "backend", "set", "--url-file", file); err == nil ||
-		leaksAddress(err.Error()) {
+	if err := appsErr(t, cfg, "", "webhook", "set", "backend", "--url-file", file); err == nil ||
+		!strings.Contains(err.Error(), "readable only by its owner") || leaksAddress(err.Error()) {
 		t.Errorf("a file others can read answered %v", err)
 	}
 
@@ -98,23 +119,23 @@ func TestAnOperatorSetsAWebhookAndSeesItsSecretOnce(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	again, _ := apps(t, cfg, "", "webhook", "backend", "set", "--url-file", file)
+	again, _ := apps(t, cfg, "", "webhook", "set", "backend", "--url-file", file)
 	if again = strings.TrimSpace(again); !strings.HasPrefix(again, "whsec_") || again == secret {
 		t.Fatalf("a second set printed %q; want a new secret", again)
 	}
 
 	// A PLAIN-HTTP ADDRESS TO ANOTHER HOST CARRIES ITS CREDENTIAL IN THE CLEAR.
-	if err := appsErr(t, cfg, "http://hooks.example/x\n", "webhook", "backend", "set", "--url-stdin"); err == nil ||
-		leaksAddress(err.Error()) {
+	if err := appsErr(t, cfg, "http://hooks.example/x\n", "webhook", "set", "backend", "--url-stdin"); err == nil ||
+		!strings.Contains(err.Error(), "plain http to another host") || leaksAddress(err.Error()) {
 		t.Errorf("a plain-http address answered %v", err)
 	}
 
-	shown, _ := apps(t, cfg, "", "webhook", "backend", "show")
+	shown, _ := apps(t, cfg, "", "webhook", "show", "backend")
 	if leaksAddress(shown) || strings.Contains(shown, again) || !strings.Contains(shown, "version 2") {
 		t.Fatalf("show printed %q", shown)
 	}
 
-	asJSON, _ := apps(t, cfg, "", "webhook", "backend", "show", "--json")
+	asJSON, _ := apps(t, cfg, "", "webhook", "show", "backend", "--json")
 
 	var got webhookJSON
 	if err := json.Unmarshal([]byte(asJSON), &got); err != nil || !got.Configured || got.Version != 2 ||
@@ -128,24 +149,24 @@ func TestAnOperatorSetsAWebhookAndSeesItsSecretOnce(t *testing.T) {
 func TestAnOperatorRotatesTestsAndRemovesAWebhook(t *testing.T) {
 	cfg := webhookHost(t)
 
-	if err := appsErr(t, cfg, "", "webhook", "backend", "rotate-secret"); err == nil ||
+	if err := appsErr(t, cfg, "", "webhook", "rotate-secret", "backend"); err == nil ||
 		!strings.Contains(err.Error(), "no webhook") {
 		t.Fatalf("a rotation with no webhook answered %v", err)
 	}
 
-	first, _ := apps(t, cfg, hookAddress, "webhook", "backend", "set", "--url-stdin")
+	first, _ := apps(t, cfg, hookAddress, "webhook", "set", "backend", "--url-stdin")
 
-	rotated, notes := apps(t, cfg, "", "webhook", "backend", "rotate-secret")
+	rotated, notes := apps(t, cfg, "", "webhook", "rotate-secret", "backend")
 	if rotated = strings.TrimSpace(rotated); !strings.HasPrefix(rotated, "whsec_") ||
 		rotated == strings.TrimSpace(first) || !strings.Contains(notes, "24h") {
 		t.Fatalf("a rotation printed %q, %q", rotated, notes)
 	}
 
-	if shown, _ := apps(t, cfg, "", "webhook", "backend", "show"); !strings.Contains(shown, "still signs") {
+	if shown, _ := apps(t, cfg, "", "webhook", "show", "backend"); !strings.Contains(shown, "still signs") {
 		t.Fatalf("show after a rotation printed %q", shown)
 	}
 
-	out, _ := apps(t, cfg, "", "webhook", "backend", "test", "--wait", "0")
+	out, _ := apps(t, cfg, "", "webhook", "test", "backend", "--wait", "0")
 	if !strings.Contains(out, "Queued a webhook.test event") {
 		t.Fatalf("a test printed %q", out)
 	}
@@ -161,7 +182,7 @@ func TestAnOperatorRotatesTestsAndRemovesAWebhook(t *testing.T) {
 		t.Fatalf("after a test the deliveries are %v, %v", counts, err)
 	}
 
-	removed, _ := apps(t, cfg, "", "webhook", "backend", "remove")
+	removed, _ := apps(t, cfg, "", "webhook", "remove", "backend")
 	if !strings.Contains(removed, "Removed application") {
 		t.Fatalf("a removal printed %q", removed)
 	}
@@ -171,12 +192,12 @@ func TestAnOperatorRotatesTestsAndRemovesAWebhook(t *testing.T) {
 		t.Fatalf("after the removal the deliveries are %v, %v", counts, err)
 	}
 
-	if shown, _ := apps(t, cfg, "", "webhook", "backend", "show"); !strings.Contains(shown, "has no webhook") ||
+	if shown, _ := apps(t, cfg, "", "webhook", "show", "backend"); !strings.Contains(shown, "has no webhook") ||
 		!strings.Contains(shown, "its webhook was removed") {
 		t.Fatalf("show after the removal printed %q", shown)
 	}
 
-	if err := appsErr(t, cfg, "", "webhook", "backend", "test"); err == nil ||
+	if err := appsErr(t, cfg, "", "webhook", "test", "backend"); err == nil ||
 		!strings.Contains(err.Error(), "no webhook") {
 		t.Fatalf("a test with no webhook answered %v", err)
 	}

@@ -48,6 +48,7 @@ CREATE TABLE application_webhooks (
 CREATE TABLE application_webhook_deliveries (
     event_id text PRIMARY KEY NOT NULL,
     application_id text NOT NULL,
+    event_type text NOT NULL,
     state text NOT NULL,
     attempts bigint NOT NULL DEFAULT 0 CHECK (attempts >= 0),
     next_at text NOT NULL,
@@ -65,4 +66,12 @@ CREATE INDEX application_webhook_deliveries_due_idx ON application_webhook_deliv
 -- +billet:statement
 CREATE INDEX application_webhook_deliveries_settled_idx ON application_webhook_deliveries(settled_at)
     WHERE state <> 'pending';
+-- +billet:end
+
+-- +billet:statement
+CREATE INDEX application_webhook_deliveries_of_idx ON application_webhook_deliveries(application_id, state, settled_at);
+-- +billet:end
+
+-- +billet:statement
+ALTER TABLE browser_live_views ADD COLUMN opened_at text NOT NULL DEFAULT '';
 -- +billet:end

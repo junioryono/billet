@@ -497,10 +497,10 @@ linters:
               desc: "internal/browser is words a ledger writer imports, and runs no program (#1022)."
 
         # AN APPLICATION'S EVENTS' WORDS ARE A LEAF (#1028). The ledger writer renders
-        # an event in the transaction that records it, and the controller's delivery
-        # signs it and the API answers it in the same words, so whatever this imported
-        # each would; the standard library only, and no network, since a ledger writer
-        # imports it.
+        # an event in the transaction that records it and the controller's delivery signs
+        # it (the API answers it in a mirror of its own, which the schema generator
+        # reads), so whatever this imported each would; the standard library only, and
+        # no network, since a ledger writer imports it.
         appevent:
           list-mode: strict
           files:

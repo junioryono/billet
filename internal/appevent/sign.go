@@ -115,6 +115,9 @@ func (Secret) Format(f fmt.State, _ rune) {
 // MarshalJSON renders the redaction, never the secret.
 func (Secret) MarshalJSON() ([]byte, error) { return json.Marshal(redactedSecret) }
 
+// MarshalText renders the redaction, for encoders that prefer it.
+func (Secret) MarshalText() ([]byte, error) { return []byte(redactedSecret), nil }
+
 // LogValue is the slog-safe rendering.
 func (Secret) LogValue() slog.Value { return slog.StringValue(redactedSecret) }
 

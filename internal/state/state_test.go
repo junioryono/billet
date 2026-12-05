@@ -1134,6 +1134,7 @@ func TestADatabaseWrittenByAnEarlierBilletUpgrades(t *testing.T) {
 			`ALTER TABLE browser_sessions DROP COLUMN keep_alive_run`,
 			`DROP TABLE browser_keepalive_runs`,
 			`DROP TABLE browser_keepalive_schedules`,
+			`ALTER TABLE browser_live_views DROP COLUMN opened_at`,
 			`DROP TABLE application_webhook_deliveries`,
 			`DROP TABLE application_webhooks`,
 			`DROP TABLE application_event_log`,

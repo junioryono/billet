@@ -620,6 +620,14 @@ func (a *Allocator) RecordDataKey(ctx context.Context, p DataKey) (DataKey, erro
 		return DataKey{}, fmt.Errorf("%w: a data key names its domain, owner and wrapping", ErrSealingKeyRefused)
 	}
 
+	// AN APPLICATION'S WEBHOOK'S DATA KEY IS RECORDED ONLY BY ITS OWN PATH
+	// (RecordApplicationWebhookDataKey), which reads the application standing, so no other
+	// caller gives a removed application one again (#1028).
+	if p.Domain == applicationWebhooksDomain {
+		return DataKey{}, fmt.Errorf("%w: an application's webhook data key is recorded with its webhook",
+			ErrSealingKeyRefused)
+	}
+
 	var out DataKey
 
 	err := a.db.Tx(ctx, func(tx *sql.Tx) error {

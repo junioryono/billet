@@ -1,10 +1,12 @@
 package api_test
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"net/http"
+	"reflect"
 	"strconv"
 	"strings"
 	"sync"
@@ -38,8 +40,10 @@ func (f *fakeEvents) After(_ context.Context, applicationID string, after int64,
 
 	var out []api.LoggedEvent
 
+	// EVERY STORED EVENT AFTER THE PLACE, whose ever it is: the route's own check of each
+	// event's application is what these tests hold.
 	for _, e := range f.stream {
-		if e.Seq > after && len(out) < limit && applicationID == wsID(7) {
+		if e.Seq > after && len(out) < limit {
 			out = append(out, e)
 		}
 	}
@@ -59,7 +63,7 @@ func rendered(t *testing.T, seq int64, typ appevent.Type, data appevent.Data) ap
 		t.Fatalf("Render: %v", err)
 	}
 
-	return api.LoggedEvent{Seq: seq, Payload: body}
+	return api.LoggedEvent{Seq: seq, ID: e.ID, Payload: body}
 }
 
 func eventsAPI(t *testing.T, events api.Events) *api.API {
@@ -188,12 +192,24 @@ func TestTheEventsRouteRefusesWhatItMust(t *testing.T) {
 func TestAnEventBilletDidNotRenderIsNeverAnswered(t *testing.T) {
 	t.Parallel()
 
+	good := string(rendered(t, 1, appevent.SessionStarted, appevent.Data{}).Payload)
+	id := strings.Repeat("1", 32)
+
 	for name, stored := range map[string]api.LoggedEvent{
-		"a field billet never wrote": {Seq: 1, Payload: []byte(`{"id":"x","type":"session.started","seq":1,` +
-			`"application_id":"` + wsID(7) + `","data":{},"guest":"said this"}`)},
-		"another place": {Seq: 2, Payload: rendered(t, 1, appevent.SessionStarted, appevent.Data{}).Payload},
-		"no JSON":       {Seq: 1, Payload: []byte("guest said this")},
+		"another application's": {Seq: 1, ID: id, Payload: []byte(strings.Replace(good, wsID(7), wsID(9), 1))},
+		"another place":         {Seq: 2, ID: id, Payload: []byte(good)},
+		"another row's":         {Seq: 1, ID: strings.Repeat("2", 32), Payload: []byte(good)},
+		"no JSON":               {Seq: 1, ID: id, Payload: []byte("guest said this")},
+		"something after it":    {Seq: 1, ID: id, Payload: []byte(good + ` "guest said this"`)},
+		"a type of no shape": {Seq: 1, ID: id, Payload: []byte(strings.Replace(good, `"session.started"`,
+			`"guest said this"`, 1))},
+		"an id that is no id": {Seq: 1, ID: "guest said this", Payload: []byte(strings.Replace(good,
+			`"id":"`+id+`"`, `"id":"guest said this"`, 1))},
 	} {
+		if stored.Payload == nil || string(stored.Payload) == good && name != "another place" && name != "another row's" {
+			t.Fatalf("%s: the payload was not changed", name)
+		}
+
 		a := eventsAPI(t, &fakeEvents{stream: []api.LoggedEvent{stored}})
 
 		code, body := get(t, a, keyGrant(t, wsID(7), wsID(8), webauth.ScopeEventsRead), "/api/v1/events",
@@ -204,15 +220,95 @@ func TestAnEventBilletDidNotRenderIsNeverAnswered(t *testing.T) {
 	}
 }
 
-// THE STREAM ANSWERS EACH EVENT AS ITS WEBHOOK IS SENT IT: every field the rendering
-// carries is the response's, so the two never say different things.
-func TestAnEventIsAnsweredAsItsWebhookIsSentIt(t *testing.T) {
+// A FIELD A NEWER BILLET ADDED IS LEFT OUT, never a refusal: an older billet serving the
+// stream after a rollback answers what it knows rather than holding the stream at that
+// event until its retention.
+func TestAFieldANewerBilletAddedIsLeftOut(t *testing.T) {
 	t.Parallel()
 
-	stored := rendered(t, 3, appevent.ContextNeedsSignIn, appevent.Data{SessionID: wsID(1), ContextID: wsID(2),
-		ExternalID: "user-1", VersionID: wsID(3), ViewID: wsID(4), Mode: "input", State: "running",
-		ReleaseReason: "explicit", ProbedAt: now})
+	good := string(rendered(t, 1, appevent.SessionStarted, appevent.Data{SessionID: wsID(1)}).Payload)
+	newer := strings.Replace(good, `"data":{`, `"newer":"field","data":{"also_newer":1,`, 1)
 
+	if newer == good {
+		t.Fatal("the payload was not changed")
+	}
+
+	a := eventsAPI(t, &fakeEvents{stream: []api.LoggedEvent{{Seq: 1, ID: strings.Repeat("1", 32),
+		Payload: []byte(newer)}}})
+
+	code, body := get(t, a, keyGrant(t, wsID(7), wsID(8), webauth.ScopeEventsRead), "/api/v1/events",
+		"/api/v1/events")
+	if page := eventList(t, body); code != http.StatusOK || len(page.Events) != 1 ||
+		page.Events[0].Data.SessionID != wsID(1) || strings.Contains(string(body), "newer") {
+		t.Fatalf("an event with a newer field answered %d %s", code, body)
+	}
+}
+
+// A TYPE A NEWER BILLET TOLD IS ANSWERED AS IT READS, never a refusal, where it has the
+// shape of billet's types.
+func TestATypeANewerBilletToldIsAnswered(t *testing.T) {
+	t.Parallel()
+
+	stored := rendered(t, 1, appevent.SessionStarted, appevent.Data{})
+	stored.Payload = []byte(strings.Replace(string(stored.Payload), `"session.started"`, `"session.newer_kind"`, 1))
+
+	a := eventsAPI(t, &fakeEvents{stream: []api.LoggedEvent{stored}})
+
+	code, body := get(t, a, keyGrant(t, wsID(7), wsID(8), webauth.ScopeEventsRead), "/api/v1/events",
+		"/api/v1/events")
+	if page := eventList(t, body); code != http.StatusOK || len(page.Events) != 1 ||
+		page.Events[0].Type != "session.newer_kind" {
+		t.Fatalf("an event of a newer type answered %d %s", code, body)
+	}
+}
+
+// AN EVENT THAT DOES NOT READ ENDS THE PAGE BEFORE IT: the events before it are answered,
+// with next at the last of them, so a reader is held at that event and never past it.
+func TestAnEventThatDoesNotReadEndsThePageBeforeIt(t *testing.T) {
+	t.Parallel()
+
+	broken := rendered(t, 2, appevent.SessionEnded, appevent.Data{})
+	broken.Payload = []byte("guest said this")
+
+	a := eventsAPI(t, &fakeEvents{stream: []api.LoggedEvent{
+		rendered(t, 1, appevent.SessionStarted, appevent.Data{}), broken,
+		rendered(t, 3, appevent.SessionEnded, appevent.Data{}),
+	}})
+
+	code, body := get(t, a, keyGrant(t, wsID(7), wsID(8), webauth.ScopeEventsRead), "/api/v1/events",
+		"/api/v1/events")
+	if page := eventList(t, body); code != http.StatusOK || len(page.Events) != 1 || page.Events[0].Seq != 1 ||
+		page.Next != "1" || strings.Contains(string(body), "said this") {
+		t.Fatalf("a page holding an event that does not read answered %d %s", code, body)
+	}
+}
+
+// EVERY FIELD AN EVENT'S DATA CARRIES IS ONE THE STREAM ANSWERS: a field added to
+// appevent.Data and not to the API's mirror fails here, never in a receiver's stream.
+func TestTheStreamAnswersEveryFieldOfAnEventsData(t *testing.T) {
+	t.Parallel()
+
+	values := map[string]any{
+		"SessionID": wsID(1), "ContextID": wsID(2), "ExternalID": "user-1", "VersionID": wsID(3),
+		"ViewID": wsID(4), "Mode": "input", "State": "running", "ReleaseReason": "explicit", "ProbedAt": now,
+	}
+
+	var data appevent.Data
+
+	v := reflect.ValueOf(&data).Elem()
+	for i := range v.NumField() {
+		name := v.Type().Field(i).Name
+
+		value, ok := values[name]
+		if !ok {
+			t.Fatalf("appevent.Data.%s has no value in this test; give it one, and the API's EventData its field",
+				name)
+		}
+
+		v.Field(i).Set(reflect.ValueOf(value))
+	}
+
+	stored := rendered(t, 3, appevent.ContextNeedsSignIn, data)
 	a := eventsAPI(t, &fakeEvents{stream: []api.LoggedEvent{stored}})
 
 	code, body := get(t, a, keyGrant(t, wsID(7), wsID(8), webauth.ScopeEventsRead), "/api/v1/events",
@@ -231,7 +327,7 @@ func TestAnEventIsAnsweredAsItsWebhookIsSentIt(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if string(again) != string(stored.Payload) {
+	if !bytes.Equal(again, stored.Payload) {
 		t.Fatalf("the stream answered\n%s\nand the webhook is sent\n%s", again, stored.Payload)
 	}
 }

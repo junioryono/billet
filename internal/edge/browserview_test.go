@@ -37,6 +37,10 @@ type fakeViews struct {
 	ended   int
 	aborted int
 	closed  int
+	// marked counts the opens recorded through the stream's Opened, and markErr is what
+	// each answers.
+	marked  int
+	markErr error
 	// during, when set, runs as a view opens, after the edge holds its grant.
 	during func()
 	// opensUntil and keyExpires are what the token and its key say, by the source's clock,
@@ -150,7 +154,22 @@ func (f *fakeViews) OpenView(_ context.Context, _ ViewRef) (*ViewStream, *api.Re
 		f.mu.Unlock()
 
 		_ = near.Close()
+	}, Opened: func(context.Context) error {
+		f.mu.Lock()
+		defer f.mu.Unlock()
+
+		f.marked++
+
+		return f.markErr
 	}}, nil
+}
+
+// marks is how many opens were recorded.
+func (f *fakeViews) marks() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+
+	return f.marked
 }
 
 func (f *fakeViews) ViewsRevokedSince(_ context.Context, since time.Time, after string, _ int,
@@ -579,6 +598,10 @@ func TestATokenEndedWhileItsViewOpensAdmitsNone(t *testing.T) {
 	}
 
 	waitFor(t, func() bool { _, ended, aborted, _ := vr.views.counts(); return ended == 1 && aborted == 1 })
+
+	if got := vr.views.marks(); got != 0 {
+		t.Errorf("a view the edge refused after its admission recorded %d opens", got)
+	}
 }
 
 // A VIEW THE EDGE'S STOP ENDS SAYS SO, never that its token was revoked: the grant and
@@ -713,6 +736,10 @@ func TestATokenPastItsTimeAtTheHandoverAdmitsNone(t *testing.T) {
 	}
 
 	waitFor(t, func() bool { _, ended, aborted, _ := vr.views.counts(); return ended == 1 && aborted == 1 })
+
+	if got := vr.views.marks(); got != 0 {
+		t.Errorf("a view the edge refused after its admission recorded %d opens", got)
+	}
 }
 
 // AN ENGINE THAT STALLS, OR ENDS, MID-FRAME ENDS THE VIEW as a relay lost, never a frame
@@ -1055,4 +1082,57 @@ func TestAViewOpenedPastItsAdmissionsBoundAdmitsNone(t *testing.T) {
 	}
 
 	waitFor(t, func() bool { _, ended, aborted, _ := vr.views.counts(); return ended == 1 && aborted == 1 })
+
+	if got := vr.views.marks(); got != 0 {
+		t.Errorf("a view the edge refused after its admission recorded %d opens", got)
+	}
+}
+
+// A VIEW'S OPEN IS RECORDED ONCE ITS VIEWER IS UPGRADED (#1028), and one whose open
+// could not be recorded is ended as a relay lost, which its viewer connects again after,
+// its stream reset.
+func TestAViewsOpenIsRecordedOnceUpgradedOrItEnds(t *testing.T) {
+	t.Parallel()
+
+	vr := newViewRig(t, false)
+
+	s, err := vr.open(t, viewToken)
+	if err != nil {
+		t.Fatalf("open: %v", err)
+	}
+
+	waitFor(t, func() bool { return vr.views.marks() == 1 })
+
+	_ = s.Close()
+
+	failed := newViewRig(t, false)
+	failed.views.markErr = errors.New("the ledger did not answer")
+
+	s, err = failed.open(t, viewToken)
+	if err != nil {
+		t.Fatalf("open: %v", err)
+	}
+
+	done := make(chan error, 1)
+
+	go func() {
+		_, err := io.ReadAll(s)
+		done <- err
+	}()
+
+	select {
+	case err := <-done:
+		if code := websocket.CloseCode(err); code != websocket.CloseRelayLost {
+			t.Errorf("a view whose open was not recorded closed with %d (%v), want %d", code, err,
+				websocket.CloseRelayLost)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("a view whose open was not recorded was never ended")
+	}
+
+	waitFor(t, func() bool { _, _, aborted, _ := failed.views.counts(); return aborted == 1 })
+
+	if got := failed.views.marks(); got != 1 {
+		t.Errorf("the open was asked to be recorded %d times", got)
+	}
 }

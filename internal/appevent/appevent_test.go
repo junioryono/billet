@@ -2,6 +2,8 @@ package appevent
 
 import (
 	"bytes"
+	"encoding"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -88,10 +90,18 @@ func TestASecretIsReadBackAsItWasWritten(t *testing.T) {
 		t.Fatalf("a secret read back as %v, %v", again.Text() == s.Text(), err)
 	}
 
+	of := func(n int) string { return "whsec_" + base64.StdEncoding.EncodeToString(make([]byte, n)) }
+
 	for _, bad := range []string{"", "whsec_", "whsec_!!!!", "MfKQ9r8GKYqrTwjUPD8ILPZIo2LaLaSw", "whsec_AAAA",
-		"whsec_" + strings.Repeat("A", 100)} {
+		"whsec_" + strings.Repeat("A", 100), of(23), of(65)} {
 		if _, err := ParseSecret(bad); !errors.Is(err, ErrBadSecret) || strings.Contains(err.Error(), "MfKQ") {
 			t.Errorf("ParseSecret(%q) answered %v", bad, err)
+		}
+	}
+
+	for _, good := range []string{of(24), of(64)} {
+		if _, err := ParseSecret(good); err != nil {
+			t.Errorf("a secret of %d characters is refused: %v", len(good), err)
 		}
 	}
 }
@@ -113,12 +123,23 @@ func renderings(t *testing.T, v any) map[string]string {
 		t.Errorf("marshal: %v", err)
 	}
 
-	return map[string]string{
+	out := map[string]string{
 		"%v": fmt.Sprintf("%v", v), "%+v": fmt.Sprintf("%+v", v), "%#v": fmt.Sprintf("%#v", v),
 		"%s": fmt.Sprintf("%s", v), "%q": fmt.Sprintf("%q", v), "%x": fmt.Sprintf("%x", v),
 		"%d": fmt.Sprintf("%d", v), "%t": fmt.Sprintf("%t", v), "%p": fmt.Sprintf("%p", v),
 		"json": string(marshalled), "slog json": logged.String(), "slog text": text.String(),
 	}
+
+	if m, ok := v.(encoding.TextMarshaler); ok {
+		text, err := m.MarshalText()
+		if err != nil {
+			t.Errorf("MarshalText: %v", err)
+		}
+
+		out["text"] = string(text)
+	}
+
+	return out
 }
 
 func TestASecretIsNeverRendered(t *testing.T) {
@@ -143,6 +164,12 @@ func TestASecretIsNeverRendered(t *testing.T) {
 			if strings.Contains(out, "MfKQ9r8") || strings.Contains(out, raw) ||
 				strings.Contains(out, fmt.Sprintf("%x", raw)) {
 				t.Errorf("%s rendered %s showed the secret: %s", name, how, out)
+			}
+
+			// AND IT SAYS SO wherever a rendering reaches its methods: a struct printed field
+			// by field, or as {}, is not a redaction. An unexported field is the residual.
+			if how != "%p" && name != "struct" && name != "struct pointer" && !strings.Contains(out, redactedSecret) {
+				t.Errorf("%s rendered %s without its redaction: %s", name, how, out)
 			}
 		}
 	}
@@ -198,6 +225,7 @@ func TestADataFieldOutsideItsShapeIsLeftOut(t *testing.T) {
 		"reason":           func(d *Data) { d.ReleaseReason = sentence },
 		"mode":             func(d *Data) { d.Mode = "View" },
 		"external, long":   func(d *Data) { d.ExternalID = strings.Repeat("guest said this ", 20) },
+		"external, 257":    func(d *Data) { d.ExternalID = "guest said" + strings.Repeat("x", 247) },
 		"external, ctl":    func(d *Data) { d.ExternalID = "guest said this\n" },
 		"external, broken": func(d *Data) { d.ExternalID = "guest said this \xff" },
 	} {
@@ -209,6 +237,19 @@ func TestADataFieldOutsideItsShapeIsLeftOut(t *testing.T) {
 			strings.Contains(string(body), "View") || !strings.Contains(string(body), `"type":"session.ended"`) {
 			t.Errorf("%s: rendered %s, %v", name, body, err)
 		}
+	}
+}
+
+// AN EXTERNAL ID AT ITS BOUND IS KEPT, a byte past it left out.
+func TestAnExternalIDAtItsBoundIsKept(t *testing.T) {
+	t.Parallel()
+
+	e := event()
+	e.Data.ExternalID = strings.Repeat("x", 256)
+
+	body, err := Render(&e)
+	if err != nil || !strings.Contains(string(body), `"external_id":"`+e.Data.ExternalID+`"`) {
+		t.Fatalf("an external id of 256 bytes rendered %s, %v", body, err)
 	}
 }
 
