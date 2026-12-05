@@ -15,14 +15,15 @@ import (
 // moves, the issue's first case.
 const persistedEntry = ".aws/sso"
 
-// awsSSOHosts are what `aws sso login` reaches before it waits for a person: the IAM Identity
-// Center OIDC service of the throwaway session's region, whose RegisterClient answers anyone
-// and creates nothing in any account.
+// awsSSOHosts are what `aws sso login` reaches before it would wait for a person: the IAM
+// Identity Center OIDC service of the throwaway session's region, whose RegisterClient answers
+// anyone and creates nothing in any account.
 var awsSSOHosts = []string{"oidc.us-east-1.amazonaws.com"}
 
 // awsSSOSession is a throwaway sso-session, written to the guest's local ~/.aws/config (never
 // persisted): its start URL is no portal of anyone's, so no person ever signs in to it, and the
-// CLI's client registration, which it caches before it waits, is what reaches the home.
+// CLI's client registration, which it caches before it asks for a device's authorization, is
+// what reaches the home.
 const awsSSOSession = `[sso-session billet-probe]
 sso_start_url = https://d-0000000000.awsapps.com/start
 sso_region = us-east-1
@@ -72,9 +73,9 @@ func digest(t *testing.T, name string, sh *homeShell, path string) string {
 }
 
 // signInThroughTheHome checks sh's ~/.aws/sso is the runner's link into its home's persist/
-// directory, 0700, and writes a sign-in through it: a file of the test's, named marker, and,
-// where the image carries the AWS CLI, the CLI's own client registration, written by `aws sso
-// login` before it waits for a person: each file new to the cache, by its digest.
+// directory, 0700, and writes a sign-in through it: a file of the test's, named marker, and the
+// AWS CLI's own client registration, written by `aws sso login` before it asks for a device's
+// authorization: each file new to the cache, by its digest.
 func signInThroughTheHome(t *testing.T, name string, sh *homeShell, marker string) persistedSignIn {
 	t.Helper()
 
@@ -85,7 +86,7 @@ func signInThroughTheHome(t *testing.T, name string, sh *homeShell, marker strin
 			name, persistedEntry, out, status, want)
 	}
 
-	if out, status := sh.run(t, "stat -c '%a' "+want); status != "0" || out != "700" {
+	if out, status := sh.run(t, "stat -c '%F %a' "+want); status != "0" || out != "directory 700" {
 		t.Errorf("%s's home keeps %s as %q (%s), want a directory, 0700", name, persistedEntry, out, status)
 	}
 
@@ -108,12 +109,11 @@ func signInThroughTheHome(t *testing.T, name string, sh *homeShell, marker strin
 	before := cacheListing(t, name, sh)
 
 	// THE CLI'S OWN WRITE: its client's registration, which it caches before it asks for a
-	// device's authorization, whatever the portal answers after. THE DEVICE-CODE GRANT: its
-	// registration names no issuer, where the default authorization-code grant's names the
-	// start URL and is refused for one that is no one's before anything is cached (measured,
-	// AWS CLI 2.43.3, 2026-12-05: RegisterClient answered InvalidRequestException without
-	// --use-device-code, and with it cached one 0600 file, StartDeviceAuthorization then
-	// refused). Its status is no verdict; what it cached is.
+	// device's authorization, whatever the portal answers after. THE DEVICE-CODE GRANT, since
+	// the default one caches nothing for a start URL that is no one's (measured, AWS CLI 2.43.3
+	// on the Mac and 2.43.1 in the guest, 2026-12-05: without --use-device-code RegisterClient
+	// answered InvalidRequestException and nothing was cached; with it one file was, and
+	// StartDeviceAuthorization was then refused). Its status is no verdict; what it cached is.
 	if _, status := sh.run(t, "mkdir -p ~/.aws && printf '"+awsSSOSession+"' > ~/.aws/config"); status != "0" {
 		t.Fatalf("%s's ~/.aws/config could not be written (%s)", name, status)
 	}
@@ -131,8 +131,13 @@ func signInThroughTheHome(t *testing.T, name string, sh *homeShell, marker strin
 		t.Fatalf("the AWS CLI in %s cached nothing new in ~/%s/cache; it said: %s", name, persistedEntry, said)
 	}
 
-	t.Logf("MEASURED: the AWS CLI in %s cached %d file(s) through ~/%s, into its owner's home", name, len(in.cached),
-		persistedEntry)
+	t.Logf("MEASURED: the AWS CLI in %s cached %d file(s) through ~/%s, into its owner's home; it said: %s", name,
+		len(in.cached), persistedEntry, said)
+
+	for f := range in.cached {
+		mode, _ := sh.run(t, "stat -c '%a' ~/"+persistedEntry+"/cache/"+f)
+		t.Logf("MEASURED: %s's cached %s is mode %s", name, f, mode)
+	}
 
 	return in
 }
@@ -164,7 +169,8 @@ func seesTheSignIn(t *testing.T, name string, sh *homeShell, in persistedSignIn)
 
 // seesNoSignIn checks sh, another owner's workspace, holds none of what in's owner signed in
 // through their home: its own ~/.aws/sso is linked into its own home, which it writes and reads
-// back, and the first owner's marker is not there, by the filesystem's own answer.
+// back, and neither the first owner's marker nor any file the CLI cached there is in it, by the
+// filesystem's own answer.
 func seesNoSignIn(t *testing.T, name string, sh *homeShell, in persistedSignIn) {
 	t.Helper()
 
@@ -179,9 +185,16 @@ func seesNoSignIn(t *testing.T, name string, sh *homeShell, in persistedSignIn) 
 		t.Fatalf("%s cannot write and read its own ~/%s (%s): %s", name, persistedEntry, status, out)
 	}
 
-	out, status := sh.run(t, "stat ~/"+persistedEntry+"/cache/"+in.marker+".json")
-	if status == "0" || !strings.Contains(out, "No such file or directory") {
-		t.Errorf("another owner's workspace %s finds the first owner's sign-in, or cannot tell (%s): %s", name, status,
-			out)
+	files := []string{in.marker + ".json"}
+	for f := range in.cached {
+		files = append(files, f)
+	}
+
+	for _, f := range files {
+		out, status := sh.run(t, "stat ~/"+persistedEntry+"/cache/"+f)
+		if status == "0" || !strings.Contains(out, "No such file or directory") {
+			t.Errorf("another owner's workspace %s finds the first owner's %s, or cannot tell (%s): %s", name, f,
+				status, out)
+		}
 	}
 }
