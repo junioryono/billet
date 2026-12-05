@@ -220,6 +220,14 @@ func (p *Plane) WorkspaceCommand(
 			if d.Home.Backend == config.HomesCephFS {
 				pend.minWire = max(pend.minWire, nodeapi.VersionPlaneHomes)
 			}
+
+			// THE DIRECTORIES IT PERSISTS ONLY TO A PROCESS THAT NAMES THEM TO ITS GUEST
+			// (VersionHomePersist, #1339): an older one decodes the command leniently and
+			// would drop them, starting a guest whose sign-ins stay on its own disk with
+			// nothing said.
+			if len(d.Home.Persist) > 0 {
+				pend.minWire = max(pend.minWire, nodeapi.VersionHomePersist)
+			}
 		}
 	}
 
@@ -525,6 +533,13 @@ func refusedDeliveries(kind nodeapi.CommandKind, body nodeapi.WorkspaceCommand) 
 
 		if d.Kind == nodeapi.DeliveryRepositoryToken && !strings.EqualFold(d.Repository, body.Repository) {
 			return fmt.Sprintf("carries a token for %s to a workspace of %s", d.Repository, body.Repository)
+		}
+
+		// WHAT A HOME PERSISTS ON A LAUNCH OR A FORK ALONE (#1339), as the node holds it: a resume
+		// restores its own suspension, and a renewal hands a running guest a credential alone.
+		if d.Home != nil && len(d.Home.Persist) > 0 && kind != nodeapi.CommandWorkspaceLaunch &&
+			kind != nodeapi.CommandWorkspaceFork {
+			return "names a home's persisted directories, and only a launch or a fork does"
 		}
 
 		// A BUILD'S TOKEN ON A BUILD'S POLL ALONE, and a poll carries nothing else: a workspace's
