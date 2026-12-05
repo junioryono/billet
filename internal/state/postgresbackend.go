@@ -10,6 +10,7 @@ import (
 	"io"
 	"log/slog"
 	"strings"
+	"time"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
@@ -253,6 +254,9 @@ func (*postgresBackend) verifyDurability(ctx context.Context, w *sql.DB, inspect
 // It is not silently empty: PingContext has already proved the connection, and
 // verifyDurability has already asked the question that matters here.
 func (*postgresBackend) integrityCheck(context.Context, *sql.DB) error { return nil }
+
+// integrityScanBound is the floor: there is no whole-file scan to bound.
+func (*postgresBackend) integrityScanBound() time.Duration { return integrityScanFloor }
 
 func (*postgresBackend) bootstrapSchema() string { return bootstrapSchemaMigrationsPostgres }
 

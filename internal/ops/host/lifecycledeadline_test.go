@@ -51,7 +51,7 @@ func TestUpStartsEachUnitUnderItsOwnStartBound(t *testing.T) {
 	// opens the ledger (unitStartDeadline); the node's is the unit's own.
 	for _, unit := range []string{deploy.ServerUnitName, deploy.NodeUnitName} {
 		deadlineWithin(t, "the start of "+unit, f.deadlines["start "+unit],
-			unitStartDeadline(unit)-lifecycleDeadlineMargin)
+			unitStartDeadline(unit, "")-lifecycleDeadlineMargin)
 	}
 }
 

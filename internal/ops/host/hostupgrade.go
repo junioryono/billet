@@ -2557,14 +2557,25 @@ func (h *ledgerHost) ProbeReady(ctx context.Context) error {
 	return nil
 }
 
+// serverStateDir is the directory the host's SQLite ledger is in, or "" on a host
+// with no control plane.
+func (h *ledgerHost) serverStateDir() string {
+	if h.cfg == nil {
+		return ""
+	}
+
+	return serverStateDir(h.cfg)
+}
+
 // candidateProbeDeadline bounds a candidate that neither reports ready nor
-// exits. Both probes open a ledger and build an allocator or a provider, and the
-// ledger's open may take state.StartupBound when its scan reads cold, as it does
-// with the services stopped (55 seconds measured on the reference controller,
-// 2026-10-17); what the bound is for beyond that is a wedged candidate, which
-// would otherwise hold the transaction with the services already stopped
-// (TestTheCandidateProbeOutlastsAColdLedgerOpen). A variable so a test can
-// shorten it.
+// exits, with a ledger its scan's floor covers; a larger one adds what its scan
+// is given beyond the floor. Both probes open a ledger and build an allocator or
+// a provider, and the ledger's open may take state.StartupBound when its scan
+// reads cold, as it does with the services stopped (55 seconds measured on the
+// reference controller, 2026-10-17); what the bound is for beyond that is a
+// wedged candidate, which would otherwise hold the transaction with the
+// services already stopped (TestTheCandidateProbeOutlastsAColdLedgerOpen). A
+// variable so a test can shorten it.
 var candidateProbeDeadline = 3 * time.Minute
 
 // probeStopGrace is how long a legacy candidate is given to leave on SIGTERM
@@ -2882,7 +2893,9 @@ func (h *ledgerHost) runCandidate(ctx context.Context, args ...string) error {
 		}
 	}
 
-	ctx, cancel := context.WithTimeout(ctx, candidateProbeDeadline)
+	// AND WHAT THE LEDGER'S SCAN IS GIVEN BEYOND ITS FLOOR, which grows with its
+	// size (#1553): the deadline was sized from the floor.
+	ctx, cancel := context.WithTimeout(ctx, candidateProbeDeadline+state.ScanBeyondFloorAt(h.serverStateDir()))
 	defer cancel()
 
 	reader, writer, err := os.Pipe()
@@ -3134,7 +3147,7 @@ func (h *systemdHost) StartServices(ctx context.Context) error {
 		}
 
 		// UNDER THE UNIT'S OWN START BOUND, as `local up` starts one.
-		startCtx, cancelStart := context.WithTimeout(ctx, unitStartDeadline(unit))
+		startCtx, cancelStart := context.WithTimeout(ctx, unitStartDeadline(unit, h.serverStateDir()))
 		_, err := h.converge.StartAndProve(startCtx, unit)
 		cancelStart()
 

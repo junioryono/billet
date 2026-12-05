@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/junioryono/billet/internal/cli"
+	"github.com/junioryono/billet/internal/config"
 	"github.com/junioryono/billet/internal/hostupgrade"
 )
 
@@ -269,6 +270,26 @@ func TestRunCandidateIgnoresAReadinessPrefix(t *testing.T) {
 
 	if !strings.Contains(err.Error(), "neither ready nor finished") {
 		t.Fatalf("the prefix was read as readiness: %v", err)
+	}
+}
+
+// A LARGE LEDGER'S PROBE IS GIVEN WHAT ITS SCAN IS GIVEN BEYOND THE FLOOR (#1553):
+// a candidate slower than the probe's own deadline passes beside a ledger whose
+// cold scan may take that long, and the same candidate beside a small one is
+// still given up on.
+func TestRunCandidateWaitsForALargeLedgersScan(t *testing.T) {
+	fixedCandidate(t, "sleep 1\nexit 0")
+	shortDeadline(t, 300*time.Millisecond)
+
+	large := &ledgerHost{cfg: &config.Config{Server: &config.ServerConfig{IdentityDir: largeLedger(t)}}}
+	if err := large.runCandidate(t.Context(), "server"); err != nil {
+		t.Fatalf("a probe beside a large ledger was given only the floor's deadline: %v", err)
+	}
+
+	small := &ledgerHost{cfg: &config.Config{Server: &config.ServerConfig{IdentityDir: t.TempDir()}}}
+	if err := small.runCandidate(t.Context(), "server"); err == nil ||
+		!strings.Contains(err.Error(), "neither ready nor finished") {
+		t.Fatalf("a slow probe beside a small ledger was not given up on at its deadline: %v", err)
 	}
 }
 

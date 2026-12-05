@@ -203,7 +203,7 @@ func OpenControlPlane(
 	// not scanned and asks for nothing. A failure to ask is said and decides
 	// nothing, because the open may well be fast.
 	if host.ExtendStart != nil && scansAtOpen(cfg) {
-		if err := host.ExtendStart(state.StartupBound()); err != nil {
+		if err := host.ExtendStart(state.StartupBoundAt(cfg.Server.IdentityDir)); err != nil {
 			fmt.Fprintf(host.Out, "could not ask the service manager for time to open the ledger: %v\n", err)
 		}
 	}

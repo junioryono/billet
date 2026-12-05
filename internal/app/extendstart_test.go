@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"os"
 	"slices"
 	"strings"
 	"sync"
@@ -117,12 +118,34 @@ func TestTheControlPlaneAsksForTimeBeforeItOpensTheLedger(t *testing.T) {
 				"asked after the open, a cold scan has already been killed", refuse, opened)
 		}
 
-		if asked != state.StartupBound() {
-			t.Errorf("refuse=%v: asked for %s, want the open's bound %s", refuse, asked, state.StartupBound())
+		if asked != state.StartupBoundAt(dir) {
+			t.Errorf("refuse=%v: asked for %s, want the open's bound %s", refuse, asked, state.StartupBoundAt(dir))
 		}
 
 		if refuse && !strings.Contains(out.String(), "could not ask the service manager for time") {
 			t.Errorf("a refused extension was not said: %q", out.String())
 		}
+	}
+}
+
+// THE EXTENSION IS THE OPEN'S BOUND FOR THIS LEDGER'S SIZE (#1553), never the
+// floor's: a ledger past the floor is scanned for longer than the floor, and a
+// service manager that gave only the floor would kill a healthy start. A ledger
+// that large cannot be opened here, so the call is read from its source;
+// TestAScansBoundReadsItsLedgerAndItsLog holds StartupBoundAt to the size.
+func TestTheExtensionIsAskedForTheLedgersOwnBound(t *testing.T) {
+	t.Parallel()
+
+	src, err := os.ReadFile("controlplane.go")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if want := "host.ExtendStart(state.StartupBoundAt(cfg.Server.IdentityDir))"; !strings.Contains(string(src), want) {
+		t.Errorf("controlplane.go does not ask the service manager for %s", want)
+	}
+
+	if strings.Contains(string(src), "state.StartupBound()") {
+		t.Error("controlplane.go asks for the floor's bound, state.StartupBound(), which a large ledger's scan outlasts")
 	}
 }

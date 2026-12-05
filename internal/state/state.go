@@ -525,24 +525,26 @@ func openDir(
 	// make scheduling decisions against it; a command is neither, and an
 	// inspection is not even that.
 	//
-	// THE SCAN HAS A BOUND OF ITS OWN, integrityScanBudget, because a cold read
-	// of a large ledger outlasts the startup budget on a healthy disk, and the
-	// startup budget is PAUSED for it rather than restarted: what the scan took
-	// is not charged to the rest of startup, and what came before it still is,
-	// so the whole open stays inside the scan's bound plus one startup budget. A
-	// backend that does not scan resumes with exactly what it had.
+	// THE SCAN HAS A BOUND OF ITS OWN, from the ledger's size (integrityScanBound,
+	// #1553), because a cold read of a large ledger outlasts the startup budget on
+	// a healthy disk, and the startup budget is PAUSED for it rather than
+	// restarted: what the scan took is not charged to the rest of startup, and what
+	// came before it still is, so the whole open stays inside the scan's bound plus
+	// one startup budget. A backend that does not scan resumes with exactly what it
+	// had.
 	if !admin && !mode.inspect {
 		noteOpenSideEffect("integrity")
 
 		spent := time.Since(started)
 
-		scanCtx, cancelScan := context.WithTimeout(ctx, integrityScanBudget)
+		scanBound := db.backend.integrityScanBound()
+		scanCtx, cancelScan := context.WithTimeout(ctx, scanBound)
 		err := db.backend.integrityCheck(scanCtx, db.w)
 		// NAMED ONLY WHEN IT WAS THE SCAN'S OWN BOUND that ended it, not the
 		// caller's deadline or cancellation.
 		if errors.Is(err, context.DeadlineExceeded) && ctx.Err() == nil {
 			err = fmt.Errorf("the whole-file read did not finish within its %s bound: %w",
-				integrityScanBudget, err)
+				scanBound, err)
 		}
 		cancelScan()
 
@@ -727,7 +729,7 @@ func openDir(
 }
 
 // startupTimeout bounds an open's pragma verification and migrations together,
-// paused for the integrity scan (which has its own bound, integrityScanBudget),
+// paused for the integrity scan (which has its own bound, integrityScanBound),
 // and a migration run at promotion takes the same bound for itself (see migrate).
 // Generous, because a first run creates the database; anything slower than this
 // is a sick disk, not a slow one — or, on PostgreSQL, another session holding a
