@@ -226,5 +226,6 @@ func tools(ops *api.WorkspaceOps) []tool {
 				return ops.Unshare(ctx, g, in.ID, api.UnshareCall{Login: in.Login, GitHubID: in.GitHubID,
 					Writers: in.Writers})
 			}),
+		startAgentTool(ops),
 	}
 }

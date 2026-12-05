@@ -178,12 +178,19 @@ func decodeExact(raw []byte, members map[string]bool, v any) bool {
 // which a settle waits on for a few seconds before its VM is stopped (#1316).
 const stopGrace = 10 * time.Second
 
+// killGrace is how long the agent is given to end once a stop was passed on to it before it is
+// killed (#1462): a hung agent that ignores a terminate and a hang-up still ends, so an owner's
+// restart of it and a settle's stop are never left waiting on it. This command is its parent,
+// and kills only its own child, which it has not yet waited for.
+const killGrace = 5 * time.Second
+
 // runAgentChild runs argv as a child with envv and this process's standard streams, and
 // waits for it: a signal on stop says it was told to stop, and is passed on to it once grace
-// has passed with it still running. It answers how the child ended, or an error when it could
-// not be started or waited for.
+// has passed with it still running, and the child is killed once kill has passed after that
+// with it still running. It answers how the child ended, or an error when it could not be
+// started or waited for.
 func runAgentChild(ctx context.Context, argv, envv []string, stdin io.Reader, stdout, stderr io.Writer,
-	stop <-chan os.Signal, grace time.Duration,
+	stop <-chan os.Signal, grace, kill time.Duration,
 ) (agentExit, error) {
 	// NO CONTEXT ENDS IT: the command line's ends on a terminate, which this command passes on
 	// after its grace rather than killing the agent at once; the agent ends by its own choice or
@@ -218,11 +225,18 @@ func runAgentChild(ctx context.Context, argv, envv []string, stdin io.Reader, st
 		pending os.Signal
 		forward <-chan time.Time
 		timer   *time.Timer
+		// killing fires kill after the first stop passed on, once.
+		killing   <-chan time.Time
+		killTimer *time.Timer
 	)
 
 	defer func() {
 		if timer != nil {
 			timer.Stop()
+		}
+
+		if killTimer != nil {
+			killTimer.Stop()
 		}
 	}()
 
@@ -277,6 +291,21 @@ func runAgentChild(ctx context.Context, argv, envv []string, stdin io.Reader, st
 			}
 
 			forward, pending = nil, nil
+
+			// KILLED IF IT IS STILL RUNNING once its own time to end has passed, counted once, from
+			// the first stop passed on.
+			if killTimer == nil {
+				killTimer = time.NewTimer(kill)
+				killing = killTimer.C
+			}
+		case <-killing:
+			// THIS COMMAND'S OWN CHILD, NOT YET WAITED FOR, so its pid is still its own; one that
+			// ended meanwhile is waited for below.
+			killing = nil
+
+			if err := cmd.Process.Kill(); err != nil && !errors.Is(err, os.ErrProcessDone) {
+				_, _ = fmt.Fprintf(stderr, "the agent could not be killed past its stop: %v\n", err)
+			}
 		case err := <-done:
 			// A STATE ONLY FOR A CHILD THAT WAS WAITED FOR: an exit status of its own is no failure
 			// of the wait.

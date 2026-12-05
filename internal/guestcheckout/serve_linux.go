@@ -65,6 +65,10 @@ func Listen() (*os.File, error) {
 func Serve(ctx context.Context, listener *os.File, srv *Server, log *slog.Logger) error {
 	defer listener.Close()
 
+	// EVERY OWNER'S START IT ADMITTED ENDS BEFORE IT RETURNS, after the connections: each runs on
+	// past its answer (#1462).
+	defer srv.WaitStarts()
+
 	var wg sync.WaitGroup
 	defer wg.Wait()
 

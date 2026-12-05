@@ -314,13 +314,14 @@ func TestTheToolsSayWhatTheyDo(t *testing.T) {
 	readOnly := map[string]bool{"list_workspaces": true, "get_workspace": true, "list_schedules": true,
 		"get_schedule": true, "list_schedule_runs": true, "get_schedule_run": true}
 	destructives := map[string]bool{"remove_workspace": true, "share_workspace": true, "unshare_workspace": true,
-		"delete_schedule": true, "create_schedule": true,
+		"start_workspace_agent": true,
+		"delete_schedule":       true, "create_schedule": true,
 		"update_schedule": true}
 
 	for _, name := range []string{"list_workspaces", "get_workspace", "create_workspace", "fork_workspace",
 		"suspend_workspace", "resume_workspace", "remove_workspace", "share_workspace", "unshare_workspace",
 		"list_schedules", "get_schedule", "create_schedule", "update_schedule", "run_schedule_now",
-		"delete_schedule", "list_schedule_runs", "get_schedule_run"} {
+		"delete_schedule", "list_schedule_runs", "get_schedule_run", "start_workspace_agent"} {
 		tool, ok := got[name]
 		if !ok || tool.Annotations == nil || tool.InputSchema == nil {
 			t.Fatalf("tool %s is %+v", name, tool)
@@ -330,7 +331,7 @@ func TestTheToolsSayWhatTheyDo(t *testing.T) {
 			t.Errorf("%s says read-only %v, destructive %v", name, tool.Annotations.ReadOnlyHint, destructive)
 		}
 	}
-	if len(got) != 17 {
+	if len(got) != 18 {
 		t.Errorf("%d tools are listed", len(got))
 	}
 }

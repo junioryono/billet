@@ -16,13 +16,34 @@ import (
 
 // A workspace's checkout, as its guest reports it (#1039). The guest's checkout service
 // listens on vsock guestcheckout.Port; no stream a node relays reaches it but through
-// OpenCheckoutReport, which asks only for a report, so the freeze is the provider's own.
+// OpenCheckoutReport, which asks only for a report, so the freeze is the provider's own, and
+// OpenAgentStart, which asks only its owner's start of its agent (#1462).
 
-var _ provider.CheckoutKeeper = (*Provider)(nil)
+var (
+	_ provider.CheckoutKeeper = (*Provider)(nil)
+	_ provider.AgentStarter   = (*Provider)(nil)
+)
 
 // OpenCheckoutReport asks instance's guest what its checkout holds, and answers the
 // connection its answer comes on, unread.
 func (p *Provider) OpenCheckoutReport(ctx context.Context, instance string) (io.ReadWriteCloser, error) {
+	return p.askCheckoutService(ctx, instance, guestcheckout.RequestReport)
+}
+
+// OpenAgentStart asks instance's guest for its owner's start of its agent, a restart when
+// restart, and answers the connection its answer comes on, unread.
+func (p *Provider) OpenAgentStart(ctx context.Context, instance string, restart bool) (io.ReadWriteCloser, error) {
+	request := guestcheckout.RequestStartAgent
+	if restart {
+		request = guestcheckout.RequestRestartAgent
+	}
+
+	return p.askCheckoutService(ctx, instance, request)
+}
+
+// askCheckoutService reaches the checkout service of instance, a workspace's VMM proved unique
+// and released, writes request once, and answers the connection unread.
+func (p *Provider) askCheckoutService(ctx context.Context, instance, request string) (io.ReadWriteCloser, error) {
 	j, err := p.jailOf(instance)
 	if err != nil {
 		return nil, err
@@ -42,8 +63,33 @@ func (p *Provider) OpenCheckoutReport(ctx context.Context, instance string) (io.
 		return nil, err
 	}
 
-	if _, err := io.WriteString(stream, guestcheckout.RequestReport+"\n"); err != nil {
-		return nil, errors.Join(fmt.Errorf("firecracker: ask %s for its checkout: %w", instance, err), stream.Close())
+	return writeRequest(ctx, stream, instance, request)
+}
+
+// writeRequest writes request on stream within ctx, and answers the stream once it is written: A
+// WRITE THAT BLOCKS IS ENDED WITH ITS ASKER'S CONTEXT, the stream closed under it, never left holding
+// the asker.
+func writeRequest(ctx context.Context, stream io.ReadWriteCloser, instance, request string) (io.ReadWriteCloser,
+	error,
+) {
+	// AN ASKER GONE ALREADY SENDS NOTHING: the request changes the guest.
+	if err := ctx.Err(); err != nil {
+		return nil, errors.Join(fmt.Errorf("firecracker: ask %s's checkout service: %w", instance, context.Cause(ctx)),
+			stream.Close())
+	}
+
+	stop := context.AfterFunc(ctx, func() { _ = stream.Close() })
+
+	_, err := io.WriteString(stream, request+"\n")
+
+	if !stop() {
+		return nil, errors.Join(fmt.Errorf("firecracker: ask %s's checkout service: %w", instance, context.Cause(ctx)),
+			stream.Close())
+	}
+
+	if err != nil {
+		return nil, errors.Join(fmt.Errorf("firecracker: ask %s's checkout service: %w", instance, err),
+			stream.Close())
 	}
 
 	return stream, nil

@@ -635,6 +635,19 @@ type CheckoutKeeper interface {
 	FinishSaved(ctx context.Context, instance string) error
 }
 
+// AgentStarter is a backend that asks a running workspace's guest for its owner's start of its
+// coding agent (#1462, internal/guestcheckout's RequestStartAgent and RequestRestartAgent).
+//
+// AN OPTIONAL CAPABILITY WHOSE ABSENCE REFUSES: a backend without it starts no agent, and the
+// owner is told so.
+type AgentStarter interface {
+	// OpenAgentStart reaches instance's guest's checkout service, writes the one request an
+	// owner's start, or restart when restart, is, and answers the connection the guest's one
+	// answer comes on, unread. Only a workspace's VMM proved unique and released is reached.
+	// It writes the request once: whatever follows, the caller asks again only as a new ask.
+	OpenAgentStart(ctx context.Context, instance string, restart bool) (io.ReadWriteCloser, error)
+}
+
 // HomeSettler is a backend that asks a running workspace's guest to settle its owner's home
 // before its VMM is stopped (#1316): the VMM is stopped with no warning its guest sees, so
 // what the guest wrote to the home and never wrote back is lost from it, the coding agent's

@@ -64,7 +64,8 @@ func (p *Provider) DialGuest(ctx context.Context, instance string, port int) (io
 	}
 
 	// AND THE CHECKOUT SERVICE IS REACHED ONLY THROUGH OpenCheckoutReport (#1039), which
-	// asks for a report alone: a freeze is the provider's, held only by DestroySaved.
+	// asks for a report alone, and OpenAgentStart (#1462), which asks its owner's start of its
+	// agent alone: a freeze is the provider's, held only by DestroySaved.
 	if port == guestcheckout.Port {
 		return nil, fmt.Errorf("firecracker: %s: port %d is the checkout service, which no stream reaches", instance,
 			port)
