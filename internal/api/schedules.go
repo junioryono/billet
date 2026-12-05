@@ -417,6 +417,7 @@ func runResponse(r *schedule.Run) RunResponse {
 		Outcome: string(r.Outcome), Reason: string(r.Reason), WorkspaceID: r.WorkspaceID,
 		WorkspaceName: r.WorkspaceName, Renamed: r.Renamed, Conversation: r.Conversation,
 		StartedAt: stampOrNone(r.StartedAt), EndedAt: stampOrNone(r.EndedAt), AgentState: r.AgentState,
+		AgentRestarts: r.AgentRestarts, AgentOwnerStarts: r.AgentOwnerStarts,
 		Branch: r.Branch, BranchPushed: r.BranchPushed, PRNumber: r.PRNumber, PRURL: r.PRURL,
 		Removal: string(r.Removal), RemovalDetail: r.RemovalDetail, RemoveAfter: stampOrNone(r.RemoveAfter),
 		Suspension: string(r.Suspension), CreatedAt: stampAt(r.CreatedAt),

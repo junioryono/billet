@@ -1533,3 +1533,119 @@ func TestASuspendWithNoSealingKeyIsRefusedNotAskedEveryPass(t *testing.T) {
 		t.Errorf("once a key is made the run's suspend is %q, want asked", run.Suspension)
 	}
 }
+
+// AN ATTEMPT THAT REPLACED ONE THAT ENDED AS IT BEGAN IS AN AGENT STARTED AGAIN (#1464): its start's
+// own fallback counted no restart, but the run is never failed as one whose agent did not start.
+func TestAReplacedAttemptIsNeverFailedAsNotStarted(t *testing.T) {
+	t.Parallel()
+
+	slot := time.Date(2026, 12, 3, 9, 0, 0, 0, time.UTC)
+
+	for _, replaced := range []bool{true, false} {
+		h := newHarness(t, schedule.EndKeep, 0)
+
+		h.clock.set(slot)
+		h.pass(t)
+		h.running(t, h.only(t))
+
+		h.clock.set(slot.Add(time.Minute))
+		h.pass(t)
+
+		h.agents.set(Agent{Read: true, Session: "up", State: "none", Replaced: replaced})
+		h.clock.set(slot.Add(13 * time.Minute))
+		h.pass(t)
+		h.pass(t)
+
+		run := h.only(t)
+		if failed := run.Outcome == schedule.OutcomeFailed && run.Reason == schedule.ReasonAgentNotStarted; failed == replaced {
+			t.Errorf("replaced %t: the run is %s/%s/%s past the window", replaced, run.State, run.Outcome, run.Reason)
+		}
+	}
+}
+
+// A FINISH ITS GUEST LATCHED BEFORE ITS AGENT WAS STARTED AGAIN ENDS THE RUN FINISHED (#1464), though
+// the attempt that runs now has recorded nothing, or something else: a finish, a crash and a
+// restart between two reads is never lost.
+func TestAFinishLatchedAcrossARestartEndsTheRun(t *testing.T) {
+	t.Parallel()
+
+	slot := time.Date(2026, 12, 3, 9, 0, 0, 0, time.UTC)
+	finished := slot.Add(4 * time.Minute)
+
+	for name, agent := range map[string]Agent{
+		"its new attempt recorded nothing": {Read: true, Session: "up", State: "none", Restarts: 1,
+			FinishedAttempt: strings.Repeat("4b", 16), FinishedAt: finished},
+		"its new attempt is working": {Read: true, Session: "up", State: "working", Event: "UserPromptSubmit",
+			At: slot.Add(5 * time.Minute), Restarts: 1, FinishedAttempt: strings.Repeat("4b", 16), FinishedAt: finished},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			h := newHarness(t, schedule.EndKeep, 0)
+
+			h.clock.set(slot)
+			h.pass(t)
+			h.running(t, h.only(t))
+
+			h.clock.set(slot.Add(time.Minute))
+			h.pass(t)
+
+			h.agents.set(agent)
+			h.clock.set(slot.Add(6 * time.Minute))
+			h.pass(t)
+
+			run := h.only(t)
+			if run.Outcome != schedule.OutcomeFinished || run.State == schedule.RunRunning ||
+				run.AgentState != "finished" || !run.AgentAt.Equal(finished) || run.AgentRestarts != 1 {
+				t.Errorf("a run whose finish was latched is %s/%s, its agent %q at %v, %d restarts", run.State,
+					run.Outcome, run.AgentState, run.AgentAt, run.AgentRestarts)
+			}
+		})
+	}
+}
+
+// A RUN'S RECORD SAYS ITS AGENT WAS STARTED AGAIN (#1464): the most restarts its guest's supervisor
+// was seen to count, never fewer on a later read, and each start its owner asked counted once by
+// its identity, however many reads see it.
+func TestARunsRecordSaysItsAgentWasStartedAgain(t *testing.T) {
+	t.Parallel()
+
+	h := newHarness(t, schedule.EndKeep, 0)
+	slot := time.Date(2026, 12, 3, 9, 0, 0, 0, time.UTC)
+	working := Agent{Read: true, Session: "up", State: "working", Event: "UserPromptSubmit", At: slot.Add(time.Minute)}
+
+	h.clock.set(slot)
+	h.pass(t)
+	h.running(t, h.only(t))
+
+	h.clock.set(slot.Add(time.Minute))
+	h.pass(t)
+
+	steps := []struct {
+		restarts        int
+		request         string
+		wantRestarts    int
+		wantOwnerStarts int
+	}{
+		{restarts: 2, wantRestarts: 2},
+		{restarts: 1, wantRestarts: 2},
+		{restarts: 2, request: strings.Repeat("9c", 16), wantRestarts: 2, wantOwnerStarts: 1},
+		{restarts: 2, request: strings.Repeat("9c", 16), wantRestarts: 2, wantOwnerStarts: 1},
+		{restarts: 3, request: strings.Repeat("7d", 16), wantRestarts: 3, wantOwnerStarts: 2},
+	}
+
+	for i, s := range steps {
+		agent := working
+		agent.Restarts, agent.StartRequest = s.restarts, s.request
+
+		h.agents.set(agent)
+		h.clock.set(slot.Add(time.Duration(i+2) * time.Minute))
+		h.pass(t)
+
+		if run := h.only(t); run.AgentRestarts != s.wantRestarts || run.AgentOwnerStarts != s.wantOwnerStarts ||
+			s.request != "" && run.AgentOwnerStartRequest != s.request {
+			t.Errorf("step %d: the run records %d restarts and %d owner's starts (last %q), want %d and %d", i,
+				run.AgentRestarts, run.AgentOwnerStarts, run.AgentOwnerStartRequest, s.wantRestarts, s.wantOwnerStarts)
+		}
+	}
+}

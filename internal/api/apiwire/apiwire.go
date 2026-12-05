@@ -144,7 +144,10 @@ const (
 // the finished of the agent that ended, never of the one started again. StartRequest is the
 // last start of the agent its owner asked (#1462), by the identity its start's answer named,
 // and StartOutcome what became of it: starting, started, ended (it ended as it started),
-// not_started or unknown. Only a read the guest answered says any of them.
+// not_started or unknown. Replaced says the attempt that runs replaced an earlier one of the
+// same start, which ended as it began, and FinishedAttempt and FinishedAt a scheduled run's
+// attempt whose agent recorded it finished before it ended and was started again, and when
+// (#1464). Only a read the guest answered says any of them.
 type AgentState struct {
 	Read         string `json:"read"`
 	Why          string `json:"why,omitempty"`
@@ -157,6 +160,10 @@ type AgentState struct {
 	Restarts     int    `json:"restarts,omitempty"`
 	StartRequest string `json:"start_request,omitempty"`
 	StartOutcome string `json:"start_outcome,omitempty"`
+
+	Replaced        bool   `json:"replaced,omitempty"`
+	FinishedAttempt string `json:"finished_attempt,omitempty"`
+	FinishedAt      string `json:"finished_at,omitempty"`
 }
 
 // What became of an owner's start of a workspace's agent, as its guest reports it (#1462).
