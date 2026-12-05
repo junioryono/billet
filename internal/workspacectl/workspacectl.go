@@ -1327,6 +1327,11 @@ func admitDeclaration(ctx context.Context, cfg *config.WorkspacesConfig, access 
 		return alloc.GoldenBuildRequest{}, err
 	}
 
+	if err := spec.Build.CheckReach(); err != nil {
+		return alloc.GoldenBuildRequest{}, fmt.Errorf("%w: %s's %s: %w", alloc.ErrWorkspaceRefused, req.Scope,
+			goldenspec.Path, err)
+	}
+
 	if err := workspace.BuildWithin(spec.Build.Egress, spec.Build.Registries, configured,
 		len(deniedOf(cfg)) > 0); err != nil {
 		return alloc.GoldenBuildRequest{}, fmt.Errorf("%w: %s's build.egress: %w", alloc.ErrWorkspaceRefused,

@@ -139,9 +139,8 @@ func buildEgressWithin(cfg *config.WorkspacesConfig, g workspace.Golden) (golden
 		return goldenspec.Spec{}, fmt.Errorf("its build.egress is no longer within server.workspaces.network: %w", err)
 	}
 
-	if n := len(spec.Build.Hosts()); n > config.MaxEgressEntries {
-		return goldenspec.Spec{}, fmt.Errorf("its build.egress and its build.registries' hosts come to %d entries, "+
-			"past the %d a build may have", n, config.MaxEgressEntries)
+	if err := spec.Build.CheckReach(); err != nil {
+		return goldenspec.Spec{}, err
 	}
 
 	// AND THE NETWORKS EVERY WORKSPACE IS REFUSED, as its admission held it to them: a deny list
@@ -310,24 +309,30 @@ func (c *Controller) askHeld(ctx context.Context, g workspace.Golden, b workspac
 const maxGoldenDetail = 512
 
 // unfitDetail is a golden's failure for a build unfit at its hold: its reason, and what its
-// build's resolver refused its guest (#1513), as its node's record names them, each a
-// registry's host saying which registry build.registries would reach it by. A name that
-// could carry a token is withheld and counted: one holding any of bearers or a bearer's body
-// (the build's own, in any case, since its resolver lower-cased what its guest asked), one
-// shaped as GitHub's tokens are, and, when the build was handed a token none of bearers is
-// (unaccounted: another controller's), every name but a registry's host. Names that would take
-// it past maxGoldenDetail are counted rather than named; a record that is a lower bound says
-// so, and one that could not be read says that rather than nothing.
+// build's resolver refused its guest (#1513), as its node's record names them, each quoted, so
+// no name its guest chose reads as billet's own words, and a registry's host saying which
+// registry build.registries would reach it by.
+//
+// A NAME THAT COULD CARRY A TOKEN IS NOT QUOTED, only counted: one holding eight bytes of a
+// bearer's body in any case and across its labels (its resolver lower-cased what its guest
+// asked, and a label ends at a dot), or shaped as GitHub's tokens are; and, when the names
+// together hold such bytes, or the build was handed a token none of bearers is (unaccounted:
+// one this process did not mint, before its restart or another controller's), every name but
+// a registry's host. Names that would take it past maxGoldenDetail are counted rather than
+// named. A record that is a lower bound says so; one that names nothing and is a lower bound
+// says that only where a refused name could explain the failure.
 func unfitDetail(hold nodeapi.GoldenHold, bearers []string, unaccounted bool) string {
 	detail := "its guest refused at its hold: " + hold.Reason
 
+	// THE NAMES TOGETHER, as a guest could split a token across them.
+	guarded := unaccounted || credentialLike(strings.Join(hold.Refused, ""), bearers)
+
 	names := make([]string, 0, len(hold.Refused))
-	incomplete := hold.RefusedIncomplete
 	withheld := 0
 
 	for _, name := range hold.Refused {
 		_, registry := config.RegistryOf(name)
-		if credentialLike(name, bearers) || (unaccounted && !registry) {
+		if credentialLike(name, bearers) || (guarded && !registry) {
 			withheld++
 
 			continue
@@ -336,20 +341,31 @@ func unfitDetail(hold nodeapi.GoldenHold, bearers []string, unaccounted bool) st
 		names = append(names, name)
 	}
 
-	switch {
-	case len(names) == 0 && withheld > 0:
-		return detail + fmt.Sprintf("; its build's resolver refused %d %s it does not quote, since %s could "+
-			"carry a token", withheld, plural(withheld, "name", "names"), plural(withheld, "it", "any"))
-	case len(names) == 0 && incomplete:
-		return detail + "; what its build's resolver refused it could not be read"
-	case len(names) == 0:
-		return detail
+	incomplete := hold.RefusedIncomplete
+
+	if len(names) == 0 {
+		explains := hold.Reason == nodeapi.UnfitBuild || hold.Reason == nodeapi.UnfitTimedOut
+
+		switch {
+		case withheld > 0:
+			at := ""
+			if incomplete {
+				at = "at least "
+			}
+
+			return detail + fmt.Sprintf("; its build's resolver refused %s%d %s it does not quote, since %s could "+
+				"carry a token", at, withheld, plural(withheld, "name", "names"), plural(withheld, "it", "any"))
+		case incomplete && explains:
+			return detail + "; what its build's resolver refused is not known whole"
+		default:
+			return detail
+		}
 	}
 
 	detail += "; its build's resolver refused "
 
 	for i, name := range names {
-		named := name
+		named := fmt.Sprintf("%q", name)
 		if r, ok := config.RegistryOf(name); ok {
 			named += " (build.registries' " + string(r) + " reaches it)"
 		}
@@ -360,14 +376,38 @@ func unfitDetail(hold nodeapi.GoldenHold, bearers []string, unaccounted bool) st
 
 		// WHAT FOLLOWS THIS NAME IF IT IS THE LAST NAMED: each step keeps room for its own, so
 		// the count that stops it always fits.
-		if len(detail)+len(named)+len(unnamed(len(names)-i-1+withheld, incomplete)) > maxGoldenDetail {
-			return detail + unnamed(len(names)-i+withheld, incomplete)
+		if len(detail)+len(named)+len(unnamed(len(names)-i-1, withheld, incomplete)) > maxGoldenDetail {
+			return detail + unnamed(len(names)-i, withheld, incomplete)
 		}
 
 		detail += named
 	}
 
-	return detail + unnamed(withheld, incomplete)
+	return detail + unnamed(0, withheld, incomplete)
+}
+
+// unnamed is what a detail says after its last name: how many it left out for its length, how
+// many it does not quote, and whether more were refused than its node's record names.
+func unnamed(left, withheld int, incomplete bool) string {
+	var out string
+
+	if left > 0 {
+		out += fmt.Sprintf("; and %d more", left)
+	}
+
+	if withheld > 0 {
+		out += fmt.Sprintf("; and %d %s it does not quote, since %s could carry a token", withheld,
+			plural(withheld, "name", "names"), plural(withheld, "it", "any"))
+	}
+
+	switch {
+	case incomplete && out == "":
+		out = ", and perhaps more"
+	case incomplete:
+		out += "; and perhaps others"
+	}
+
+	return out
 }
 
 // plural is one or many, by n.
@@ -380,7 +420,8 @@ func plural(n int, one, many string) string {
 }
 
 // unaccounted reports whether a build's node recorded pushing a token this process did not
-// mint (another controller's, before a failover), whose bearer nothing here can match.
+// mint (one minted before this process restarted, or by another controller before a
+// failover), whose bearer nothing here can match.
 func unaccounted(hold nodeapi.GoldenHold, st *buildTokens) bool {
 	minted := make(map[string]bool, len(st.minted))
 	for _, tok := range st.minted {
@@ -396,38 +437,14 @@ func unaccounted(hold nodeapi.GoldenHold, st *buildTokens) bool {
 	return false
 }
 
-// unnamed is what a detail says after its last name: how many it left out, and whether more
-// were refused than its node's record names.
-func unnamed(left int, incomplete bool) string {
-	switch {
-	case left > 0 && incomplete:
-		return fmt.Sprintf("; and %d more, at least", left)
-	case left > 0:
-		return fmt.Sprintf("; and %d more", left)
-	case incomplete:
-		return ", and perhaps more"
-	default:
-		return ""
-	}
-}
-
 // tokenShapes are the prefixes GitHub's tokens begin with, as a resolver lower-cases them.
 var tokenShapes = []string{"ghp_", "gho_", "ghu_", "ghs_", "ghr_", "github_pat_"}
 
-// credentialLike reports whether a refused name could carry a token: it holds one of bearers,
-// or a bearer's body after its prefix, in any case; or a token's prefix.
-func credentialLike(name string, bearers []string) bool {
-	lower := strings.ToLower(name)
-
-	for _, b := range bearers {
-		_, body, _ := strings.Cut(b, "_")
-
-		for _, secret := range []string{b, body} {
-			if len(secret) >= minScrubbed && strings.Contains(lower, strings.ToLower(secret)) {
-				return true
-			}
-		}
-	}
+// credentialLike reports whether text could carry a token: it holds a token's prefix, or any
+// minScrubbed bytes running of a bearer's body, compared lower-cased and with every byte a
+// guest could put between a token's pieces (a dot, a hyphen, an underscore) taken out of both.
+func credentialLike(text string, bearers []string) bool {
+	lower := strings.ToLower(text)
 
 	for _, shape := range tokenShapes {
 		if strings.Contains(lower, shape) {
@@ -435,7 +452,35 @@ func credentialLike(name string, bearers []string) bool {
 		}
 	}
 
+	joined := withoutSeparators(lower)
+
+	for _, b := range bearers {
+		_, body, found := strings.Cut(b, "_")
+		if !found {
+			body = b
+		}
+
+		body = withoutSeparators(strings.ToLower(body))
+
+		for i := 0; i+minScrubbed <= len(body); i++ {
+			if strings.Contains(joined, body[i:i+minScrubbed]) {
+				return true
+			}
+		}
+	}
+
 	return false
+}
+
+// withoutSeparators is s with every dot, hyphen and underscore taken out.
+func withoutSeparators(s string) string {
+	return strings.Map(func(r rune) rune {
+		if r == '.' || r == '-' || r == '_' {
+			return -1
+		}
+
+		return r
+	}, s)
 }
 
 // mintedBearers is every token this process minted for a build, whatever poll carried it.

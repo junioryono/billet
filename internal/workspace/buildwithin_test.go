@@ -37,7 +37,7 @@ func TestABuildsRegistriesAreHeldToTheCeiling(t *testing.T) {
 		"ecr public under a list naming its hosts":   {nil, []config.Registry{config.RegistryECRPublic}, listsECR, ""},
 		"docker hub under wildcards above its hosts": {nil, []config.Registry{config.RegistryDockerHub}, wildcard, ""},
 		"docker hub under a list lacking one host":   {nil, []config.Registry{config.RegistryDockerHub}, lacking, "build.registries' docker-hub reaches " + docker[len(docker)-1] + ", which server.workspaces.network.egress does not: allow it, or turn on its package_managers"},
-		"docker hub under none":                      {nil, []config.Registry{config.RegistryDockerHub}, none, "docker-hub reaches registry-1.docker.io"},
+		"docker hub under none":                      {nil, []config.Registry{config.RegistryDockerHub}, none, "build.registries names docker-hub, and server.workspaces.network.egress's level none reaches no registry: set its level limited and allow the registry's hosts, or full"},
 		"a list the ceiling lacks, with registries":  {[]string{"other.org"}, []config.Registry{config.RegistryDockerHub}, packages, `"other.org" reaches what`},
 		"a registry that is none":                    {nil, []config.Registry{"mcr"}, wildcard, `"mcr", which is no registry`},
 		"no registries under a list":                 {[]string{"registry-1.docker.io"}, nil, wildcard, ""},
@@ -80,7 +80,7 @@ func TestThePackageManagersCoverIsALimitedCeilings(t *testing.T) {
 
 	err := BuildWithin(nil, []config.Registry{config.RegistryDockerHub},
 		Network{Level: config.EgressNone, PackageManagers: true}, false)
-	if err == nil || !strings.Contains(err.Error(), "docker-hub reaches") {
+	if err == nil || !strings.Contains(err.Error(), "level none reaches no registry") {
 		t.Fatalf("BuildWithin = %v, want docker hub refused under none", err)
 	}
 }

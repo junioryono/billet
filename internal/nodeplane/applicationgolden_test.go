@@ -2,6 +2,7 @@ package nodeplane
 
 import (
 	"log/slog"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -219,8 +220,12 @@ func TestAnApplicationsBuildNamingRegistriesGoesOnlyToAProcessThatReadsThem(t *t
 	}
 
 	app := anApplication(t)
-	app.Declaration = string(raw)
+	app.Declaration, app.BuildHosts = string(raw), []string{"ghcr.io", "pkg-containers.githubusercontent.com"}
 	build := nodeapi.WorkspaceCommand{Compute: "c1", Image: "img", VCPU: 2, Memory: 4 * config.GiB, Application: app}
+
+	if err := app.Check(); err != nil {
+		t.Fatalf("the build's application: %v", err)
+	}
 
 	send := func() chan nodeapi.CommandResult {
 		answered := make(chan nodeapi.CommandResult, 1)
@@ -257,7 +262,8 @@ func TestAnApplicationsBuildNamingRegistriesGoesOnlyToAProcessThatReadsThem(t *t
 
 	cmd, took, err := p.Poll(t.Context(), "n1", "current")
 	if err != nil || !took || cmd.Workspace == nil || cmd.Workspace.Application == nil ||
-		cmd.Workspace.Application.Declaration != app.Declaration {
+		cmd.Workspace.Application.Declaration != app.Declaration ||
+		!slices.Equal(cmd.Workspace.Application.BuildHosts, app.BuildHosts) {
 		t.Fatalf("a process at the registries' wire polled %+v, %t, %v, want the build whole", cmd, took, err)
 	}
 

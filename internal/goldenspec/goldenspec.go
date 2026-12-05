@@ -440,10 +440,6 @@ func Parse(raw []byte) (Spec, error) {
 		return Spec{}, err
 	}
 
-	if err := checkReach(s.Build); err != nil {
-		return Spec{}, err
-	}
-
 	// A DECLARED DEFAULT NETWORK IS ADMITTED AS A WORKSPACE'S LIST, room kept in it for its
 	// coding agents' hosts (#1230).
 	if s.Network != nil {
@@ -711,10 +707,12 @@ func checkRegistries(b Build) []error {
 	return errs
 }
 
-// checkReach holds a build's whole reach, its own list and its registries' hosts, to a node's
-// bound, at its admission: a reader holds its closed names to their rules, never its
-// registries' hosts to this billet's list of them, which a later billet may lengthen.
-func checkReach(b Build) error {
+// CheckReach holds a build's whole reach, its own list and its registries' hosts, to a node's
+// bound: the control plane's, at its admission and its launch, which send the node that reach.
+// No reader holds it, neither Parse, which a build's guest runs too, nor Decode: each holds the
+// registries' closed names to their rules, never their hosts to its own billet's list of them,
+// which another billet may lengthen.
+func (b Build) CheckReach() error {
 	if n := len(b.Hosts()); n > config.MaxEgressEntries {
 		return fmt.Errorf("%w: build.egress and the hosts of build.registries come to %d entries, past the %d a "+
 			"build may have", ErrRefused, n, config.MaxEgressEntries)

@@ -104,14 +104,21 @@ func (n Network) Within(ceiling Network) error {
 //
 // THE PACKAGE MANAGERS' COVER IS NOT A BUILD'S WHERE THE OPERATOR DENIES ANY NETWORK (denied):
 // a workspace given those hosts is refused the deny list in its own namespace, and a build's
-// guest is on its node's bridge, where it is not, so there its registries are held to the list.
+// guest is on its node's bridge, where it is not (#1454), so there its registries are held to
+// the list the operator writes, as every name a build lists is.
 func BuildWithin(egress []string, registries []config.Registry, ceiling Network, denied bool) error {
 	if err := (Network{Allow: slices.Clone(egress)}).Within(ceiling); err != nil {
 		return err
 	}
 
-	if ceiling.Level.Effective() == config.EgressFull {
+	switch ceiling.Level.Effective() {
+	case config.EgressFull:
 		return nil
+	case config.EgressNone:
+		if len(registries) > 0 {
+			return fmt.Errorf("build.registries names %s, and server.workspaces.network.egress's level none reaches "+
+				"no registry: set its level limited and allow the registry's hosts, or full", registries[0])
+		}
 	}
 
 	packages := ceiling.PackageManagers && ceiling.Level.Effective() == config.EgressLimited && !denied

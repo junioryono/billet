@@ -84,6 +84,18 @@ func TestRealFirecrackerEachRegistryPresetPulls(t *testing.T) {
 
 		sh := openGuestShell(t, stack.s, workspaceIn(t, stack.s, ws.ID).CurrentCompute)
 
+		// ITS LIST IS ITS REGISTRY'S ALONE: a host of another registry is refused by its resolver
+		// at once, never reached and never timed out, so a pull below is its own hosts' doing.
+		other := "ghcr.io"
+		if r == config.RegistryGHCR {
+			other = "registry-1.docker.io"
+		}
+
+		if out, status := sh.output("timeout 15 getent hosts " + other); status == 0 || status == 124 {
+			t.Fatalf("%s: a guest listing only its hosts resolved %s, or waited for it (status %d):\n%s", r, other,
+				status, out)
+		}
+
 		// THE IMAGE GONE FIRST, its daemon started, so the pull downloads its layers from where
 		// the registry sends them; and IN A SUBSHELL OF ITS OWN, whose exit ends it and never the
 		// terminal's shell.
@@ -231,8 +243,8 @@ func TestRealFirecrackerApplicationBuildNamesTheHostItsResolverRefused(t *testin
 
 	t.Logf("MEASURED: the build failed in %s: %s", time.Since(began).Round(time.Second), golden.Detail)
 
-	if !strings.Contains(golden.Detail, "its build's resolver refused production.") ||
-		!strings.Contains(golden.Detail, ".docker.com (build.registries' docker-hub reaches it)") {
+	if !strings.Contains(golden.Detail, `its build's resolver refused "production.`) ||
+		!strings.Contains(golden.Detail, `.docker.com" (build.registries' docker-hub reaches it)`) {
 		t.Errorf("the golden failed saying %q, want it to name Docker Hub's CDN and the registry that reaches it",
 			golden.Detail)
 	}

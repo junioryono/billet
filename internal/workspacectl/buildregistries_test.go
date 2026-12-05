@@ -85,11 +85,12 @@ func TestADeclarationsRegistriesAreAdmittedWithinTheCeiling(t *testing.T) {
 	}
 }
 
-// A BUILD'S FAILURE NAMES WHAT ITS RESOLVER REFUSED WITHIN WHAT A GOLDEN'S DETAIL KEEPS: names
-// are added whole while they and what would follow them fit, and the rest counted, so nothing
-// is cut through a name or a rune and a last name that fits exactly is named; a lower bound
-// says so; a record that could not be read says that, never nothing; and a name that could
-// carry a token is withheld and counted. Every hold here is one its wire carries.
+// A BUILD'S FAILURE NAMES WHAT ITS RESOLVER REFUSED WITHIN WHAT A GOLDEN'S DETAIL KEEPS, each
+// name quoted: names are added whole while they and what would follow them fit, and the rest
+// counted, so nothing is cut through a name or a rune and a last name that fits exactly is
+// named; a lower bound says so; a record that names nothing and is a lower bound says that
+// only where a refused name could explain the failure; and a name that could carry a token is
+// not quoted, only counted as such. Every hold here is one its wire carries.
 func TestAnUnfitBuildsDetailFitsWhatAGoldenKeeps(t *testing.T) {
 	t.Parallel()
 
@@ -100,6 +101,8 @@ func TestAnUnfitBuildsDetailFitsWhatAGoldenKeeps(t *testing.T) {
 
 	const prefix = "its guest refused at its hold: build; its build's resolver refused "
 
+	q := func(n string) string { return `"` + n + `"` }
+
 	// name is a legal name of n bytes beginning with c.
 	name := func(c string, n int) string { return c + strings.Repeat("x", n-len(c)-len(".example")) + ".example" }
 
@@ -107,12 +110,14 @@ func TestAnUnfitBuildsDetailFitsWhatAGoldenKeeps(t *testing.T) {
 	// with a fourth after it, which then leaves no room for the third's tail.
 	a := name("a", 200)
 	b := name("b", 200)
-	c := name("c", maxGoldenDetail-len(prefix)-len(a)-len(b)-2*len(", "))
+	c := name("c", maxGoldenDetail-len(prefix)-len(a)-len(b)-2*len(", ")-3*len(`""`))
 
 	unfit := func(names []string, incomplete bool) nodeapi.GoldenHold {
 		return nodeapi.GoldenHold{State: nodeapi.HoldUnfit, Reason: nodeapi.UnfitBuild, Refused: names,
 			RefusedIncomplete: incomplete}
 	}
+
+	const quoteless = "1 name it does not quote, since it could carry a token"
 
 	for name, tc := range map[string]struct {
 		hold        nodeapi.GoldenHold
@@ -122,32 +127,47 @@ func TestAnUnfitBuildsDetailFitsWhatAGoldenKeeps(t *testing.T) {
 	}{
 		"nothing refused": {nodeapi.GoldenHold{State: nodeapi.HoldUnfit, Reason: nodeapi.UnfitWarm}, nil, false,
 			"its guest refused at its hold: warm"},
-		"a record that could not be read": {unfit(nil, true), nil, false,
-			"its guest refused at its hold: build; what its build's resolver refused it could not be read"},
+		"a record that names nothing and is a lower bound": {unfit(nil, true), nil, false,
+			"its guest refused at its hold: build; what its build's resolver refused is not known whole"},
+		"the same, for a failure no refused name explains": {nodeapi.GoldenHold{State: nodeapi.HoldUnfit,
+			Reason: nodeapi.UnfitUnhealthy, RefusedIncomplete: true}, nil, false,
+			"its guest refused at its hold: unhealthy"},
+		"a name that reads as words": {unfit([]string{"nothing"}, false), nil, false, prefix + `"nothing"`},
 		"a registry's host": {nodeapi.GoldenHold{State: nodeapi.HoldUnfit, Reason: nodeapi.UnfitTimedOut,
 			Refused: []string{"cdn01.quay.io"}}, nil, false,
-			"its guest refused at its hold: timed_out; its build's resolver refused cdn01.quay.io " +
+			`its guest refused at its hold: timed_out; its build's resolver refused "cdn01.quay.io" ` +
 				"(build.registries' quay reaches it)"},
-		"a lower bound": {unfit([]string{"a.example"}, true), nil, false, prefix + "a.example, and perhaps more"},
+		"a lower bound": {unfit([]string{"a.example"}, true), nil, false, prefix + q("a.example") + ", and perhaps more"},
 		"eight long names, a lower bound": {unfit(long, true), nil, false,
-			prefix + long[0] + "; and 7 more, at least"},
-		"eight long names, all of them": {unfit(long, false), nil, false, prefix + long[0] + "; and 7 more"},
+			prefix + q(long[0]) + "; and 7 more; and perhaps others"},
+		"eight long names, all of them": {unfit(long, false), nil, false, prefix + q(long[0]) + "; and 7 more"},
 		"a last name that fits exactly": {unfit([]string{a, b, c}, false), nil, false,
-			prefix + a + ", " + b + ", " + c},
+			prefix + q(a) + ", " + q(b) + ", " + q(c)},
 		"a last name a byte too long": {unfit([]string{a, b, "z" + c}, false), nil, false,
-			prefix + a + ", " + b + "; and 1 more"},
+			prefix + q(a) + ", " + q(b) + "; and 1 more"},
 		"a list that fits only without what follows its last name": {unfit([]string{a, b, c, "d.example"}, false),
-			nil, false, prefix + a + ", " + b + "; and 2 more"},
+			nil, false, prefix + q(a) + ", " + q(b) + "; and 2 more"},
 		"a name holding the build's token's body, lower-cased": {unfit([]string{"xabcdef12.attacker.example",
-			"a.example"}, false), []string{"ghs_ABCDEF12"}, false, prefix + "a.example; and 1 more"},
+			"a.example", "cdn01.quay.io"}, false), []string{"ghs_ABCDEF12"}, false,
+			prefix + q("cdn01.quay.io") + " (build.registries' quay reaches it); and 2 names it does not quote, since " +
+				"any could carry a token"},
+		"a name holding the build's token's body across its labels": {unfit([]string{"xabcd.ef12.attacker.example"},
+			false), []string{"ghs_ABCDEF12"}, false, "its guest refused at its hold: build; its build's resolver " +
+			"refused " + quoteless},
+		"names holding the build's token's body between them": {unfit([]string{"abcd", "ef12",
+			"production.cloudfront.docker.com"}, false), []string{"ghs_ABCDEF12"}, false,
+			prefix + q("production.cloudfront.docker.com") + " (build.registries' docker-hub reaches it); and 2 names " +
+				"it does not quote, since any could carry a token"},
 		"a name holding another's token's body": {unfit([]string{"xabcdef12.attacker.example"}, false),
-			[]string{"ghs_QQQQQQQQ"}, false, prefix + "xabcdef12.attacker.example"},
+			[]string{"ghs_QQQQQQQQ"}, false, prefix + q("xabcdef12.attacker.example")},
 		"a name shaped as a token": {unfit([]string{"github_pat_x.example"}, false), nil, false,
-			"its guest refused at its hold: build; its build's resolver refused 1 name it does not quote, since it " +
-				"could carry a token"},
-		"another controller's token handed to the build": {unfit([]string{"production.cloudfront.docker.com",
+			"its guest refused at its hold: build; its build's resolver refused " + quoteless},
+		"every name withheld from a lower bound": {unfit([]string{"github_pat_x.example"}, true), nil, false,
+			"its guest refused at its hold: build; its build's resolver refused at least " + quoteless},
+		"a token this controller did not mint handed to the build": {unfit([]string{"production.cloudfront.docker.com",
 			"a.example", "b.example"}, false), nil, true,
-			prefix + "production.cloudfront.docker.com (build.registries' docker-hub reaches it); and 2 more"},
+			prefix + q("production.cloudfront.docker.com") + " (build.registries' docker-hub reaches it); and 2 names " +
+				"it does not quote, since any could carry a token"},
 	} {
 		if err := tc.hold.Check(); err != nil {
 			t.Fatalf("%s: the hold is none its wire carries: %v", name, err)
@@ -163,8 +183,30 @@ func TestAnUnfitBuildsDetailFitsWhatAGoldenKeeps(t *testing.T) {
 		}
 	}
 
-	if len(prefix+a+", "+b+", "+c) != maxGoldenDetail || len(c) > 253 {
-		t.Fatalf("the exact case is %d bytes, not %d, or its last name %d bytes", len(prefix+a+", "+b+", "+c),
-			maxGoldenDetail, len(c))
+	if exact := prefix + q(a) + ", " + q(b) + ", " + q(c); len(exact) != maxGoldenDetail || len(c) > 253 {
+		t.Fatalf("the exact case is %d bytes, not %d, or its last name %d bytes", len(exact), maxGoldenDetail, len(c))
+	}
+}
+
+// A DECLARATION WHOSE REACH IS PAST A NODE'S BOUND IS REFUSED AT ITS ADMISSION, by this plane,
+// which reads it whole (Build.CheckReach): its list and its registries' hosts.
+func TestADeclarationsReachIsHeldToANodesBoundAtAdmission(t *testing.T) {
+	t.Parallel()
+
+	names := make([]string, config.MaxEgressEntries)
+	for i := range names {
+		names[i] = fmt.Sprintf("b%03d.example.com", i)
+	}
+
+	h := newNetworkHarness(t, ceiling)
+	h.declares(strings.Replace(appDeclaration, "  egress: [registry.npmjs.org]\n",
+		"  egress: ["+strings.Join(names, ", ")+"]\n  registries: [ecr-public]\n", 1))
+
+	req := appRequest()
+	req.RepositoryID = netRepoID
+
+	_, err := admitDeclaration(t.Context(), h.cfg, h.access, req, "v1")
+	if !errors.Is(err, alloc.ErrWorkspaceRefused) || !strings.Contains(fmt.Sprint(err), "come to 258 entries, past the 256") {
+		t.Errorf("a reach past the bound: admitDeclaration = %v, want it refused", err)
 	}
 }

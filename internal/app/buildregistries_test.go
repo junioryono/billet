@@ -163,8 +163,8 @@ func TestABuildUnfitAtItsHoldFailsNamingWhatItsResolverRefused(t *testing.T) {
 		Refused: []string{"production.cloudfront.docker.com", "telemetry.example"}, RefusedIncomplete: true})
 	h.pass(t)
 
-	const want = "its guest refused at its hold: build; its build's resolver refused production.cloudfront.docker.com " +
-		"(build.registries' docker-hub reaches it), telemetry.example, and perhaps more"
+	const want = `its guest refused at its hold: build; its build's resolver refused "production.cloudfront.docker.com" ` +
+		`(build.registries' docker-hub reaches it), "telemetry.example", and perhaps more`
 
 	if got := h.golden(t, g.ID); got.State != workspace.GoldenFailed || got.Detail != want {
 		t.Errorf("the golden is %s (%q), want failed saying %q", got.State, got.Detail, want)
@@ -298,7 +298,8 @@ func TestAnUnfitBuildsFailureNamesNoTokenAndFitsTheLedger(t *testing.T) {
 
 	got := h.golden(t, g.ID)
 	if got.State != workspace.GoldenFailed || strings.Contains(strings.ToLower(got.Detail), strings.ToLower(bearer)) ||
-		got.Detail != "its guest refused at its hold: build; its build's resolver refused a.example; and 1 more" {
+		got.Detail != "its guest refused at its hold: build; its build's resolver refused 2 names it does not quote, "+
+			"since any could carry a token" {
 		t.Errorf("the golden is %s (%q), want it failed naming no token", got.State, got.Detail)
 	}
 
@@ -316,8 +317,8 @@ func TestAnUnfitBuildsFailureNamesNoTokenAndFitsTheLedger(t *testing.T) {
 	h.pass(t)
 
 	got = h.golden(t, g.ID)
-	if want := "its guest refused at its hold: build; its build's resolver refused " + long[0] +
-		"; and 7 more, at least"; got.Detail != want {
+	if want := `its guest refused at its hold: build; its build's resolver refused "` + long[0] +
+		`"; and 7 more; and perhaps others`; got.Detail != want {
 		t.Errorf("eight long names: the golden says %q, want %q", got.Detail, want)
 	}
 }
@@ -340,8 +341,8 @@ func TestAnUnfitBuildHandedAnotherControllersTokenNamesOnlyRegistries(t *testing
 		Refused: []string{"anothercontrollers.attacker.example", "production.cloudfront.docker.com"}})
 	h.pass(t)
 
-	const want = "its guest refused at its hold: build; its build's resolver refused production.cloudfront.docker.com " +
-		"(build.registries' docker-hub reaches it); and 1 more"
+	const want = `its guest refused at its hold: build; its build's resolver refused "production.cloudfront.docker.com" ` +
+		"(build.registries' docker-hub reaches it); and 1 name it does not quote, since it could carry a token"
 
 	if got := h.golden(t, g.ID); got.State != workspace.GoldenFailed || got.Detail != want {
 		t.Errorf("the golden is %s (%q), want failed saying %q", got.State, got.Detail, want)
@@ -415,5 +416,45 @@ func TestARecordedBuildPastANodesBoundFailsAtItsLaunch(t *testing.T) {
 		!strings.Contains(got.Detail, "come to 258 entries, past the 256") || h.wire.count(nodeapi.CommandGoldenBuild) != 0 {
 		t.Errorf("a reach past the bound: the golden is %s (%q), %d launches", got.State, got.Detail,
 			h.wire.count(nodeapi.CommandGoldenBuild))
+	}
+}
+
+// A BUILD WHOSE OWN LIST COVERS EVERY HOST OF A REGISTRY IT NAMES IS LAUNCHED CARRYING THAT
+// LIST, never nothing: its node refuses a registries' build carrying no reach (#1513).
+func TestABuildWhoseListCoversItsRegistryCarriesItsList(t *testing.T) {
+	t.Parallel()
+
+	h := newAppBuildOver(t, nodeapi.Version, &config.WorkspacesConfig{GoldenImages: []string{"img"},
+		Network: &config.WorkspaceNetwork{Egress: &config.TierEgress{Allow: []string{"*.docker.io", "*.docker.com"}}}})
+
+	spec, err := goldenspec.Parse([]byte("version: 1\ncompose: {files: [compose.yaml], project: app}\n" +
+		"build:\n  egress: [\"*.docker.io\", \"*.docker.com\"]\n  registries: [docker-hub]\n" +
+		"services:\n  db: {class: warm, health: compose}\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	encoded, err := spec.Encode()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	req := anApplicationRequest(t)
+	req.Application = string(encoded)
+
+	if _, _, err := h.a.RequestGoldenBuild(t.Context(), req); err != nil {
+		t.Fatal(err)
+	}
+
+	h.pass(t)
+
+	launch := h.lastAsked(nodeapi.CommandGoldenBuild)
+	if launch == nil || launch.Application == nil ||
+		!slices.Equal(launch.Application.BuildHosts, []string{"*.docker.io", "*.docker.com"}) {
+		t.Fatalf("the build was launched as %+v, want it carrying its own list", launch)
+	}
+
+	if err := launch.Application.Check(); err != nil {
+		t.Errorf("the launch's application does not pass its own check: %v", err)
 	}
 }

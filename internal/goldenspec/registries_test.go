@@ -164,11 +164,10 @@ func TestABuildsRegistriesAreHeldToTheirRules(t *testing.T) {
 }
 
 // A BUILD'S LIST AND ITS REGISTRIES' HOSTS TOGETHER FIT A NODE'S BOUND: a list a node takes
-// A BUILD'S LIST AND ITS REGISTRIES' HOSTS TOGETHER FIT A NODE'S BOUND AT ITS ADMISSION: a list
-// a node takes whole is refused once the registries' hosts would take it past. A reader holds
-// no such bound, since a later billet may name more of a registry's hosts: a recorded
-// declaration past it still reads.
-func TestABuildsRegistriesCountAgainstItsBoundAtAdmission(t *testing.T) {
+// A BUILD'S LIST AND ITS REGISTRIES' HOSTS TOGETHER FIT A NODE'S BOUND BY THE CONTROL PLANE'S
+// CHECK (Build.CheckReach), never a reader's: Parse, which a build's guest runs too, reads a
+// declaration past it, since another billet may name more of a registry's hosts.
+func TestABuildsReachIsHeldToItsBoundByTheControlPlaneAlone(t *testing.T) {
 	t.Parallel()
 
 	names := make([]string, config.MaxEgressEntries)
@@ -179,19 +178,17 @@ func TestABuildsRegistriesCountAgainstItsBoundAtAdmission(t *testing.T) {
 	raw := strings.Replace(withRegistries(t, "[ecr-public]"), "  egress: [registry.npmjs.org, proxy.golang.org]\n",
 		"  egress: ["+strings.Join(names, ", ")+"]\n", 1)
 
-	_, err := Parse([]byte(raw))
-	if !errors.Is(err, ErrRefused) || !strings.Contains(err.Error(), "come to 258 entries, past the 256") {
-		t.Fatalf("a full list with a registry: Parse = %v, want its count refused", err)
+	s, err := Parse([]byte(raw))
+	if err != nil {
+		t.Fatalf("a full list with a registry: Parse = %v, want it read", err)
 	}
 
-	if err := checkReach(Build{Egress: names}); err != nil {
+	if err := s.Build.CheckReach(); !errors.Is(err, ErrRefused) ||
+		!strings.Contains(err.Error(), "come to 258 entries, past the 256") {
+		t.Fatalf("a full list with a registry: CheckReach = %v, want its count refused", err)
+	}
+
+	if err := (Build{Egress: names}).CheckReach(); err != nil {
 		t.Fatalf("a full list with no registries: %v", err)
-	}
-
-	// THE SAME BUILD, RECORDED: a reader's Check holds its names, never its reach.
-	recorded := Build{Egress: names, Registries: []config.Registry{config.RegistryECRPublic},
-		Timeout: DefaultBuildTimeout}
-	if errs := checkRegistries(recorded); len(errs) != 0 {
-		t.Fatalf("a recorded build past the bound: %v, want it read", errs)
 	}
 }
