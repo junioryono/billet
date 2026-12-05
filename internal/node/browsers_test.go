@@ -680,6 +680,23 @@ func TestABrowserLaunchThatCannotStartSaysWhy(t *testing.T) {
 		}
 	})
 
+	// A NODE STILL LEARNING ITS OWN ADDRESS (#1511): its egress would refuse the session, so it is
+	// asked of nothing and answered not attempted, to be asked again once one is learned.
+	t.Run("a host still learning its own address", func(t *testing.T) {
+		t.Parallel()
+
+		host := newBrowsingHost(t, &fakeEngine{})
+		a, node := newAllocatorWithHost(t)
+		r := New(workspaceLedger{Allocator: a}, node, &fakeJIT{setID: 7}, learningBrowsingHost{host}, nil)
+
+		res := r.WorkspaceCommand(t.Context(), nodeapi.CommandBrowserLaunch, aBrowserLaunch(t), false)
+		if res.OK || len(host.launched) != 0 || !res.Workspace.NothingStarted || !res.Workspace.NotAttempted ||
+			!strings.Contains(res.Error, "has learned none yet") {
+			t.Errorf("a host still learning its address answered %+v (%s) after %d launches", res.Workspace,
+				res.Error, len(host.launched))
+		}
+	})
+
 	t.Run("a golden the host does not hold", func(t *testing.T) {
 		t.Parallel()
 
@@ -782,3 +799,9 @@ func TestAReplayIsMatchedByWhatItAsks(t *testing.T) {
 			first.Workspace.Browser)
 	}
 }
+
+// learningBrowsingHost is a browsingHost on a node that learns its own address and has learned
+// none.
+type learningBrowsingHost struct{ *browsingHost }
+
+func (learningBrowsingHost) OwnAddress() (bool, bool) { return true, false }

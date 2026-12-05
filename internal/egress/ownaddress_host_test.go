@@ -194,6 +194,15 @@ func TestEveryRoutedGuestWaitsForItsNodesOwnAddress(t *testing.T) {
 
 	h.Detach(t.Context(), aGuest().Key)
 
+	// AN OPEN TIER GUEST IS WATCHED as before: Attach answers nil for one it could not watch, so
+	// what it holds is what says.
+	if err := h.Attach(t.Context(), aGuest(), Observe()); err != nil || h.live[guestKey] == nil {
+		t.Fatalf("an open tier guest on a node with no own address learned: %v, watched %v", err,
+			h.live[guestKey] != nil)
+	}
+
+	h.Detach(t.Context(), aGuest().Key)
+
 	h.own.hold("203.0.113.7")
 
 	if learns, refuses := h.OwnAddress(); !learns || !refuses {

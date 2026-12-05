@@ -309,7 +309,7 @@ func (a *Allocator) createWorkspaceTx(ctx context.Context, tx *sql.Tx, req Creat
 				return c.runs && n.wire >= max(WorkspaceWireVersion, req.MinWire) &&
 					n.provider == golden.Provider &&
 					c.store == golden.StoreID && matching[n.name] && (golden.Shared || present[n.name]) &&
-					(req.ForkedFrom == "" || c.forks) && a.ownAddressAdmits(c)
+					(req.ForkedFrom == "" || c.forks) && a.guestAdmits(c)
 			})
 		if err != nil {
 			return err
@@ -318,7 +318,7 @@ func (a *Allocator) createWorkspaceTx(ctx context.Context, tx *sql.Tx, req Creat
 		if !ok {
 			return fmt.Errorf("%w for a workspace of golden %s: no host that runs workspaces on its "+
 				"store, with its fingerprint%s, has %d vCPU and %s free", ErrNoCapacity, golden.ID,
-				a.ownAddressWords(), golden.VCPU, golden.Memory)
+				a.guestWords(), golden.VCPU, golden.Memory)
 		}
 
 		wsID, err := newLeaseID()
@@ -1396,7 +1396,7 @@ func (a *Allocator) BeginResume(ctx context.Context, id string, epoch int64) (wo
 		node, site, cost, ok, err := a.placeWorkspaceCompute(ctx, tx, golden.VCPU, golden.Memory,
 			func(n nodeRow, c workspaceCaps) bool {
 				return matches && c.runs && c.suspends && n.wire >= max(SuspendsWireVersion, WorkspaceWireVersion) &&
-					n.name == gen.Node && a.ownAddressAdmits(c) &&
+					n.name == gen.Node && a.guestAdmits(c) &&
 					n.provider == golden.Provider && c.store == gen.StoreID
 			})
 		if err != nil {
@@ -1404,7 +1404,7 @@ func (a *Allocator) BeginResume(ctx context.Context, id string, epoch int64) (wo
 		}
 
 		if !ok {
-			unsaid := ""
+			unsaid := ", is still learning its own public address (node.egress.own_address)"
 			if a.requireOwnAddress {
 				unsaid = ", has not said it refuses its own public address " +
 					"(server.workspaces.network.egress.require_own_address)"

@@ -58,8 +58,8 @@ func TestStatusSaysWhichWorkspaceHostsRefuseTheirOwnAddress(t *testing.T) {
 
 	got := ownAddressLines(hosts, true)
 	want := []string{
-		"own addr  1 of 4 workspace host(s) refuse their own public address to every workspace; " +
-			"require_own_address places a workspace on no other",
+		"own addr  1 of 4 host(s) of workspaces, browser sessions or golden builds refuse their own public " +
+			"address; require_own_address places none of them on any other",
 		"          b-host                   learns none (no node.egress.own_address)",
 		"          c-host                   learns one and has learned none yet",
 		"          d-host                   too old to say",

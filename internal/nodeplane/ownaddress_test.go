@@ -308,3 +308,87 @@ func TestASessionsStartAndABuildGoOnlyToAProcessThatRefusesItsOwnAddress(t *test
 		}
 	}
 }
+
+// WHAT STARTS NO GUEST IS DELIVERED WHATEVER THE PROCESS SAYS OF ITS OWN ADDRESS (#1511): a
+// destroy proves a compute gone and a capture finishes a build, and holding either would leave
+// compute charged that nobody can end.
+func TestWhatStartsNoGuestGoesToAProcessStillLearningItsOwnAddress(t *testing.T) {
+	t.Parallel()
+
+	for kind, body := range map[nodeapi.CommandKind]nodeapi.WorkspaceCommand{
+		nodeapi.CommandWorkspaceDestroy: {Compute: "c1", Workspace: "w1"},
+		nodeapi.CommandGoldenCapture:    {Compute: "c1", Snapshot: "gold-1"},
+	} {
+		t.Run(string(kind), func(t *testing.T) {
+			t.Parallel()
+
+			p := New(slog.New(slog.DiscardHandler), deployment, time.Minute, WithRegistrar(&recordingRegistrar{}),
+				WithCommandTimeout(5*time.Second), WithOwnAddressRequired(true))
+			p.SetPollWindowForTest(50 * time.Millisecond)
+
+			node := releasedNode()
+			node.Provider = config.ProviderFirecracker
+			node.Version, node.MinVersion, node.Incarnation = nodeapi.Version, nodeapi.MinVersion, "n1-1"
+			node.Workspaces = &nodeapi.WorkspaceCapability{Runs: true, Builds: true, Store: "ceph:fsid/pool",
+				Browsers: true, OwnAddress: nodeapi.OwnAddressUnlearned}
+
+			if _, err := p.Register(t.Context(), node); err != nil {
+				t.Fatalf("register: %v", err)
+			}
+
+			answered := make(chan nodeapi.CommandResult, 1)
+
+			go func() {
+				res, _, err := p.WorkspaceCommand(t.Context(), "n1", kind, body, WorkspaceDispatch{})
+				if err != nil {
+					res.Error = err.Error()
+				}
+
+				answered <- res
+			}()
+
+			waitForQueued(t, p, "n1")
+
+			cmd, took, err := p.Poll(t.Context(), "n1", "n1-1")
+			if err != nil || !took || cmd.Kind != kind {
+				t.Fatalf("a process still learning its address polled %s, %t, %v; want the %s", cmd.Kind, took, err,
+					kind)
+			}
+
+			if err := p.Result("n1", "n1-1", nodeapi.CommandResult{ID: cmd.ID, OK: true}); err != nil {
+				t.Fatalf("result: %v", err)
+			}
+
+			if res := <-answered; !res.OK {
+				t.Fatalf("the delivered %s answered %+v", kind, res)
+			}
+		})
+	}
+}
+
+// A NODE THE PLANE REGISTERS AS RUNNING NO WORKSPACE, FOR WANT OF A HOME, STILL HAS ITS OWN ADDRESS
+// RECORDED (#1511): it runs sessions, which the requirement places only on its yes.
+func TestANodeWithNoHomeHasItsOwnAddressRecorded(t *testing.T) {
+	t.Parallel()
+
+	reg := &recordingRegistrar{}
+	p := New(slog.New(slog.DiscardHandler), deployment, time.Minute, WithRegistrar(reg), WithHomes(config.HomesEFS))
+
+	node := releasedNode()
+	node.Provider = config.ProviderFirecracker
+	node.Version, node.MinVersion, node.Incarnation = nodeapi.Version, nodeapi.MinVersion, "n1-1"
+	node.Workspaces = &nodeapi.WorkspaceCapability{Runs: true, Builds: true, Store: "ceph:fsid/pool", Browsers: true,
+		OwnAddress: nodeapi.OwnAddressRefused}
+
+	if _, err := p.Register(t.Context(), node); err != nil {
+		t.Fatalf("Register: %v", err)
+	}
+
+	reg.mu.Lock()
+	got := reg.last
+	reg.mu.Unlock()
+
+	if got.RunsWorkspaces || !got.RunsBrowsers || got.OwnAddress != alloc.OwnAddressYes {
+		t.Errorf("a node with no home was registered %+v, want sessions and no workspace, saying yes", got)
+	}
+}

@@ -129,6 +129,31 @@ type refusingHost struct {
 
 func (r refusingHost) OwnAddress() (bool, bool) { return r.learns, r.held }
 
+// buildingRefuser is a refusingHost that runs no workspace yet and builds goldens.
+type buildingRefuser struct{ refusingHost }
+
+func (buildingRefuser) WorkspaceReady(context.Context) error {
+	return errors.New("no workspace volumes")
+}
+
+// A NODE THAT RUNS NO WORKSPACE YET AND BUILDS GOLDENS SAYS ITS OWN ADDRESS TOO (#1511): under the
+// requirement its builds are placed only on its yes, which it must send to be placed one.
+func TestANodeThatRunsNoWorkspaceSaysItsOwnAddress(t *testing.T) {
+	t.Parallel()
+
+	p, err := simulated.New("deployment-a")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	c := NodeWorkspaceCapability(t.Context(),
+		buildingRefuser{refusingHost{hostOnly: hostOnly{p}, learns: true, held: true}}, slog.New(slog.DiscardHandler))
+	if c == nil || c.Runs || !c.Builds || c.OwnAddress != nodeapi.OwnAddressRefused {
+		t.Errorf("a builder that runs no workspace says %+v, want it to build and say %q of its own address", c,
+			nodeapi.OwnAddressRefused)
+	}
+}
+
 // A NODE SAYS IT REFUSES ITS OWN ADDRESS ONLY WHEN ITS PROVIDER HOLDS ONE (#1437), that it has
 // learned none while it learns one and holds none, and nothing at all when it learns none, so
 // its registration reaches an older plane as before.

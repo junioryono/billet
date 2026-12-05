@@ -226,6 +226,12 @@ func (r *Runner) browserLaunch(ctx context.Context, cmd nodeapi.WorkspaceCommand
 
 			return err
 		}
+
+		if err := ownAddressLearned(r.provider); err != nil {
+			out.NothingStarted, out.NotAttempted = true, true
+
+			return err
+		}
 	}
 
 	if r.power != nil {

@@ -220,9 +220,10 @@ type Allocator struct {
 	// aimed at. Empty is treated as pack; see WithPlacement.
 	placement config.PlacementPolicy
 
-	// requireOwnAddress places a workspace only on a host whose registration said it refuses
-	// its own public address (server.workspaces.network.egress.require_own_address, #1437);
-	// see WithOwnAddressRequired.
+	// requireOwnAddress places a workspace, a browser session and a golden build only on a host
+	// whose registration said it refuses its own public address
+	// (server.workspaces.network.egress.require_own_address, #1437, #1511); see
+	// WithOwnAddressRequired.
 	requireOwnAddress bool
 	// browserSites are the sites a browser session is placed at (WithBrowserSites), nil for every
 	// site.

@@ -22,7 +22,7 @@ A session runs only on a Firecracker node at wire 66 or newer (wire 68 for a ses
 - no route on the host conflicts with the range, and the host's rules around a session's namespace are in force;
 - its provider has a root disk that restores goldens, and names the golden store it shares through.
 
-Where `server.workspaces.network.egress.require_own_address` is set, a session, and a browser golden's build, is placed only on a node whose newest registration said it learned its own public address and refuses it, and its start is handed only to a process that said so ([#1511](https://github.com/billet-dev/billet/issues/1511), [Workspaces](workspaces.md)); a node that learns its address starts no session until it has learned one, whether or not that is required.
+Where `server.workspaces.network.egress.require_own_address` is set, a session, and a browser golden's build, is placed only on a node whose newest registration said it learned its own public address and refuses it, and its start is handed only to a process that said so ([#1511](https://github.com/billet-dev/billet/issues/1511), [Workspaces](workspaces.md)); a node that learns its address starts no session until it has learned one, and is placed none meanwhile, whether or not that is required. A start asked again of a node whose process has since said less is held and answered not attempted, and the session stays `starting` until its start's timeout releases it.
 
 A session is placed only on such a node at a site `sites` names (when it names any), whose golden store is its golden's and whose fingerprint for the golden's image is the golden's exactly, and, until the golden is shared through its store, only on a node holding a copy of it.
 

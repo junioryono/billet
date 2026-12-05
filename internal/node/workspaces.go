@@ -307,6 +307,24 @@ func (r *Runner) resumeStarted(ctx context.Context, host provider.WorkspaceSuspe
 	}
 }
 
+// ownAddressLearned refuses a routed guest's start on a node that learns its own public address
+// and has learned none (#1511), BEFORE ANYTHING IS ASKED OF THE BACKEND, so it is answered not
+// attempted and asked again: its egress host would refuse it, and a start that failed for that
+// would be answered nothing started, which the plane takes as final. Within one process the node
+// only learns, so a start this lets through is not refused for it after.
+func ownAddressLearned(p provider.Provider) error {
+	refuser, ok := p.(provider.OwnAddressRefuser)
+	if !ok {
+		return nil
+	}
+
+	if learns, refuses := refuser.OwnAddress(); learns && !refuses {
+		return egress.ErrOwnAddressUnlearned
+	}
+
+	return nil
+}
+
 // answerFailedStart says what a failed start of a workspace proves, once the provider
 // positively finds no instance of it: nothing started only when its checkout proves no
 // guest was ever given it, and stopped (its compute gone, its checkout kept) when one
@@ -966,6 +984,12 @@ func (r *Runner) workspaceLaunch(
 
 	if !started {
 		if err := host.WorkspaceReady(ctx); err != nil {
+			out.NothingStarted, out.NotAttempted = true, true
+
+			return err
+		}
+
+		if err := ownAddressLearned(r.provider); err != nil {
 			out.NothingStarted, out.NotAttempted = true, true
 
 			return err

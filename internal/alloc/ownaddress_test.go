@@ -32,6 +32,8 @@ func TestARegistrationsOwnAddressIsRecordedOnlyWhereItIsSaid(t *testing.T) {
 			WireVersion: OwnAddressWireVersion, OwnAddress: "yes"}, "yes"},
 		{"yes from a node that builds goldens alone", NodeRegistration{BuildsGoldens: true,
 			WireVersion: OwnAddressWireVersion, OwnAddress: "yes"}, "yes"},
+		{"yes below the wire from a node that runs browser sessions alone", NodeRegistration{RunsBrowsers: true,
+			WireVersion: OwnAddressWireVersion - 1, OwnAddress: "yes"}, ""},
 		{"another word", NodeRegistration{RunsWorkspaces: true, WireVersion: OwnAddressWireVersion, OwnAddress: "maybe"}, ""},
 		{"nothing", NodeRegistration{RunsWorkspaces: true, WireVersion: OwnAddressWireVersion}, ""},
 	} {
@@ -107,6 +109,18 @@ func TestAWorkspaceIsPlacedOnlyWhereItsOwnAddressIsRefusedWhenThatIsRequired(t *
 
 	if _, _, err := a.CreateWorkspace(ctx, other); err != nil {
 		t.Fatalf("with nothing required a host that said no answered %v", err)
+	}
+
+	// NOTHING REQUIRED, A HOST STILL LEARNING ITS ADDRESS IS PLACED NONE (#1511): it would refuse it.
+	at(OwnAddressWireVersion, OwnAddressCouldNotTell)
+
+	learning := req
+	learning.Name = "learning"
+
+	if _, c, err := a.CreateWorkspace(ctx, learning); !errors.Is(err, ErrNoCapacity) ||
+		!strings.Contains(err.Error(), "still learning its own public address") {
+		t.Fatalf("with nothing required a host still learning its address answered %v (placed on %q), want no "+
+			"capacity saying why", err, c.Node)
 	}
 
 	a.requireOwnAddress = true
@@ -187,21 +201,27 @@ func TestAWorkspaceIsPlacedOnlyWhereItsOwnAddressIsRefusedWhenThatIsRequired(t *
 // UNDER require_own_address A BROWSER SESSION AND A GOLDEN BUILD ARE PLACED ONLY ON A HOST THAT SAID
 // IT REFUSES ITS OWN ADDRESS (#1511), as a workspace is: one that said no or could not tell, or
 // said nothing, is placed neither, and the refusal names the requirement; with nothing required
-// it is placed both. The host runs sessions and builds and, as the plane registers one that
-// attaches no home of the deployment's backend, no workspace.
+// it is placed both, but for a session on a host still learning its address, which would refuse
+// it (#1511). The host runs sessions and builds and, as the plane registers one that attaches no
+// home of the deployment's backend, no workspace.
 func TestASessionAndABuildArePlacedOnlyWhereTheOwnAddressIsRefusedWhenThatIsRequired(t *testing.T) {
 	t.Parallel()
+
+	const requirement, learning = "require_own_address", "still learning its own public address"
 
 	for name, c := range map[string]struct {
 		required bool
 		own      string
-		placed   bool
+		// session and build are the words each refusal names, "" for one placed.
+		session, build string
 	}{
-		"required, yes":            {true, OwnAddressYes, true},
-		"required, no":             {true, OwnAddressNo, false},
-		"required, could not tell": {true, OwnAddressCouldNotTell, false},
-		"required, nothing said":   {true, "", false},
-		"not required, no":         {false, OwnAddressNo, true},
+		"required, yes":                {true, OwnAddressYes, "", ""},
+		"required, no":                 {true, OwnAddressNo, requirement, requirement},
+		"required, could not tell":     {true, OwnAddressCouldNotTell, requirement, requirement},
+		"required, nothing said":       {true, "", requirement, requirement},
+		"not required, no":             {false, OwnAddressNo, "", ""},
+		"not required, nothing said":   {false, "", "", ""},
+		"not required, could not tell": {false, OwnAddressCouldNotTell, learning, ""},
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
@@ -245,15 +265,64 @@ func TestASessionAndABuildArePlacedOnlyWhereTheOwnAddressIsRefusedWhenThatIsRequ
 			_, _, sessionErr := a.CreateBrowserSession(ctx, aSessionRequest(app, g))
 			_, _, buildErr := a.RequestGoldenBuild(ctx, GoldenBuildRequest{Kind: workspace.GoldenBrowser,
 				Image: browserImage, VCPU: 2, Memory: 4 * config.GiB, RequestedBy: "operator"})
+			_, _, repoBuildErr := a.RequestGoldenBuild(ctx, GoldenBuildRequest{Scope: "acme/test", RepositoryID: 7777,
+				Image: wsImage, VCPU: 2, Memory: 4 * config.GiB, RequestedBy: "operator"})
 
-			for what, err := range map[string]error{"a session": sessionErr, "a golden build": buildErr} {
+			// NOTHING REQUIRED, A REFUSAL FOR ROOM NAMES NO REQUIREMENT.
+			if !c.required {
+				_, _, err := a.RequestGoldenBuild(ctx, GoldenBuildRequest{Scope: "acme/test", RepositoryID: 7777,
+					Image: wsImage, VCPU: 64, Memory: 4 * config.GiB, RequestedBy: "operator"})
+				if !errors.Is(err, ErrNoCapacity) || strings.Contains(err.Error(), requirement) {
+					t.Errorf("a build too large with nothing required = %v, want no capacity naming no requirement", err)
+				}
+			}
+
+			for what, got := range map[string]struct {
+				err   error
+				words string
+			}{
+				"a session": {sessionErr, c.session}, "a browser golden's build": {buildErr, c.build},
+				"a repository golden's build": {repoBuildErr, c.build},
+			} {
 				switch {
-				case c.placed && err != nil:
-					t.Errorf("%s on a host saying %q = %v, want it placed", what, c.own, err)
-				case !c.placed && (!errors.Is(err, ErrNoCapacity) || !strings.Contains(err.Error(), "require_own_address")):
-					t.Errorf("%s on a host saying %q = %v, want no capacity naming the requirement", what, c.own, err)
+				case got.words == "" && got.err != nil:
+					t.Errorf("%s on a host saying %q = %v, want it placed", what, c.own, got.err)
+				case got.words != "" && (!errors.Is(got.err, ErrNoCapacity) || !strings.Contains(got.err.Error(), got.words)):
+					t.Errorf("%s on a host saying %q = %v, want no capacity naming %q", what, c.own, got.err, got.words)
 				}
 			}
 		})
+	}
+}
+
+// WHAT `billet status` READS NAMES EVERY HOST THE REQUIREMENT HOLDS (#1511): one that runs
+// sessions alone and one that builds goldens alone, each by its own word, and not a host that
+// runs none of them.
+func TestTheStatusReaderNamesEveryHostTheRequirementHolds(t *testing.T) {
+	t.Parallel()
+
+	a := newBareAllocator(t, Limits{MaxVCPU: 64, MaxMemory: 128 * config.GiB},
+		[]config.Tier{tier("small", 2, 4*config.GiB)})
+
+	for name, set := range map[string]func(*NodeRegistration){
+		"sessions": func(r *NodeRegistration) { r.RunsBrowsers, r.OwnAddress = true, OwnAddressYes },
+		"builds": func(r *NodeRegistration) {
+			r.BuildsGoldens, r.GoldenStore, r.OwnAddress = true, wsStore, OwnAddressCouldNotTell
+		},
+		"jobs": func(r *NodeRegistration) { r.OwnAddress = OwnAddressYes },
+	} {
+		reg := testRegistration(name, config.ProviderFirecracker)
+		reg.VCPU, reg.Memory = 8, 16*config.GiB
+		reg.WireMax, reg.WireVersion = OwnAddressWireVersion, OwnAddressWireVersion
+		set(&reg)
+
+		if _, err := a.RegisterNode(t.Context(), reg); err != nil {
+			t.Fatalf("RegisterNode %s: %v", name, err)
+		}
+	}
+
+	hosts, err := a.WorkspaceHostOwnAddresses(t.Context())
+	if err != nil || len(hosts) != 2 || hosts["sessions"] != OwnAddressYes || hosts["builds"] != OwnAddressCouldNotTell {
+		t.Errorf("the hosts status reads are %v, %v; want sessions saying yes and builds could not tell", hosts, err)
 	}
 }

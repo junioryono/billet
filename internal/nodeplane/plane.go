@@ -171,8 +171,8 @@ type Plane struct {
 	sshAttach *nodeapi.SSHAttachSpec
 	// homes is the deployment's credential homes backend (WithHomes), "" for none.
 	homes string
-	// requireOwnAddress holds a workspace's start to a process that said it refuses its own
-	// public address (WithOwnAddressRequired, #1437).
+	// requireOwnAddress holds a workspace's start, a browser session's and a golden build's to a
+	// process that said it refuses its own public address (WithOwnAddressRequired, #1437, #1511).
 	requireOwnAddress bool
 	// browserSites are the sites a browser session's start is delivered at (WithBrowserSites),
 	// nil for every site.
@@ -305,7 +305,8 @@ type node struct {
 	site string
 	// ownAddress is what its newest registration said of refusing its own public address
 	// (#1437), as negotiatedWorkspaces reads it: under the deployment's requirement a
-	// workspace's start goes only to a process that said yes.
+	// workspace's start, a browser session's and a golden build's go only to a process that
+	// said yes (#1511).
 	ownAddress string
 	// homes are the homes backends this registration listed, none below VersionHomes:
 	// a home and its credential go only to a process that said it attaches its backend.
@@ -1046,9 +1047,10 @@ func WithHomes(backend string) Option {
 	return func(p *Plane) { p.homes = backend }
 }
 
-// WithOwnAddressRequired delivers a workspace's start, a fork's or a resume's, only to a process
-// whose registration said it refuses its own public address
-// (server.workspaces.network.egress.require_own_address, #1437), as placement chose its host:
+// WithOwnAddressRequired delivers a workspace's start, a fork's or a resume's, a browser
+// session's and a golden build's (#1511), only to a process whose registration said it refuses
+// its own public address (server.workspaces.network.egress.require_own_address, #1437), as
+// placement chose its host:
 // a process that replaced the one placement read, and says less, is answered not attempted.
 func WithOwnAddressRequired(require bool) Option {
 	return func(p *Plane) { p.requireOwnAddress = require }
