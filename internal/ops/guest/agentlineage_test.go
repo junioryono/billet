@@ -509,10 +509,10 @@ func TestABeginLatchesTheFinishOfTheAttemptItReplaces(t *testing.T) {
 	}
 }
 
-// A SCHEDULED RUN'S ATTEMPT IS RECORDED ONLY ONCE ITS LINEAGE IS (#1464), which keeps whether its
-// prompt was asked; a person's begins whatever its lineage. Not parallel: it names who the begin
-// takes for root.
-func TestAScheduledRunsAttemptIsRecordedOnlyWithItsLineage(t *testing.T) {
+// A SCHEDULED RUN'S LINEAGE THAT CANNOT BE WRITTEN COSTS IT ITS PROMPT, NEVER ITS AGENT (#1464): the
+// attempt begins, and the next begin reads the lineage it does not find as one that may say its
+// prompt was asked. Not parallel: it names who the begin takes for root.
+func TestAScheduledRunsLineageThatCannotBeWrittenIsTakenAsAsked(t *testing.T) {
 	kept := latchRoots
 	latchRoots = func(os.FileInfo) bool { return true }
 
@@ -530,14 +530,18 @@ func TestAScheduledRunsAttemptIsRecordedOnlyWithItsLineage(t *testing.T) {
 		cfg := agentStartConfig{state: sc.state, attempt: sc.attempt, conversation: conversation, task: task,
 			prompt: task, finished: filepath.Join(filepath.Dir(sc.state), "agent-finished"), lineage: lineage}
 
-		_, _, err := beginAttemptAs(t.Context(), cfg, io.Discard)
-
-		if begun := err == nil; begun != (task == "") {
-			t.Errorf("task %q: an attempt whose lineage could not be written began %t (%v)", task, begun, err)
+		if _, _, err := beginAttemptAs(t.Context(), cfg, io.Discard); err != nil {
+			t.Fatalf("task %q: an attempt whose lineage could not be written began nothing: %v", task, err)
 		}
 
-		if _, rerr := readAttempt(sc.attempt, latchRoots); task != "" && !errors.Is(rerr, os.ErrNotExist) {
-			t.Errorf("a scheduled run's attempt was recorded without its lineage (%v)", rerr)
+		// ITS NEXT BEGIN, its agent never recorded, may not take its prompt as never asked.
+		got, _, err := beginAttemptAs(t.Context(), cfg, io.Discard)
+		if err != nil {
+			t.Fatalf("task %q: %v", task, err)
+		}
+
+		if asked := task != ""; got.promptAsked != asked || got.prompt != "" {
+			t.Errorf("task %q: the next begin was asked %+v, want its prompt taken as asked %t", task, got, asked)
 		}
 	}
 }
@@ -702,11 +706,17 @@ func TestAScheduledRunsAttemptIsJudgedAgainAsItBegins(t *testing.T) {
 
 	// A FIRST BEGIN, NO ATTEMPT BEFORE IT, IS ASKED ITS PROMPT.
 	first := served(t)
-	if got, _, err := beginAttemptAs(t.Context(), agentStartConfig{state: first.state, attempt: first.attempt,
-		conversation: conversation, task: task, prompt: task,
-		finished: filepath.Join(filepath.Dir(first.state), "agent-finished")}, io.Discard); err != nil ||
-		got.prompt != task || got.finishedRun {
+	firstLineage := filepath.Join(filepath.Dir(first.state), "agent-lineage")
+
+	got, began, err := beginAttemptAs(t.Context(), agentStartConfig{state: first.state, attempt: first.attempt,
+		conversation: conversation, task: task, prompt: task, lineage: firstLineage,
+		finished: filepath.Join(filepath.Dir(first.state), "agent-finished")}, io.Discard)
+	if err != nil || got.prompt != task || got.finishedRun || got.promptAsked {
 		t.Errorf("a first begin was asked %+v (%v), want its prompt", got, err)
+	}
+
+	if l, ok := lineageOf(firstLineage, began.id, latchRoots); !ok || !l.Prompt || l.PromptAsked {
+		t.Errorf("a first begin's lineage is %+v (%t), want its prompt asked by it alone", l, ok)
 	}
 
 	// AN ATTEMPT THAT CANNOT BE READ BEGINS NOTHING: its record may say the run finished. A file that is

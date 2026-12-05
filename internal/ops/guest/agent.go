@@ -987,18 +987,14 @@ func beginAttemptAs(ctx context.Context, c agentStartConfig, warn io.Writer) (ag
 	// WHAT BEGAN THE ATTEMPT IS NAMED BEFORE IT IS RECORDED (#1462): an owner's start, by its
 	// request, so the supervisor never sees its attempt without knowing it began a new lineage and
 	// its start knows the attempt its own; and whether it begins its conversation with a scheduled
-	// run's prompt, the one attempt that may have been asked it. A name that cannot be written costs
-	// the agent nothing but those: its supervisor counts on, its owner's start is told nothing, and
-	// no later start takes its prompt as never asked.
-	// A SCHEDULED RUN'S ATTEMPT IS RECORDED ONLY ONCE ITS LINEAGE IS (#1464): whether its prompt was
-	// asked is kept there, and the next begin reads a lineage it cannot find as one that may say so.
+	// run's prompt, the one attempt that may have been asked it, and whether an agent before it was
+	// asked it (#1464). A name that cannot be written costs the agent nothing but those: its
+	// supervisor counts on, its owner's start is told nothing, no later start takes its prompt as
+	// never asked, and the next begin reads the lineage it does not find as one that may say its
+	// prompt was asked.
 	if c.lineage != "" {
 		if err := writeRootRecord(c.lineage, agentLineage{Attempt: a.id, Owner: c.owner, Request: c.ownerRequest,
 			Prompt: c.prompt != "" && !c.resume, Replaced: c.replaced, PromptAsked: c.promptAsked}); err != nil {
-			if c.task != "" {
-				return c, agentAttempt{}, fmt.Errorf("name what began the scheduled run's agent's attempt: %w", err)
-			}
-
 			_, _ = fmt.Fprintf(warn, "what began the agent's attempt was not named: %v\n", err)
 		}
 	}

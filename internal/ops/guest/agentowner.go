@@ -72,9 +72,9 @@ var lineageMembers = map[string]bool{"attempt": true, "owner": true, "request": 
 	"replaced": true, "prompt_asked": true}
 
 // promptAskedBefore says the lineage at path holds that a scheduled run's prompt was asked of an
-// agent before attempt, or may: a scheduled run's attempt is recorded only once its lineage is
-// written, so one that is not there, cannot be read or names another attempt may say so. None
-// where no attempt is recorded before, or no lineage is kept.
+// agent before attempt, or may: a lineage whose write failed is not there or names another
+// attempt, so one that is not there, cannot be read or names another attempt may say so. None
+// where no attempt is recorded before (a first begin), or no lineage is kept.
 func promptAskedBefore(path, attempt string, roots func(iofs.FileInfo) bool) bool {
 	if path == "" || attempt == "" {
 		return false
