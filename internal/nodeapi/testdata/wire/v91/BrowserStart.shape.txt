@@ -1,0 +1,20 @@
+BrowserStart.session string
+BrowserStart.identity string
+BrowserStart.learn tag omitempty
+BrowserStart.learn bool
+BrowserStart.open tag omitempty
+BrowserStart.open bool
+BrowserStart.profile tag omitempty
+BrowserStart.profile pointer
+BrowserStart.profile.size int64
+BrowserStart.profile.digest string
+BrowserStart.launch tag omitempty
+BrowserStart.launch string
+BrowserStart.save_within_ms tag omitempty
+BrowserStart.save_within_ms int64
+BrowserStart.probe tag omitempty
+BrowserStart.probe pointer
+BrowserStart.probe.url string
+BrowserStart.probe.signed_in string
+BrowserStart.probe.signed_out string
+BrowserStart.probe.within_ms int64

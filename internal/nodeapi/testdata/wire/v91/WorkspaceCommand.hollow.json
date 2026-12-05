@@ -1,0 +1,93 @@
+{
+  "golden": {
+    "deployment": "",
+    "builder": "",
+    "scope": "",
+    "disk": "",
+    "fingerprint": "",
+    "record": "",
+    "state": "",
+    "memory": ""
+  },
+  "generation_evidence": {
+    "workspace": "",
+    "generation": "",
+    "source": "",
+    "fingerprint": "",
+    "record": "",
+    "state": "",
+    "memory": "",
+    "system_snap": "",
+    "volume_snap": ""
+  },
+  "generation_key": "",
+  "network": {
+    "allow": [],
+    "preview_ports": []
+  },
+  "home": {
+    "backend": "",
+    "owner": {
+      "org": 0,
+      "user": 0
+    },
+    "efs": {
+      "file_system": "",
+      "region": "",
+      "access_point": "",
+      "access_point_arn": "",
+      "mount_targets": [],
+      "uid": 0,
+      "access_key_id": "",
+      "secret_access_key": "",
+      "session_token": "",
+      "expires_at": "0001-01-01T00:00:00Z"
+    },
+    "ceph": {
+      "fsid": "",
+      "monitors": [],
+      "fs": "",
+      "path": "",
+      "entity": "",
+      "key": ""
+    }
+  },
+  "application": {
+    "declaration": "",
+    "commit": "",
+    "digest": "",
+    "repository": "",
+    "repository_id": 0
+  },
+  "clone": {
+    "ref": ""
+  },
+  "browser": {
+    "session": "",
+    "identity": "",
+    "profile": {
+      "size": 0,
+      "digest": ""
+    },
+    "probe": {
+      "url": "",
+      "signed_in": "",
+      "signed_out": "",
+      "within_ms": 0
+    }
+  },
+  "home_probe": {
+    "efs": {
+      "file_system": "",
+      "region": "",
+      "access_point": "",
+      "access_point_arn": "",
+      "mount_targets": [],
+      "uid": 0,
+      "access_key_id": "",
+      "secret_access_key": "",
+      "session_token": "",
+      "expires_at": "0001-01-01T00:00:00Z"
+    }
+  }
+}

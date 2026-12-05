@@ -11,6 +11,7 @@ import (
 
 	"github.com/junioryono/billet/internal/alloc"
 	"github.com/junioryono/billet/internal/config"
+	"github.com/junioryono/billet/internal/guestbrowser"
 	"github.com/junioryono/billet/internal/guestclone"
 	"github.com/junioryono/billet/internal/nodeapi"
 	"github.com/junioryono/billet/internal/workspace"
@@ -75,6 +76,10 @@ type WorkspaceDispatch struct {
 	// takes it, never from when it was queued, so a save that waited behind the node's
 	// other commands is not given its bound twice. Zero is no bound.
 	SaveBy time.Time
+	// ProbeBy is a signed-in probe's bound (CommandBrowserProbe, #1032), held as SaveBy
+	// holds a save: a probe past it is answered undelivered, and one taken is given no
+	// more than the time left to it. Zero is no bound.
+	ProbeBy time.Time
 }
 
 // WorkspaceCommand asks one host a workspace or golden command and waits for its
@@ -163,6 +168,7 @@ func (p *Plane) WorkspaceCommand(
 		expectedIncarnation: fence.Incarnation,
 		expectedProvider:    fence.Provider,
 		saveBy:              fence.SaveBy,
+		probeBy:             fence.ProbeBy,
 	}
 
 	// AND ONLY TO A PROCESS THAT READS IT: an older one would start the workspace
@@ -293,6 +299,12 @@ func (p *Plane) WorkspaceCommand(
 		pend.minWire = max(pend.minWire, nodeapi.VersionBrowserContexts)
 	}
 
+	// A PROBE ONLY TO A PROCESS THAT RUNS ONE (VersionBrowserProbe, #1032): an older one
+	// refuses its kind, and its answer would carry what this plane reads as unknown anyway.
+	if kind == nodeapi.CommandBrowserProbe {
+		pend.minWire = max(pend.minWire, nodeapi.VersionBrowserProbe)
+	}
+
 	// A CLONE, AND THE QUESTION OF WHAT BECAME OF ONE, ONLY TO A PROCESS THAT KNOWS THEM
 	// (VersionWorkspaceClone, #1150): an older one would start the workspace leniently
 	// without its clone, and answer as if it had been asked for none.
@@ -362,6 +374,32 @@ func (p *Plane) WorkspaceCommand(
 // names no session or no identity, or whose network is not every public destination and
 // nothing else (#1469), and a browser start on any other command (#1022).
 func checkBrowserStart(kind nodeapi.CommandKind, body nodeapi.WorkspaceCommand) error {
+	// A PROBE NAMES ITS SESSION AND ITS PROBE, held to the engine's grammar, and nothing a
+	// start or a save says (#1032).
+	if kind == nodeapi.CommandBrowserProbe {
+		switch b := body.Browser; {
+		case b == nil || workspace.CheckID(b.Session) != nil || workspace.CheckID(body.Compute) != nil:
+			return fmt.Errorf("nodeplane: a %s names its session and its compute by their ids", kind)
+		case b.Probe == nil:
+			return fmt.Errorf("nodeplane: a %s names the probe it runs, and this one names none", kind)
+		case b.Identity != "" || b.Learn || b.Open || b.Profile != nil || b.SaveWithin != 0:
+			return fmt.Errorf("nodeplane: a %s names its session, its launch and its probe alone", kind)
+		}
+
+		p := body.Browser.Probe
+
+		if err := guestbrowser.CheckProbe(guestbrowser.Probe{URL: p.URL, SignedIn: p.SignedIn, SignedOut: p.SignedOut,
+			Within: time.Duration(p.Within) * time.Millisecond}); err != nil {
+			return fmt.Errorf("nodeplane: a %s's probe: %w", kind, err)
+		}
+
+		return nil
+	}
+
+	if body.Browser != nil && body.Browser.Probe != nil {
+		return fmt.Errorf("nodeplane: a %s carries a probe, which only a %s does", kind, nodeapi.CommandBrowserProbe)
+	}
+
 	// A SAVE NAMES ITS SESSION AND NOTHING A START SAYS: it stops the browser that runs,
 	// whatever it was started with.
 	if kind == nodeapi.CommandBrowserSave {

@@ -188,6 +188,28 @@ A context is pinned to the identity its first ready version was saved with: ever
 
 Each version is sealed on the control plane under its context's own data key before it is kept, so the store holds ciphertext alone and a node holds no key. A deletion destroys that key in the transaction that deletes the context, so a copy of its objects taken before cannot be opened afterwards; the objects themselves are removed from the store later, by the controller.
 
+### Keeping a context signed in
+
+A site's sign-in ends unless it is used. Where `server.browsers.contexts.keep_alive` is configured ([configuration](../reference/configuration.md)), an application may ask the control plane to use a context on a schedule (#1032, [ADR-054](../reference/decisions/adr-054-context-keep-alive.md)): at each slot it starts a short persisting session of the context, opens a page of the site the application names, and reads whether the page shows the profile signed in or signed out. A proved sign-in is saved as the context's new ready version, refreshing it; anything else saves nothing, so the version the end user signed in to is kept.
+
+| Route | What |
+|---|---|
+| `PUT /api/v1/browser/contexts/<id>/keep-alive` | set it, or replace it: `every_s`, the interval, within the deployment's `min_every` and `max_every`; and `probe`, with `url` (an https page of the site, at most 2048 bytes, with no user information), `signed_in` and `signed_out` (CSS selectors of 1 to 1024 printable characters, different from each other, each of which only one of the two states shows). Its first slot is one interval away, spread across the deployment's window. Setting it again clears a pause; the same interval and probe set again keep their next slot, and a changed page or selector forgets what the old probe found |
+| `GET /api/v1/browser/contexts/<id>/keep-alive` | read it: its `next_run_at`, why it is `paused`, what its newest definite probe found (`sign_in`, `probed_at`), whether a sign-out is still unanswered (`needs_sign_in`) and its `last_run`: the slot, its session, its `answer` and `reason`, or why the slot was skipped |
+| `DELETE /api/v1/browser/contexts/<id>/keep-alive` | stop it, answered with it as it stood; a session already started finishes |
+
+The routes need a key carrying `browser:contexts`; another application's context is one that does not exist, and a deployment that configures no keep-alive answers `501`.
+
+A probe answers one of three things, each only on positive evidence:
+
+- **`signed_in`**: the page showed the `signed_in` selector and not the `signed_out` one, reading after reading for two seconds. The session is saved and released.
+- **`signed_out`**: the page showed the `signed_out` selector and not the other, after any redirect the site made, reading after reading for two seconds, so a page that shows a sign-in link before it finds the account is not read signed out. The session is released without a save, and `context.needs_sign_in` is told once, through [the events](#events-and-webhooks), with the context's id, its `external_id` and `probed_at`: once for each version found signed out. Ask the end user to sign in again through a persisting session's [live view](#a-sessions-live-view); until that session saves a newer version, the keep-alive's slots are skipped (`awaiting_sign_in`) rather than finding the same again.
+- **`unknown`**, with a reason: `neither` or `both` selectors showed within the probe's bound, the page was `not_loaded` or its `navigation_failed`. Nothing is saved, nothing is told, and the next slot comes sooner, ten minutes after the first unknown and doubling to the interval. Two reasons pause the keep-alive until it is set again, since asking again changes neither: `invalid_selector` (the browser refused a selector; correct it) and `not_offered` (the browser golden the context is pinned to runs an engine older than the probe; its operator retires that golden with `billet workspaces goldens retire`, and the context moves to the newest on its next persisting session).
+
+A slot is also skipped, and says why in `last_run.reason`, when the context has no ready version yet (`empty`), when a persisting session holds it (`locked`), when the application's quota refused the session (`quota`), or when no host had room (`no_capacity`); a slot skipped for a quota or for room is tried again after the same back-off as an unknown, and the others at the next interval. A keep-alive's session counts against the application's session quotas like any other.
+
+A keep-alive's session is the control plane's: it is listed with `keep_alive: true` and no `cdp_url`, and CDP, a live view and a release of it are refused `409 keep_alive_session`. It is released when its probe answers, and at its own lifetime whatever happened. The deployment starts no more than `max_per_window` keep-alive sessions within any `window`, across every application. Its session is told to the application as any of its sessions is (`session.started`, `session.ended`, `session.failed`), each naming its `session_id`, which `GET /api/v1/browser/sessions/<id>` says is a keep-alive's.
+
 ## Events and webhooks
 
 An application learns what happened to its sessions and contexts from its events (#1028), without polling each session: pushed to a webhook its operator sets, or read in order from a stream. [ADR-053](../reference/decisions/adr-053-application-events.md) records why they work as they do.
@@ -202,7 +224,7 @@ An application learns what happened to its sessions and contexts from its events
 | `context.save_failed` | a persisting session that ran is released without its save; its context keeps the version it had |
 | `context.deleted` | a context is deleted |
 | `live_view.opened` | a live view's token opens its first view of its session; a viewer reopening with the same token tells nothing more |
-| `context.needs_sign_in` | a context's sign-in has ended ([#1032](https://github.com/billet-dev/billet/issues/1032), which tells it) |
+| `context.needs_sign_in` | a context's keep-alive found it signed out ([Keeping a context signed in](#keeping-a-context-signed-in)); told once a sign-out, with `external_id` and `probed_at` |
 | `webhook.test` | an operator tests the webhook; nothing happened |
 
 Each event is told once, in the transaction that records what it tells, so it is told exactly when that committed. Its body is JSON, the same in a webhook's request and the stream:

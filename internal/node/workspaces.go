@@ -165,8 +165,16 @@ func (r *Runner) WorkspaceCommand(
 
 	// A BROWSER START ONLY ON A BROWSER SESSION'S LAUNCH, and a save naming its session, as
 	// the plane refuses it: any other command carrying one is not what it says.
-	if cmd.Browser != nil && kind != nodeapi.CommandBrowserLaunch && kind != nodeapi.CommandBrowserSave {
+	if cmd.Browser != nil && kind != nodeapi.CommandBrowserLaunch && kind != nodeapi.CommandBrowserSave &&
+		kind != nodeapi.CommandBrowserProbe {
 		res.Error = fmt.Sprintf("the %s carries a browser session's start, which only a browser launch does", kind)
+
+		return res
+	}
+
+	// A PROBE ONLY ON A PROBE (#1032): a start or a save carrying one is not what it says.
+	if cmd.Browser != nil && cmd.Browser.Probe != nil && kind != nodeapi.CommandBrowserProbe {
+		res.Error = fmt.Sprintf("the %s carries a signed-in probe, which only a browser probe does", kind)
 
 		return res
 	}
@@ -212,6 +220,8 @@ func (r *Runner) WorkspaceCommand(
 		err = r.browserLaunch(ctx, cmd, res.Workspace)
 	case nodeapi.CommandBrowserSave:
 		err = r.browserSave(ctx, cmd, res.Workspace)
+	case nodeapi.CommandBrowserProbe:
+		err = r.browserProbe(ctx, cmd, res.Workspace)
 	case nodeapi.CommandWorkspaceDeliver:
 		err = r.workspaceDeliver(ctx, cmd, deliveries, home, res.Workspace)
 	case nodeapi.CommandWorkspaceClone:

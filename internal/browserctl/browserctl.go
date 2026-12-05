@@ -514,6 +514,12 @@ func (c *Controller) Pass(ctx context.Context) error {
 
 	c.startSweep(ctx)
 
+	// KEEP-ALIVES FIRE AFTER THE OPEN SESSIONS ARE HANDED OUT (#1032): a slot's session is
+	// carried from the next pass, on a worker of its own as any context's session is.
+	if err := c.fireKeepAlives(ctx); err != nil && ctx.Err() == nil {
+		c.log.Warn("a browser context keep-alive pass did not finish; the next one carries on", "error", err)
+	}
+
 	return errors.Join(errs...)
 }
 
@@ -695,6 +701,11 @@ func (c *Controller) session(ctx context.Context, s browser.Session, cmp workspa
 		if s.State == browser.StateStarting {
 			return c.answeredAgain(ctx, s, cmp)
 		}
+
+		// A KEEP-ALIVE'S SESSION IS PROBED, THEN RELEASED (#1032), by nobody but billet.
+		if s.KeepAliveRun != "" {
+			return c.keepAliveStep(ctx, s, cmp)
+		}
 	case workspace.PhaseStopping:
 		return c.computes.Stop(ctx, cmp)
 	}
@@ -753,9 +764,9 @@ func (c *Controller) start(ctx context.Context, s browser.Session, cmp workspace
 	// A HOST WHOSE PROCESS COULD NOT TAKE THE START IS ASKED NOTHING FOR IT (launchWire): no golden
 	// fetched and no profile pushed to a node that would never be handed the start, which waits
 	// for its start_timeout (#1469). A host not reached now is the start's own to find out.
-	if target, ok := c.wire.WorkspaceTargetOf(cmp.Node); ok && target.Wire < launchWire {
+	if target, ok := c.wire.WorkspaceTargetOf(cmp.Node); ok && target.Wire < launchWireOf(s) {
 		return fmt.Errorf("session %s's host %s runs node wire %d, and its start needs %d", s.ID, cmp.Node,
-			target.Wire, launchWire)
+			target.Wire, launchWireOf(s))
 	}
 
 	g, err := c.alloc.Golden(ctx, s.GoldenID)
@@ -779,7 +790,7 @@ func (c *Controller) start(ctx context.Context, s browser.Session, cmp workspace
 	}
 
 	res, started, err := c.computes.StartAt(ctx, cmp, nodeapi.CommandBrowserLaunch, c.launchBody(s, g, profile),
-		launchWire)
+		launchWireOf(s))
 	if err != nil || !started {
 		return err
 	}
@@ -810,9 +821,9 @@ func (c *Controller) launchBody(s browser.Session, g workspace.Golden, profile *
 func (c *Controller) answeredAgain(ctx context.Context, s browser.Session, cmp workspace.Compute) error {
 	// ASKED OF A PROCESS THAT COULD TAKE IT ALONE, as a start is: no profile pushed to one that
 	// would never be handed it (#1469).
-	if target, ok := c.wire.WorkspaceTargetOf(cmp.Node); ok && target.Wire < launchWire {
+	if target, ok := c.wire.WorkspaceTargetOf(cmp.Node); ok && target.Wire < launchWireOf(s) {
 		return fmt.Errorf("session %s's host %s runs node wire %d, and its start needs %d", s.ID, cmp.Node,
-			target.Wire, launchWire)
+			target.Wire, launchWireOf(s))
 	}
 
 	g, err := c.alloc.Golden(ctx, s.GoldenID)
@@ -833,7 +844,7 @@ func (c *Controller) answeredAgain(ctx context.Context, s browser.Session, cmp w
 	// answers a start it took with its first answer, and one a replaced process took by
 	// what its engine runs (#1022).
 	res, _, err := c.computes.Ask(ctx, cmp.Node, nodeapi.CommandBrowserLaunch, body,
-		nodeplane.WorkspaceDispatch{Provider: cmp.Provider, MinWire: launchWire})
+		nodeplane.WorkspaceDispatch{Provider: cmp.Provider, MinWire: launchWireOf(s)})
 	if err != nil || !res.OK {
 		return workspacectl.ResultErr(res, err)
 	}

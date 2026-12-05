@@ -5,16 +5,16 @@
 INSERT INTO browser_sessions
    (id, application_id, key_id, context_id, interactive, golden_id, state, epoch, compute_id,
     asked, learn, idle_timeout_s, deadline, start_by, last_activity_at, created_at, persist,
-    from_version)
+    from_version, keep_alive_run)
 VALUES (@id, @application_id, @key_id, @context_id, @interactive, @golden_id, @state, 0,
         @compute_id, @asked, @learn, @idle_timeout_s, @deadline, @start_by, @last_activity_at,
-        @created_at, @persist, @from_version);
+        @created_at, @persist, @from_version, @keep_alive_run);
 
 -- name: ReadBrowserSession :one
 SELECT id, application_id, key_id, context_id, interactive, golden_id, state, epoch, compute_id,
        asked, learn, identity, launch, product, idle_timeout_s, deadline, start_by,
        last_activity_at, request, release_reason, requested_by, requested_at, restore_ms,
-       start_ms, created_at, started_at, ended_at, detail, persist, from_version
+       start_ms, created_at, started_at, ended_at, detail, persist, from_version, keep_alive_run
   FROM browser_sessions WHERE id = @id;
 
 -- name: ReadBrowserSessionOfCompute :one
@@ -22,7 +22,7 @@ SELECT id, application_id, key_id, context_id, interactive, golden_id, state, ep
 SELECT id, application_id, key_id, context_id, interactive, golden_id, state, epoch, compute_id,
        asked, learn, identity, launch, product, idle_timeout_s, deadline, start_by,
        last_activity_at, request, release_reason, requested_by, requested_at, restore_ms,
-       start_ms, created_at, started_at, ended_at, detail, persist, from_version
+       start_ms, created_at, started_at, ended_at, detail, persist, from_version, keep_alive_run
   FROM browser_sessions WHERE compute_id = @compute_id;
 
 -- name: ListOpenBrowserSessions :many
@@ -30,7 +30,7 @@ SELECT id, application_id, key_id, context_id, interactive, golden_id, state, ep
 SELECT id, application_id, key_id, context_id, interactive, golden_id, state, epoch, compute_id,
        asked, learn, identity, launch, product, idle_timeout_s, deadline, start_by,
        last_activity_at, request, release_reason, requested_by, requested_at, restore_ms,
-       start_ms, created_at, started_at, ended_at, detail, persist, from_version
+       start_ms, created_at, started_at, ended_at, detail, persist, from_version, keep_alive_run
   FROM browser_sessions
  WHERE state NOT IN ('released', 'failed')
  ORDER BY created_at, id;
@@ -40,7 +40,7 @@ SELECT id, application_id, key_id, context_id, interactive, golden_id, state, ep
 SELECT id, application_id, key_id, context_id, interactive, golden_id, state, epoch, compute_id,
        asked, learn, identity, launch, product, idle_timeout_s, deadline, start_by,
        last_activity_at, request, release_reason, requested_by, requested_at, restore_ms,
-       start_ms, created_at, started_at, ended_at, detail, persist, from_version
+       start_ms, created_at, started_at, ended_at, detail, persist, from_version, keep_alive_run
   FROM browser_sessions
  WHERE (CAST(@include_ended AS BIGINT) = 1 OR state NOT IN ('released', 'failed'))
  ORDER BY created_at DESC, id
@@ -51,7 +51,7 @@ SELECT id, application_id, key_id, context_id, interactive, golden_id, state, ep
 SELECT id, application_id, key_id, context_id, interactive, golden_id, state, epoch, compute_id,
        asked, learn, identity, launch, product, idle_timeout_s, deadline, start_by,
        last_activity_at, request, release_reason, requested_by, requested_at, restore_ms,
-       start_ms, created_at, started_at, ended_at, detail, persist, from_version
+       start_ms, created_at, started_at, ended_at, detail, persist, from_version, keep_alive_run
   FROM browser_sessions
  WHERE application_id = @application_id
    AND (CAST(@include_ended AS BIGINT) = 1 OR state NOT IN ('released', 'failed'))

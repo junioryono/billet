@@ -128,8 +128,9 @@ type BrowserSessionResponse struct {
 	// ReleaseReason is why its release was asked: explicit, idle_timeout,
 	// absolute_timeout, application_removed, failed_start, operator, context_deleted (its
 	// context was deleted before its start restored it), context_unavailable (its context's
-	// version is kept where this control plane cannot read it) or site_not_offered (its start
-	// was not yet recorded when its site left server.browsers.sites).
+	// version is kept where this control plane cannot read it), site_not_offered (its start
+	// was not yet recorded when its site left server.browsers.sites) or keep_alive (a
+	// keep-alive's session whose probe answered, or could not).
 	ReleaseReason string `json:"release_reason,omitempty"`
 	// ContextID is the context it starts from, Persist whether it saves to it at its
 	// release, and FromVersion the context's version it starts from, chosen when it was
@@ -149,6 +150,9 @@ type BrowserSessionResponse struct {
 	// webgl_renderer, fonts): the guest's word, as its engine read it.
 	Identity    map[string]any `json:"identity,omitempty"`
 	GuestReport map[string]any `json:"guest_report,omitempty"`
+	// KeepAlive is a session the control plane started to keep its context signed in
+	// (#1032): billet's own, with no CDP endpoint, no live view and no release but its own.
+	KeepAlive bool `json:"keep_alive,omitempty"`
 	// RestoreMillis and StartMillis are its start's measured times.
 	RestoreMillis int64 `json:"restore_ms,omitempty"`
 	StartMillis   int64 `json:"start_ms,omitempty"`
@@ -179,7 +183,8 @@ func browserRoutes() []Route {
 		{Method: http.MethodPost, Pattern: "/api/v1/browser/sessions/{id}/release",
 			OperationID: "releaseBrowserSession",
 			Summary:     "Record a request to release one of the application's browser sessions; its browser is destroyed",
-			Response:    BrowserSessionResponse{}, PathParameter: "id", Status: http.StatusAccepted, Refusals: refusals,
+			Response:    BrowserSessionResponse{}, PathParameter: "id", Status: http.StatusAccepted,
+			Refusals:       []int{http.StatusNotFound, http.StatusConflict, http.StatusNotImplemented},
 			ApplicationKey: true},
 	}, liveViewRoutes()...)
 }
@@ -371,6 +376,13 @@ func (a *API) releaseBrowserSession(w http.ResponseWriter, r *http.Request, g *w
 		return
 	}
 
+	// A KEEP-ALIVE'S SESSION IS BILLET'S (#1032), released when its probe has answered.
+	if current.Session.KeepAliveRun != "" {
+		a.writeRefusal(w, RefuseKeepAliveSession)
+
+		return
+	}
+
 	// A PERSISTING SESSION'S RELEASE SAVES ITS PROFILE INTO ITS CONTEXT, when its key says:
 	// a write of the context's sign-in, which a key without browser:contexts makes none of.
 	// One that never started, or has ended, saves nothing, and any of its keys releases it.
@@ -441,9 +453,9 @@ func (a *API) browserResponse(v BrowserSessionView) BrowserSessionResponse {
 		ExpiresAt: timeStamp(s.Deadline), IdleTimeoutSeconds: int64(s.IdleTimeout / time.Second),
 		ReleaseReason: string(s.Reason), Product: s.Product, Identity: v.Identity, GuestReport: v.GuestReport,
 		ContextID: s.ContextID, Persist: s.Persist, FromVersion: s.FromVersion, SaveLost: s.SaveLost(),
-		RestoreMillis: s.RestoreMillis, StartMillis: s.StartMillis}
+		RestoreMillis: s.RestoreMillis, StartMillis: s.StartMillis, KeepAlive: s.KeepAliveRun != ""}
 
-	if s.State == browser.StateRunning && a.cdpOrigin != "" {
+	if s.State == browser.StateRunning && a.cdpOrigin != "" && s.KeepAliveRun == "" {
 		out.CDPURL = a.cdpOrigin + "/api/v1/browser/sessions/" + s.ID + "/cdp"
 	}
 

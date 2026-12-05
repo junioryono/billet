@@ -311,6 +311,30 @@ func startSite(t *testing.T) *site {
 	mux.HandleFunc("/state", func(w http.ResponseWriter, _ *http.Request) {
 		writeBody(w, "<!doctype html><title>state</title>")
 	})
+	// A SITE'S ACCOUNT PAGE AS A KEEP-ALIVE'S PROBE MEETS IT (#1032): the account to a
+	// signed-in profile, and a redirect to the sign-in form otherwise.
+	mux.HandleFunc("/probe/account", func(w http.ResponseWriter, r *http.Request) {
+		persist, err1 := r.Cookie("persist")
+		session, err2 := r.Cookie("session")
+
+		if err1 != nil || err2 != nil || persist.Value != "ok" || session.Value != "ok" {
+			http.Redirect(w, r, "/login", http.StatusFound)
+
+			return
+		}
+
+		writeBody(w, "<!doctype html><body><div id=account>Alice's account</div></body>")
+	})
+	mux.HandleFunc("/probe/both", func(w http.ResponseWriter, _ *http.Request) {
+		writeBody(w, `<!doctype html><body><div id=account></div><form action="/login"></form></body>`)
+	})
+	mux.HandleFunc("/probe/neither", func(w http.ResponseWriter, _ *http.Request) {
+		writeBody(w, "<!doctype html><body>maintenance</body>")
+	})
+	mux.HandleFunc("/probe/late", func(w http.ResponseWriter, _ *http.Request) {
+		writeBody(w, `<!doctype html><body><script>setTimeout(() => {
+  const d = document.createElement('div'); d.id = 'account'; document.body.append(d); }, 1500)</script></body>`)
+	})
 
 	l, err := (&net.ListenConfig{}).Listen(t.Context(), "tcp", siteAddr)
 	if err != nil {
@@ -1309,5 +1333,77 @@ func TestRealChromeLearnsTheGuestsFields(t *testing.T) {
 
 	if _, err := Stop(t.Context(), answering(t, r.Engine), pinned.Launch, false, nil); err != nil {
 		t.Fatalf("Stop: %v", err)
+	}
+}
+
+// THE ENGINE'S PROBE ASKS A REAL PAGE WHETHER ITS PROFILE IS SIGNED IN (#1032): signed out
+// through a site's redirect to its sign-in form, signed in once the profile is, signed in
+// when the page shows its account only after it loads, and unknown, with its reason, for a
+// page that shows both, neither, a selector the browser refuses, and a page that never
+// loads. Nothing of the page is in the engine's log.
+func TestRealChromeProbesASignIn(t *testing.T) {
+	r := newRealEngine(t)
+	startSite(t)
+
+	started, err := r.Start(t.Context(), r.learned(t, desktopIdentity()), false, nil)
+	if err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+
+	probe := func(path, signedIn string, within time.Duration) ProbeAnswer {
+		t.Helper()
+
+		at := time.Now()
+
+		answer, err := r.Probe(t.Context(), started.Launch, Probe{URL: "http://" + siteAddr + path,
+			SignedIn: signedIn, SignedOut: `form[action="/login"]`, Within: within})
+		if err != nil {
+			t.Fatalf("Probe(%s): %v", path, err)
+		}
+
+		t.Logf("the probe of %s answered %s %s in %s", path, answer.Result, answer.Reason,
+			time.Since(at).Round(time.Millisecond))
+
+		return answer
+	}
+
+	for _, tc := range []struct {
+		path, signedIn string
+		within         time.Duration
+		want           ProbeAnswer
+	}{
+		{"/probe/account", "#account", 10 * time.Second, ProbeAnswer{Result: ProbeSignedOut}},
+		{"/probe/both", "#account", 10 * time.Second, ProbeAnswer{Result: ProbeUnknown, Reason: ProbeBoth}},
+		{"/probe/neither", "#account", 10 * time.Second, ProbeAnswer{Result: ProbeUnknown, Reason: ProbeNeither}},
+		{"/probe/account", "div[", 10 * time.Second, ProbeAnswer{Result: ProbeUnknown,
+			Reason: ProbeInvalidSelector}},
+	} {
+		if got := probe(tc.path, tc.signedIn, tc.within); got != tc.want {
+			t.Errorf("the probe of %s with %q answered %+v, want %+v", tc.path, tc.signedIn, got, tc.want)
+		}
+	}
+
+	r.signIn(t)
+
+	for _, path := range []string{"/probe/account", "/probe/late"} {
+		if got := probe(path, "#account", 10*time.Second); got != (ProbeAnswer{Result: ProbeSignedIn}) {
+			t.Errorf("the probe of %s once signed in answered %+v", path, got)
+		}
+	}
+
+	// A PAGE THAT NEVER LOADS: a port nothing listens on.
+	answer, err := r.Probe(t.Context(), started.Launch, Probe{URL: "http://127.0.0.1:9/", SignedIn: "#account",
+		SignedOut: "form", Within: 10 * time.Second})
+	if err != nil || answer.Result != ProbeUnknown ||
+		(answer.Reason != ProbeNavigationFailed && answer.Reason != ProbeNotLoaded) {
+		t.Errorf("the probe of a page that never loads answered %+v, %v", answer, err)
+	}
+
+	r.logMu.Lock()
+	logged := r.log.String()
+	r.logMu.Unlock()
+
+	if strings.Contains(logged, "Alice's account") || strings.Contains(logged, "#account") {
+		t.Errorf("the engine's log quotes the page or the probe:\n%s", logged)
 	}
 }

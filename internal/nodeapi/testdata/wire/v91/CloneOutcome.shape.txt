@@ -1,0 +1,9 @@
+CloneOutcome.state string
+CloneOutcome.reason tag omitempty
+CloneOutcome.reason string
+CloneOutcome.commit tag omitempty
+CloneOutcome.commit string
+CloneOutcome.golden_predates tag omitempty
+CloneOutcome.golden_predates bool
+CloneOutcome.not_asked tag omitempty
+CloneOutcome.not_asked bool

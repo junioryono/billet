@@ -148,6 +148,8 @@ func mintRefusal(err error) error {
 		return api.ErrLiveViewsHeld
 	case errors.Is(err, alloc.ErrBrowserLiveViewOfContext):
 		return api.ErrLiveViewOfContext
+	case errors.Is(err, alloc.ErrBrowserKeepAliveSession):
+		return api.ErrKeepAliveSession
 	case errors.Is(err, alloc.ErrApplicationNotFound), errors.Is(err, alloc.ErrApplicationRemoved):
 		return api.ErrNoApplication
 	case errors.Is(err, alloc.ErrBrowserRefused):
@@ -558,6 +560,9 @@ func (e *edgeBrowserCDP) openStream(ctx context.Context, applicationID, id strin
 	case s.ApplicationID != applicationID:
 		// ANOTHER APPLICATION'S IS ONE THAT DOES NOT EXIST.
 		return nil, refuseCDPNotFound
+	case s.KeepAliveRun != "":
+		// A KEEP-ALIVE'S SESSION IS BILLET'S (#1032): no stream of it is anyone's.
+		return nil, api.RefuseKeepAliveSession
 	case s.ContextID != "" && !contexts:
 		// A SESSION OF A CONTEXT HOLDS ITS SIGN-IN, which CDP reads and writes whole.
 		return nil, refuseCDPOfContext

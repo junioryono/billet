@@ -179,6 +179,26 @@ type fakeEngine struct {
 	// sent to as a stop reaches it.
 	stopHold    chan struct{}
 	stopEntered chan struct{}
+	// probes are the probes asked and of which launches; probed is what a probe answers,
+	// and probeErr its refusal.
+	probes   []guestbrowser.Probe
+	probedOf []string
+	probed   guestbrowser.ProbeAnswer
+	probeErr error
+}
+
+func (e *fakeEngine) Probe(_ context.Context, launch string, p guestbrowser.Probe) (guestbrowser.ProbeAnswer, error) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+
+	e.probes = append(e.probes, p)
+	e.probedOf = append(e.probedOf, launch)
+
+	if e.probeErr != nil {
+		return guestbrowser.ProbeAnswer{}, e.probeErr
+	}
+
+	return e.probed, nil
 }
 
 func (e *fakeEngine) Start(_ context.Context, id guestbrowser.Identity, learn bool, pack io.Reader) (

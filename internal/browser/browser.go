@@ -86,6 +86,9 @@ const (
 	// ReleaseSiteNotOffered is a session not yet recorded running, at a site
 	// server.browsers.sites no longer names.
 	ReleaseSiteNotOffered ReleaseReason = "site_not_offered"
+	// ReleaseKeepAlive is a keep-alive session whose probe has answered, or could not
+	// (#1032): its run is over, and it saves only on a proved sign-in.
+	ReleaseKeepAlive ReleaseReason = "keep_alive"
 )
 
 // Valid reports whether r is one of the closed vocabulary.
@@ -93,7 +96,7 @@ func (r ReleaseReason) Valid() bool {
 	switch r {
 	case ReleaseExplicit, ReleaseIdleTimeout, ReleaseAbsoluteTimeout, ReleaseApplicationRemoved,
 		ReleaseFailedStart, ReleaseOperator, ReleaseContextDeleted, ReleaseContextUnavailable,
-		ReleaseSiteNotOffered:
+		ReleaseSiteNotOffered, ReleaseKeepAlive:
 		return true
 	default:
 		return false
@@ -113,11 +116,15 @@ type Session struct {
 	// empty for a context with none.
 	Persist     bool
 	FromVersion string
-	Interactive bool
-	GoldenID    string
-	State       State
-	Epoch       int64
-	ComputeID   string
+	// KeepAliveRun is the keep-alive run a session was started for (#1032): billet's own,
+	// which its application may read and not drive, and which saves only on a proved
+	// sign-in. Empty for an application's session.
+	KeepAliveRun string
+	Interactive  bool
+	GoldenID     string
+	State        State
+	Epoch        int64
+	ComputeID    string
 	// Asked is the identity its start sends its engine, as one JSON object, and Learn
 	// whether the engine learns the guest's own fields: written once, and sent byte for
 	// byte by every start of it.

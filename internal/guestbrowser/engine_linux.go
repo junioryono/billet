@@ -1395,6 +1395,32 @@ func (e *Engine) verify(ctx context.Context, b *browser, v version) (Identity, s
 	return want, "", nil
 }
 
+// Probe opens p's URL in a page of launch's running browser and answers whether its
+// profile is signed in (#1032). It holds the engine's operation for its length, so a stop
+// asked meanwhile is answered busy and asked again, and never ends the browser under it.
+func (e *Engine) Probe(ctx context.Context, launch string, p Probe) (ProbeAnswer, error) {
+	if !e.op.TryLock() {
+		return ProbeAnswer{}, ErrBusy
+	}
+	defer e.op.Unlock()
+
+	e.mu.Lock()
+	b, stopping := e.cur, e.stopping
+	e.mu.Unlock()
+
+	if b == nil || b.launch != launch || stopping {
+		return ProbeAnswer{}, ErrNotRunning
+	}
+
+	select {
+	case <-b.exited:
+		return ProbeAnswer{}, ErrNotRunning
+	default:
+	}
+
+	return runProbe(ctx, b.cdp, b.sessionFor, p), nil
+}
+
 // Stop ends launch's browser and, if save, packs its profile.
 func (e *Engine) Stop(ctx context.Context, launch string, save bool) (*Saved, error) {
 	if !e.op.TryLock() {

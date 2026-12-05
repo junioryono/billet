@@ -20,6 +20,7 @@ import (
 
 	"github.com/junioryono/billet/internal/alloc"
 	"github.com/junioryono/billet/internal/config"
+	"github.com/junioryono/billet/internal/guestbrowser"
 	"github.com/junioryono/billet/internal/nodeapi"
 	"github.com/junioryono/billet/internal/workspace"
 )
@@ -448,6 +449,9 @@ type pending struct {
 	// saveBy is a save's bound, which its delivery is held to and its SaveWithin is set from
 	// (WorkspaceDispatch.SaveBy). Zero is none.
 	saveBy time.Time
+	// probeBy is a probe's bound, which its delivery is held to and its probe's bound is cut
+	// to (WorkspaceDispatch.ProbeBy). Zero is none.
+	probeBy time.Time
 	// minWire is the oldest wire the taking process may speak, checked again
 	// at delivery: a process that re-registered under the same name after
 	// dispatch on an older wire must not take a command it cannot honour.
@@ -3086,6 +3090,31 @@ func (p *Plane) takeLocked(n *node, incarnation string, holding []string) (nodea
 
 			browser := *pend.cmd.Workspace.Browser
 			browser.SaveWithin = max(left.Milliseconds(), 1)
+
+			ws := *pend.cmd.Workspace
+			ws.Browser = &browser
+			pend.cmd.Workspace = &ws
+		}
+
+		// A PROBE IS GIVEN NO MORE THAN THE TIME LEFT TO ITS BOUND AS IT IS TAKEN, and one with
+		// less than the shortest probe left is not taken at all: its keep-alive has moved on.
+		if !pend.probeBy.IsZero() {
+			left := pend.probeBy.Sub(p.now())
+			if left < guestbrowser.MinProbeWithin || pend.cmd.Workspace == nil || pend.cmd.Workspace.Browser == nil ||
+				pend.cmd.Workspace.Browser.Probe == nil {
+				p.answerLocked(pend, nodeapi.CommandResult{
+					ID:    pend.cmd.ID,
+					Error: "the probe's bound passed before a node process took it; it was not delivered",
+				})
+
+				continue
+			}
+
+			probe := *pend.cmd.Workspace.Browser.Probe
+			probe.Within = min(probe.Within, left.Milliseconds())
+
+			browser := *pend.cmd.Workspace.Browser
+			browser.Probe = &probe
 
 			ws := *pend.cmd.Workspace
 			ws.Browser = &browser
