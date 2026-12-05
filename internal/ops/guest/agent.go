@@ -120,6 +120,9 @@ type agentStartConfig struct {
 	// start leaves the prompt, root's, for the agent's own command to read; billet is this
 	// binary, which reads it.
 	prompt, permissionMode, promptFile, billet string
+	// scheduled is a start whose request is a scheduled run's (#1321), taken from the request
+	// before a restart drops its prompt: nobody is at its terminal (unattended).
+	scheduled bool
 }
 
 // defaultAgentPrompt is where a start leaves its scheduled run's prompt, root's, for the
@@ -399,10 +402,17 @@ func readAgentRequest(path string, c *agentStartConfig) error {
 		return err
 	}
 
-	c.checkout, c.name, c.conversation, c.resume, c.home = req.Checkout, req.Name, req.Conversation, req.Resume, req.Home
-	c.prompt, c.permissionMode = req.Prompt, req.PermissionMode
+	takeRequest(c, req)
 
 	return nil
+}
+
+// takeRequest puts req's start in c, and whether req is a scheduled run's, which a restart that
+// drops its prompt keeps.
+func takeRequest(c *agentStartConfig, req agentRequest) {
+	c.checkout, c.name, c.conversation, c.resume, c.home = req.Checkout, req.Name, req.Conversation, req.Resume, req.Home
+	c.prompt, c.permissionMode = req.Prompt, req.PermissionMode
+	c.scheduled = req.Prompt != "" || req.PermissionMode != ""
 }
 
 // readRequestFile is the request at path, refusing a file roots does not judge root's alone,
@@ -674,20 +684,6 @@ func startAdmitted(ctx context.Context, env cli.Env, c agentStartConfig, ticket 
 		return err
 	}
 
-	// THE CHECKOUT'S FOLDER TRUST (#1520), recorded in the owner's home as the account before
-	// every start with a home, so the agent never asks its owner to trust the checkout billet
-	// chose. A scheduled run's start that could not record it starts no agent, which would wait
-	// at the dialog for nobody; any other start says why and goes on, its owner there to answer.
-	if c.home {
-		if err := trustAsAccount(ctx, c, account); err != nil {
-			if c.unattended() {
-				return err
-			}
-
-			_, _ = fmt.Fprintf(env.Stderr, "%v; the agent may ask its owner to trust the checkout\n", err)
-		}
-	}
-
 	// A PID OF ITS OWN: Claude Code names a live session's files in the shared home by its
 	// pid, and forks of one golden would otherwise start their agents at the same one and
 	// share those files. Bounded on its own, and a failure is said and the agent still
@@ -721,6 +717,13 @@ func startAdmitted(ctx context.Context, env cli.Env, c agentStartConfig, ticket 
 	// ended as well as the first: its hooks record only under it, and the state service
 	// answers only a record of the attempt that runs now.
 	if err := startAndWatch(c, func(c agentStartConfig) (string, error) {
+		// THE CHECKOUT'S FOLDER TRUST (#1520), recorded in the owner's home as the account before
+		// every attempt with a home, so the agent never asks its owner to trust the checkout
+		// billet chose; an unattended attempt that could not record it begins nothing.
+		if err := trustBefore(ctx, c, account, env.Stderr, trustAsAccount); err != nil {
+			return "", err
+		}
+
 		attempt, err := beginAttempt(ctx, c, env.Stderr)
 		if err != nil {
 			return "", err

@@ -15,6 +15,7 @@ import (
 	"strings"
 	"syscall"
 	"time"
+	"unicode/utf8"
 
 	"github.com/junioryono/billet/internal/agentauth"
 	"github.com/junioryono/billet/internal/cli"
@@ -35,23 +36,31 @@ import (
 // ITS OWN WRITES ARE COOPERATIVE, NEVER EXCLUSIVE (measured the same day): it takes
 // .claude.json.lock by mkdir, breaks one about 10 s old, tries for about 3 s, then writes
 // whether or not it holds it; it re-reads the file before each write and renames a temp file
-// over it. A trust written here therefore takes the same lock the same way, writes either
-// way, and is read back; and since every workspace of an owner shares the home, a start
-// writes it again whenever it is not there.
+// over it. A trust takes the same lock and NEVER WRITES WITHOUT IT, so two of billet's own
+// starts (two workspaces of one owner starting at once) never lose each other's trust; a
+// Claude Code writing without it in the same instant may still lose one, which the read-back
+// sees only when the loss has already happened, and the next start writes it again.
 
-// trustLockWait and trustLockStale are how long a trust's write tries for Claude Code's lock,
-// and how old a lock it breaks, as 2.1.331 does.
+// The lock's bounds: a trust waits for the lock up to trustLockWait, past Claude Code's own
+// staleness, so a lock its holder died holding is broken within it; it breaks a lock older
+// than trustLockStale, as 2.1.331 does; and it never removes its own once it has held it that
+// long, since another may by then have broken it and taken the name.
 const (
-	trustLockWait  = 3 * time.Second
+	trustLockWait  = 12 * time.Second
 	trustLockStale = 10 * time.Second
 	trustLockPoll  = 100 * time.Millisecond
 )
 
-// maxClaudeConfig bounds the .claude.json a trust reads: it holds every project's history.
+// maxClaudeConfig bounds the .claude.json a trust reads and writes: it holds every project's
+// history.
 const maxClaudeConfig = 64 << 20
 
-// trustBound bounds the account's trust command, from the start.
-const trustBound = 15 * time.Second
+// trustBound bounds the account's trust command, from the start; trustSaidBound bounds what of
+// its standard error is kept.
+const (
+	trustBound     = 30 * time.Second
+	trustSaidBound = 4 << 10
+)
 
 // checkoutPathRe is a checkout's path as workspace.CheckoutDir makes one: /work/<owner>/<repo>,
 // lower-cased. Nothing wider (a parent, /) is ever trusted.
@@ -63,181 +72,281 @@ const claudeConfigName = ".claude.json"
 var (
 	// errTrustNotCheckout is a path that is not a workspace's checkout.
 	errTrustNotCheckout = errors.New("a trust is recorded only for a workspace's checkout, /work/<owner>/<repo>")
-	// errTrustUnreadable is a .claude.json that is not one JSON object whose projects, and
-	// whose entry for the checkout, are objects: it is never overwritten.
-	errTrustUnreadable = errors.New("the home's .claude.json is not one JSON object billet can merge into, so it " +
-		"is left as it is")
+	// errTrustUnreadable is a .claude.json billet cannot merge into without changing what it
+	// holds: not one JSON object whose projects, and whose entry for the checkout, are objects,
+	// each naming no member twice and none it could not read whole. It is never overwritten.
+	errTrustUnreadable = errors.New("the home's .claude.json is not one JSON object billet can merge into without " +
+		"changing it, so it is left as it is")
+	// errTrustLockHeld is Claude Code's lock held by another past trustLockWait: could not tell
+	// whether a write now would lose someone's.
+	errTrustLockHeld = errors.New("the home's .claude.json lock was held by another for longer than a trust waits")
 )
 
+// trustClock is what a trust's lock reads the time with and waits on: the one clock its tests
+// steer for both.
+type trustClock struct {
+	now   func() time.Time
+	sleep func(time.Duration)
+}
+
+// realTrustClock is the wall clock.
+var realTrustClock = trustClock{now: time.Now, sleep: time.Sleep}
+
 // trustCheckout records Claude Code's trust of exactly checkout in dir/.claude.json, merged
-// into what the file holds, and answers whether it wrote. A file that is absent becomes one
-// holding the trust alone; one that cannot be read, or is not an object of objects, is never
-// written.
-func trustCheckout(dir, checkout string, now func() time.Time) (bool, error) {
+// into what the file holds, under Claude Code's own lock, and answers whether it wrote. A file
+// that is absent becomes one holding the trust alone; one that cannot be read, or that billet
+// cannot merge into without changing it, is never written.
+func trustCheckout(dir, checkout string, clock trustClock) (bool, error) {
 	if filepath.Clean(checkout) != checkout || !checkoutPathRe.MatchString(checkout) {
 		return false, errTrustNotCheckout
 	}
 
-	unlock := lockClaudeConfig(filepath.Join(dir, claudeConfigName+".lock"), now)
+	unlock, err := lockClaudeConfig(filepath.Join(dir, claudeConfigName+".lock"), clock)
+	if err != nil {
+		return false, err
+	}
 	defer unlock()
 
-	raw, mode, err := readClaudeConfig(filepath.Join(dir, claudeConfigName))
+	path := filepath.Join(dir, claudeConfigName)
+
+	raw, mode, present, err := readClaudeConfig(path)
 	if err != nil {
 		return false, err
 	}
 
-	merged, changed, err := withTrust(raw, checkout)
+	merged, changed, err := withTrust(raw, present, checkout)
 	if err != nil || !changed {
 		return false, err
 	}
 
-	if _, err := (durablefile.Installer{}).Install(dir, claudeConfigName, mode, func(w io.Writer) error {
+	// NEVER ONE THIS READS BACK REFUSED: a file grown past the bound by the trust is left as it
+	// was.
+	if len(merged) > maxClaudeConfig {
+		return false, fmt.Errorf("the home's %s would grow past %d bytes, so it is left as it is", claudeConfigName,
+			maxClaudeConfig)
+	}
+
+	write := func(w io.Writer) error {
 		_, err := w.Write(merged)
 
 		return err
-	}); err != nil {
-		return false, fmt.Errorf("write the home's %s: %w", claudeConfigName, err)
 	}
 
-	// READ BACK: another workspace's Claude Code writes the same file, re-reading it first, so
-	// one that read it before this rename may write it again without the trust.
-	again, _, err := readClaudeConfig(filepath.Join(dir, claudeConfigName))
-	if err != nil {
-		return true, err
+	_, ierr := installFor(present)(dir, claudeConfigName, mode, write)
+
+	// READ BACK, UNDER THE LOCK: a failure after the rename (the directory's sync) has the trust
+	// in place, and anything else is said.
+	again, _, _, rerr := readClaudeConfig(path)
+	if rerr != nil {
+		return ierr == nil, errors.Join(ierr, rerr)
 	}
 
-	if _, missing, err := withTrust(again, checkout); err != nil || missing {
-		return true, errors.Join(err, errors.New("the trust written was not there when read back: another "+
-			"workspace's agent wrote the file meanwhile"))
+	if _, missing, err := withTrust(again, true, checkout); err != nil || missing {
+		return false, errors.Join(ierr, err, errors.New("the trust was not in the home's .claude.json when read "+
+			"back"))
 	}
 
 	return true, nil
 }
 
-// lockClaudeConfig takes Claude Code's own lock on its .claude.json as 2.1.331 takes it, for at
-// most trustLockWait, breaking a lock older than trustLockStale; it answers how to let go,
-// which removes only a lock it made. A lock it could not take is waited out no longer than
-// Claude Code waits for one, and the write goes on, as Claude Code's own does.
-func lockClaudeConfig(path string, now func() time.Time) func() {
-	deadline := now().Add(trustLockWait)
+// installFor is how a trust publishes the file it merged: over the one it read, or, for one
+// that was absent, WITHOUT REPLACING ONE THAT APPEARED MEANWHILE, which it did not read.
+func installFor(present bool) func(dir, name string, mode iofs.FileMode, write func(io.Writer) error) (string,
+	error,
+) {
+	if present {
+		return durablefile.Installer{}.Install
+	}
+
+	return durablefile.Installer{}.InstallNew
+}
+
+// lockClaudeConfig takes Claude Code's own lock on its .claude.json as 2.1.331 takes it, a
+// directory made by mkdir, waiting at most trustLockWait and breaking one older than
+// trustLockStale; it answers how to let go. Letting go removes only the directory this took,
+// as its identity says, and only while it has held it less than trustLockStale: a lock that
+// is no longer its own, or that another may have judged stale, is never removed. A lock held
+// past the wait is errTrustLockHeld, and anything else that stops the mkdir is said.
+func lockClaudeConfig(path string, clock trustClock) (func(), error) {
+	deadline := clock.now().Add(trustLockWait)
 
 	for {
 		err := os.Mkdir(path, 0o700)
 		if err == nil {
-			return func() { _ = os.Remove(path) }
+			held, err := os.Lstat(path)
+			if err != nil || !held.IsDir() {
+				// WHAT WAS TAKEN CANNOT BE TOLD FROM WHAT IS THERE: nothing is removed.
+				return nil, fmt.Errorf("read back the home's %s lock it took: %w", claudeConfigName,
+					errors.Join(err, errors.New("it is not the directory made")))
+			}
+
+			taken := clock.now()
+
+			return func() {
+				if clock.now().Sub(taken) >= trustLockStale {
+					return
+				}
+
+				if now, err := os.Lstat(path); err == nil && os.SameFile(now, held) {
+					//nolint:errcheck // a lock that would not go is left to go stale, and is broken then as
+					// Claude Code breaks the lock of a holder that died.
+					syscall.Rmdir(path)
+				}
+			}, nil
 		}
 
 		if !errors.Is(err, iofs.ErrExist) {
-			return func() {}
+			return nil, fmt.Errorf("take the home's %s lock: %w", claudeConfigName, err)
+		}
+
+		if !clock.now().Before(deadline) {
+			return nil, errTrustLockHeld
 		}
 
 		// A LOCK LEFT BY A HOLDER THAT DIED (a VM stopped by SIGKILL while its agent wrote) is
 		// broken as Claude Code breaks it, and taken at once; anything at the name that is not a
 		// directory is never removed, and a break that failed waits like any held lock.
-		if st, err := os.Lstat(path); err == nil && st.IsDir() && now().Sub(st.ModTime()) > trustLockStale &&
+		if st, err := os.Lstat(path); err == nil && st.IsDir() && clock.now().Sub(st.ModTime()) > trustLockStale &&
 			syscall.Rmdir(path) == nil {
 			continue
 		}
 
-		if !now().Before(deadline) {
-			return func() {}
-		}
-
-		time.Sleep(trustLockPoll)
+		clock.sleep(trustLockPoll)
 	}
 }
 
-// readClaudeConfig is the file at path, nil when there is none, and the mode a rewrite keeps:
-// its own, or 0600 for a new one. A link, or anything but a regular file, is refused.
-func readClaudeConfig(path string) ([]byte, iofs.FileMode, error) {
+// readClaudeConfig is the file at path, whether it is there, and the mode a rewrite keeps: its
+// own, or 0600 for a new one. A link, or anything but a regular file, is refused.
+func readClaudeConfig(path string) ([]byte, iofs.FileMode, bool, error) {
 	f, st, err := regularfile.Open(path, regularfile.Options{NoFollow: true})
 
 	switch {
 	case errors.Is(err, iofs.ErrNotExist):
-		return nil, 0o600, nil
+		return nil, 0o600, false, nil
 	case err != nil:
-		return nil, 0, fmt.Errorf("read the home's %s: %w", claudeConfigName, err)
+		return nil, 0, false, fmt.Errorf("read the home's %s: %w", claudeConfigName, err)
 	}
 	defer f.Close()
 
 	raw, err := io.ReadAll(io.LimitReader(f, maxClaudeConfig+1))
 	if err != nil {
-		return nil, 0, fmt.Errorf("read the home's %s: %w", claudeConfigName, err)
+		return nil, 0, false, fmt.Errorf("read the home's %s: %w", claudeConfigName, err)
 	}
 
 	if len(raw) > maxClaudeConfig {
-		return nil, 0, fmt.Errorf("the home's %s is larger than %d bytes", claudeConfigName, maxClaudeConfig)
+		return nil, 0, false, fmt.Errorf("the home's %s is larger than %d bytes", claudeConfigName, maxClaudeConfig)
 	}
 
-	return raw, st.Mode().Perm(), nil
+	return raw, st.Mode().Perm(), true, nil
 }
 
-// withTrust is raw (nil for none) with projects[checkout].hasTrustDialogAccepted true and
-// every other member as it was, and whether that changed anything. raw must be one JSON
-// object whose projects, and whose entry for checkout, are objects where present.
-func withTrust(raw []byte, checkout string) ([]byte, bool, error) {
+// withTrust is raw with projects[checkout].hasTrustDialogAccepted true and every other member
+// as it was, and whether that changed anything. A file that was present must be one JSON object
+// whose projects, and whose entry for checkout, are objects where present, each object naming
+// no member twice and none Go would read as other than it is written; one that was absent
+// becomes an object holding the trust alone.
+func withTrust(raw []byte, present bool, checkout string) ([]byte, bool, error) {
 	top := map[string]json.RawMessage{}
-	if len(bytes.TrimSpace(raw)) > 0 {
-		if err := decodeOne(raw, &top); err != nil || top == nil {
-			return nil, false, errTrustUnreadable
+
+	if present {
+		var err error
+		if top, err = objectOf(raw); err != nil {
+			return nil, false, err
 		}
 	}
 
 	projects := map[string]json.RawMessage{}
 	if p, ok := top["projects"]; ok {
-		if err := decodeOne(p, &projects); err != nil || projects == nil {
-			return nil, false, errTrustUnreadable
+		var err error
+		if projects, err = objectOf(p); err != nil {
+			return nil, false, err
 		}
 	}
 
 	entry := map[string]json.RawMessage{}
 	if e, ok := projects[checkout]; ok {
-		if err := decodeOne(e, &entry); err != nil || entry == nil {
-			return nil, false, errTrustUnreadable
+		var err error
+		if entry, err = objectOf(e); err != nil {
+			return nil, false, err
 		}
 	}
 
-	if string(bytes.TrimSpace(entry["hasTrustDialogAccepted"])) == "true" {
+	if string(entry["hasTrustDialogAccepted"]) == "true" {
 		return raw, false, nil
 	}
 
 	entry["hasTrustDialogAccepted"] = json.RawMessage("true")
 
 	var err error
-	if projects[checkout], err = encodeNoEscape(entry); err != nil {
+	if projects[checkout], err = encodeNoEscape(entry, false); err != nil {
 		return nil, false, err
 	}
 
-	if top["projects"], err = encodeNoEscape(projects); err != nil {
+	if top["projects"], err = encodeNoEscape(projects, false); err != nil {
 		return nil, false, err
 	}
 
-	out, err := encodeNoEscape(top)
+	// INDENTED AS CLAUDE CODE WRITES THE FILE (two spaces), so a person reading it finds the
+	// same shape; every member's value keeps its bytes but for whitespace.
+	out, err := encodeNoEscape(top, true)
 
 	return append(out, '\n'), true, err
 }
 
-// decodeOne decodes raw into v, refusing anything after its one value.
-func decodeOne(raw []byte, v any) error {
+// objectOf is raw as one JSON object, each member's value as its bytes, refused as
+// errTrustUnreadable when it is anything else: another type, a second value after it, a member
+// named twice, or a name Go reads as other than it is written (a lone surrogate or bytes that
+// are not UTF-8, which it reads as U+FFFD, and which a rewrite would change or collapse).
+func objectOf(raw []byte) (map[string]json.RawMessage, error) {
 	dec := json.NewDecoder(bytes.NewReader(raw))
-	if err := dec.Decode(v); err != nil {
-		return err
+
+	if open, err := dec.Token(); err != nil || open != json.Delim('{') {
+		return nil, errTrustUnreadable
+	}
+
+	members := map[string]json.RawMessage{}
+
+	for dec.More() {
+		key, err := dec.Token()
+		if err != nil {
+			return nil, errTrustUnreadable
+		}
+
+		name, ok := key.(string)
+		if _, twice := members[name]; !ok || twice || strings.ContainsRune(name, utf8.RuneError) {
+			return nil, errTrustUnreadable
+		}
+
+		var value json.RawMessage
+		if err := dec.Decode(&value); err != nil {
+			return nil, errTrustUnreadable
+		}
+
+		members[name] = value
+	}
+
+	if end, err := dec.Token(); err != nil || end != json.Delim('}') {
+		return nil, errTrustUnreadable
 	}
 
 	if _, err := dec.Token(); !errors.Is(err, io.EOF) {
-		return errors.New("more than one JSON value")
+		return nil, errTrustUnreadable
 	}
 
-	return nil
+	return members, nil
 }
 
-// encodeNoEscape is v as JSON with no HTML escaping, so each member's bytes keep their meaning
-// and their characters.
-func encodeNoEscape(v any) (json.RawMessage, error) {
+// encodeNoEscape is v as JSON with no HTML escaping, so each member keeps its characters, and
+// indented by two spaces when indent says so.
+func encodeNoEscape(v any, indent bool) (json.RawMessage, error) {
 	var b bytes.Buffer
 
 	enc := json.NewEncoder(&b)
 	enc.SetEscapeHTML(false)
+
+	if indent {
+		enc.SetIndent("", "  ")
+	}
 
 	if err := enc.Encode(v); err != nil {
 		return nil, err
@@ -247,7 +356,7 @@ func encodeNoEscape(v any) (json.RawMessage, error) {
 }
 
 // agentTrust is `billet guest agent trust`, which the agent's start runs as the workspace's
-// account before every start with a home: never root, so nothing of root's is written into
+// account before every attempt with a home: never root, so nothing of root's is written into
 // the owner's home, and nothing in it is followed by root.
 func agentTrust(env cli.Env, args []string) error {
 	fs := cli.NewFlagSet("billet guest agent trust", env.Stdout)
@@ -264,7 +373,7 @@ func agentTrust(env cli.Env, args []string) error {
 		return errors.New("billet guest agent trust runs as the workspace's account, never root")
 	}
 
-	wrote, err := trustCheckout(*dir, *checkout, time.Now)
+	wrote, err := trustCheckout(*dir, *checkout, realTrustClock)
 	if err != nil {
 		return fmt.Errorf("billet guest agent trust: %w", err)
 	}
@@ -277,8 +386,36 @@ func agentTrust(env cli.Env, args []string) error {
 }
 
 // unattended says the start is a scheduled run's (#1321), its begin or a resume its guest's
-// supervisor asked: nobody is at its terminal to answer a dialog.
-func (c agentStartConfig) unattended() bool { return c.prompt != "" || c.permissionMode != "" }
+// supervisor or a settle asked: nobody is at its terminal to answer a dialog. scheduled is
+// taken from the start's request before a restart drops its prompt.
+func (c agentStartConfig) unattended() bool {
+	return c.scheduled || c.prompt != "" || c.permissionMode != ""
+}
+
+// trustBefore is what one attempt with a home does about the checkout's trust before it begins:
+// it records it through trust, and answers an error only when the attempt is unattended and
+// could not, so that attempt starts no agent; any other says why on warn and goes on, its owner
+// there to answer.
+func trustBefore(ctx context.Context, c agentStartConfig, account agentUser, warn io.Writer,
+	trust func(context.Context, agentStartConfig, agentUser) error,
+) error {
+	if !c.home {
+		return nil
+	}
+
+	err := trust(ctx, c, account)
+
+	switch {
+	case err == nil:
+		return nil
+	case c.unattended():
+		return err
+	}
+
+	_, _ = fmt.Fprintf(warn, "%v; the agent may ask its owner to trust the checkout\n", err)
+
+	return nil
+}
 
 // trustCommand is the start's run of `billet guest agent trust` as the account, from an
 // environment of its own, in the root directory.
@@ -289,6 +426,9 @@ func trustCommand(ctx context.Context, c agentStartConfig, account agentUser) *e
 	cmd.Dir = "/"
 	cmd.Env = []string{agentPath, "HOME=" + account.home, "LANG=C.UTF-8"}
 	cmd.SysProcAttr = &syscall.SysProcAttr{Credential: account.credential()}
+	// ITS STREAMS ARE LET GO SOON AFTER IT IS KILLED, so a child that kept them open holds the
+	// start no longer.
+	cmd.WaitDelay = time.Second
 
 	return cmd
 }
@@ -299,10 +439,10 @@ func trustAsAccount(ctx context.Context, c agentStartConfig, account agentUser) 
 	ctx, cancel := context.WithTimeout(ctx, trustBound)
 	defer cancel()
 
-	var said bytes.Buffer
+	said := &cappedBuffer{limit: trustSaidBound}
 
 	cmd := trustCommand(ctx, c, account)
-	cmd.Stderr = &said
+	cmd.Stderr = said
 
 	if err := cmd.Run(); err != nil {
 		return fmt.Errorf("record the checkout's trust in the owner's home: %w: %s", err,
@@ -311,3 +451,21 @@ func trustAsAccount(ctx context.Context, c agentStartConfig, account agentUser) 
 
 	return nil
 }
+
+// cappedBuffer keeps at most limit bytes of what is written to it, taking the rest unkept. Its
+// buffer is a field, never embedded, so no method of the buffer's writes past the cap.
+type cappedBuffer struct {
+	kept  bytes.Buffer
+	limit int
+}
+
+func (b *cappedBuffer) Write(p []byte) (int, error) {
+	if room := b.limit - b.kept.Len(); room > 0 {
+		b.kept.Write(p[:min(len(p), room)])
+	}
+
+	return len(p), nil
+}
+
+// String is what was kept.
+func (b *cappedBuffer) String() string { return b.kept.String() }
