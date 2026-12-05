@@ -787,6 +787,16 @@ type WriteOps interface {
 		error)
 	GiveUpApplicationWebhookDelivery(ctx context.Context, arg ledgerdb.GiveUpApplicationWebhookDeliveryParams) (int64,
 		error)
+	GiveUpApplicationWebhookDeliveriesBefore(ctx context.Context,
+		arg ledgerdb.GiveUpApplicationWebhookDeliveriesBeforeParams) (int64, error)
+	RestartApplicationWebhookDeliveries(ctx context.Context,
+		arg ledgerdb.RestartApplicationWebhookDeliveriesParams) (int64, error)
+	PostponeApplicationWebhookDeliveries(ctx context.Context,
+		arg ledgerdb.PostponeApplicationWebhookDeliveriesParams) (int64, error)
+	WakeApplicationWebhookDeliveries(ctx context.Context,
+		arg ledgerdb.WakeApplicationWebhookDeliveriesParams) (int64, error)
+	WakeApplicationWebhookDelivery(ctx context.Context,
+		arg ledgerdb.WakeApplicationWebhookDeliveryParams) (int64, error)
 	FailApplicationWebhookDeliveriesOf(ctx context.Context,
 		arg ledgerdb.FailApplicationWebhookDeliveriesOfParams) (int64, error)
 	DeleteSettledApplicationWebhookDeliveriesBefore(ctx context.Context, before string) (int64, error)

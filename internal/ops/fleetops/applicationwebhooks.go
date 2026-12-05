@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"net/url"
+	"path/filepath"
 	"regexp"
 	"strconv"
 	"strings"
@@ -71,17 +72,24 @@ func cmdApplicationsWebhook(ctx context.Context, env cli.Env, args []string) err
 		return cmdWebhookTest(ctx, env, args[1:])
 	}
 
-	return fmt.Errorf("unknown applications webhook command %q; try set, show, rotate-secret, remove or test",
-		args[0])
+	// NOT QUOTED: what was given in a command's place may be an address.
+	return errors.New("not an applications webhook command; try set, show, rotate-secret, remove or test")
 }
 
 // webhookApplication parses a webhook command's flags and its application's name, which
-// it requires. A refusal quotes none of its arguments, since one may be an address.
-func webhookApplication(fs *flag.FlagSet, args []string) (string, error) {
+// it requires. THE PARSER SAYS NOTHING OF WHAT IT WAS GIVEN, and a refusal quotes none of
+// its arguments, since one may be an address: a request for help alone is answered, on
+// stdout, as every command answers it.
+func webhookApplication(fs *flag.FlagSet, args []string, stdout io.Writer) (string, error) {
+	fs.SetOutput(io.Discard)
+
 	named, err := cli.ParseWithName(fs, args)
 
 	switch {
 	case errors.Is(err, flag.ErrHelp):
+		fs.SetOutput(stdout)
+		fs.Usage()
+
 		return "", err
 	case err != nil:
 		return "", errors.New("its arguments are not ones it takes (none is quoted here, since one may be an " +
@@ -95,27 +103,61 @@ func webhookApplication(fs *flag.FlagSet, args []string) (string, error) {
 	return named, nil
 }
 
-// looksLikeAddress says arg reads as a URL with a scheme and a host, or as a host name
-// followed by a path: what a webhook's address is, never anything the commands take.
+// looksLikeAddress says arg, or a flag's value in it, reads as an address or a signing
+// secret: what the commands never take as an argument. An application's name may be any
+// printable text, so this errs toward refusing: a scheme, a host and port, a host and a
+// path, a query, or a webhook secret.
 func looksLikeAddress(arg string) bool {
-	_, value, isFlag := strings.Cut(arg, "=")
-	if isFlag && strings.HasPrefix(arg, "-") {
-		arg = value
+	arg = strings.TrimSpace(arg)
+
+	for _, part := range []string{arg, strings.TrimLeft(arg, "-")} {
+		if addressLike(part) {
+			return true
+		}
+
+		if _, value, found := strings.Cut(part, "="); found && addressLike(value) {
+			return true
+		}
 	}
 
-	arg = strings.TrimSpace(arg)
-	if hostAndPath.MatchString(arg) {
+	return false
+}
+
+// addressLike is looksLikeAddress of one string.
+func addressLike(s string) bool {
+	s = strings.TrimSpace(s)
+
+	switch {
+	case strings.Contains(s, "://") || strings.Contains(s, ":/") || strings.Contains(s, "whsec_"),
+		strings.HasPrefix(s, "//"), userAndHost(s):
+		return true
+	case hostAndPath.MatchString(s) || hostAndPort.MatchString(s):
 		return true
 	}
 
-	u, err := url.Parse(arg)
+	u, err := url.Parse(s)
 
 	return err == nil && u.Scheme != "" && u.Host != ""
 }
 
-// hostAndPath is a host name with a top-level domain, a port or not, and a path after it:
-// an address written without its scheme.
-var hostAndPath = regexp.MustCompile(`^[A-Za-z0-9-]+(\.[A-Za-z0-9-]+)*\.[A-Za-z]{2,63}(:[0-9]{1,5})?/`)
+// userAndHost says s holds a user part before something host-like: an address's
+// credentials and host, written without its scheme.
+func userAndHost(s string) bool {
+	at := strings.LastIndex(s, "@")
+
+	return at >= 0 && strings.ContainsAny(s[at+1:], ".:/")
+}
+
+// hostAndPath is a host name with a top-level domain, an IP address, localhost or a
+// bracketed IPv6 address, a port or not, and then a path or a query: an address written
+// without its scheme.
+var hostAndPath = regexp.MustCompile(
+	`^([A-Za-z0-9-]+(\.[A-Za-z0-9-]+)*\.[A-Za-z]{2,63}|[0-9]{1,3}(\.[0-9]{1,3}){3}|localhost|\[[0-9A-Fa-f:.]+\])` +
+		`(:[0-9]{1,5})?[/?]`)
+
+// hostAndPort is any host name with a port: an address written without its scheme or
+// its path.
+var hostAndPort = regexp.MustCompile(`^(\[[0-9A-Fa-f:.]+\]|[A-Za-z0-9.-]+):\d{1,5}$`)
 
 // webhookApplicationNamed is the application a webhook command names, by its id or its
 // name; one that is not found is said so without quoting what was given, which may be an
@@ -145,6 +187,9 @@ func readWebhookAddress(env cli.Env, path string, stdin bool) (alerts.URL, error
 	switch {
 	case path != "" && stdin:
 		return "", errors.New("give --url-file or --url-stdin, not both")
+	case path != "" && !filepath.IsAbs(path):
+		// NOT QUOTED: what was given may be the address itself.
+		return "", errors.New("--url-file names an absolute path, a file only you can read")
 	case path != "":
 		return app.AlertAddress(&config.AlertDestination{Name: "webhook", URLFile: path}, env.Getenv)
 	case stdin:
@@ -194,7 +239,7 @@ func cmdWebhookSet(ctx context.Context, env cli.Env, args []string) error {
 	urlFile := fs.String("url-file", "", "read the webhook's address from this file, which only its owner may read")
 	urlStdin := fs.Bool("url-stdin", false, "read the webhook's address from standard input")
 
-	named, err := webhookApplication(fs, args)
+	named, err := webhookApplication(fs, args, env.Stdout)
 	if err != nil {
 		return err
 	}
@@ -205,21 +250,17 @@ func cmdWebhookSet(ctx context.Context, env cli.Env, args []string) error {
 		return fmt.Errorf("billet applications webhook set: %w", err)
 	}
 
-	cfg, err := config.Load(*cfgPath)
+	// ONE READ OF THE CONFIG opens the ledger and names the keys that seal for it.
+	cfg, a, closeDB, err := openApplications(ctx, env, *cfgPath, forWriting)
 	if err != nil {
 		return err
 	}
+	defer closeDB()
 
 	deployment, err := app.SealingDeployment(cfg)
 	if err != nil {
 		return err
 	}
-
-	_, a, closeDB, err := openApplications(ctx, env, *cfgPath, forWriting)
-	if err != nil {
-		return err
-	}
-	defer closeDB()
 
 	ap, err := webhookApplicationNamed(ctx, a, named)
 	if err != nil {
@@ -245,26 +286,22 @@ func cmdWebhookRotate(ctx context.Context, env cli.Env, args []string) error {
 	fs := cli.NewFlagSet("billet applications webhook rotate-secret", env.Stdout)
 	cfgPath := cli.AddConfigFlag(fs)
 
-	named, err := webhookApplication(fs, args)
+	named, err := webhookApplication(fs, args, env.Stdout)
 	if err != nil {
 		return err
 	}
 
-	cfg, err := config.Load(*cfgPath)
+	// ONE READ OF THE CONFIG opens the ledger and names the keys that seal for it.
+	cfg, a, closeDB, err := openApplications(ctx, env, *cfgPath, forWriting)
 	if err != nil {
 		return err
 	}
+	defer closeDB()
 
 	deployment, err := app.SealingDeployment(cfg)
 	if err != nil {
 		return err
 	}
-
-	_, a, closeDB, err := openApplications(ctx, env, *cfgPath, forWriting)
-	if err != nil {
-		return err
-	}
-	defer closeDB()
 
 	ap, err := webhookApplicationNamed(ctx, a, named)
 	if err != nil {
@@ -296,7 +333,7 @@ func cmdWebhookRemove(ctx context.Context, env cli.Env, args []string) error {
 	fs := cli.NewFlagSet("billet applications webhook remove", env.Stdout)
 	cfgPath := cli.AddConfigFlag(fs)
 
-	named, err := webhookApplication(fs, args)
+	named, err := webhookApplication(fs, args, env.Stdout)
 	if err != nil {
 		return err
 	}
@@ -334,7 +371,7 @@ func cmdWebhookTest(ctx context.Context, env cli.Env, args []string) error {
 	cfgPath := cli.AddConfigFlag(fs)
 	wait := fs.Duration("wait", defaultTestWait, "how long to wait for the delivery's outcome; 0 waits not at all")
 
-	named, err := webhookApplication(fs, args)
+	named, err := webhookApplication(fs, args, env.Stdout)
 	if err != nil {
 		return err
 	}
@@ -454,7 +491,7 @@ func cmdWebhookShow(ctx context.Context, env cli.Env, args []string) error {
 	cfgPath := cli.AddConfigFlag(fs)
 	asJSON := fs.Bool("json", false, "print the webhook as JSON")
 
-	named, err := webhookApplication(fs, args)
+	named, err := webhookApplication(fs, args, env.Stdout)
 	if err != nil {
 		return err
 	}

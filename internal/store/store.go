@@ -207,6 +207,29 @@ type Store interface {
 	Evict(ctx context.Context, olderThan time.Duration) error
 }
 
+// NamedCandidates is a store whose candidate is named before it is made, so a caller
+// records the name first and can give back a candidate it will not publish (#1523).
+//
+// AN ABANDONED CANDIDATE IS NOT FREE ON CEPH: a key's generations are one lineage, each
+// the clone parent of the next writer, which is the parent of the next generation, so
+// a candidate left at the end of a lineage keeps every superseded generation behind it
+// until it goes. On the reference node on 2026-12-05, 22 such candidates, each left by
+// a publication abandoned after its snapshot (a kill switch the node could not read
+// while its control plane was away, a refused publication, a restart), held about 118
+// GiB for the key's whole seven-day retention. Optional: a store whose candidates
+// depend on nothing loses only the candidate, which its eviction takes.
+type NamedCandidates interface {
+	// CandidateName names the candidate a SnapshotAs of a volume of key will make: a
+	// name nothing holds yet.
+	CandidateName(key string) (string, error)
+	// SnapshotAs is Snapshot, making the candidate under name, which CandidateName gave.
+	SnapshotAs(ctx context.Context, volume Volume, name string) (Candidate, error)
+	// DiscardCandidate removes the candidate named name, made for key, unless a record
+	// of the store names it: a publication that landed, whatever its caller was told,
+	// is never undone. One that is gone, or never made, is nothing to remove.
+	DiscardCandidate(ctx context.Context, key, name string) error
+}
+
 // DeviceProver names the device a volume is mapped to now.
 //
 // A RECORDED DEVICE IS NOT PROOF. A kernel reuses a device's number as soon as it

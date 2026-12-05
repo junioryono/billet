@@ -226,9 +226,20 @@ func (c *Client) judgeVolumes(ctx context.Context, opts OrphanOptions) (OrphanRe
 // search. It asks for json, which rbd prints as one object, or nothing at all
 // for an index with no metadata; a cold site with no index image holds no record.
 func (c *Client) cacheIndexText(ctx context.Context) (string, error) {
+	return c.cacheIndexTextOf(ctx, false)
+}
+
+// wholeCacheIndex is cacheIndexText for a reader to whom an absence is a permission: an
+// index that is not there is could-not-tell, never one recording nothing, since the lock
+// such a reader holds lives on that very image (#1523).
+func (c *Client) wholeCacheIndex(ctx context.Context) (string, error) {
+	return c.cacheIndexTextOf(ctx, true)
+}
+
+func (c *Client) cacheIndexTextOf(ctx context.Context, strict bool) (string, error) {
 	out, err := c.rbdCmd(ctx, true, "image-meta", "list", c.cacheIndex())
 	if err != nil {
-		if isNoSuchFile(err) {
+		if isNoSuchFile(err) && !strict {
 			return "", nil
 		}
 

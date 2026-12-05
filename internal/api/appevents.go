@@ -166,10 +166,11 @@ var typeShape = regexp.MustCompile(`^[a-z][a-z_]{0,31}\.[a-z][a-z_]{0,31}$`)
 
 // readEvent is the body the webhook is sent, as the stream answers it: one JSON object and
 // nothing after it, of the application's own at its place, with its row's id and a type of
-// the event types' shape. A FIELD OR A TYPE THIS BILLET DOES NOT KNOW IS ANSWERED AS IT
-// READS, never a refusal: a newer billet adds them, and an older one serving its stream
-// after a rollback answers what it can rather than holding the stream at that event until
-// its retention. Anything else is could-not-tell, never a partial event.
+// the event types' shape. NEITHER A FIELD NOR A TYPE THIS BILLET DOES NOT KNOW IS A
+// REFUSAL: a type is answered as it reads, and a field is left out, so an older billet
+// serving its stream after a rollback answers what it can rather than holding the stream
+// at that event until its retention. Anything else is could-not-tell, never a partial
+// event.
 func readEvent(e LoggedEvent, applicationID string) (EventResponse, bool) {
 	var event EventResponse
 

@@ -87,11 +87,6 @@ WorkspaceResult.saved.profile.size int64
 WorkspaceResult.saved.profile.digest string
 WorkspaceResult.saved.nothing_kept tag omitempty
 WorkspaceResult.saved.nothing_kept bool
-WorkspaceResult.probed tag omitempty
-WorkspaceResult.probed pointer
-WorkspaceResult.probed.answer string
-WorkspaceResult.probed.reason tag omitempty
-WorkspaceResult.probed.reason string
 WorkspaceResult.profile_absent tag omitempty
 WorkspaceResult.profile_absent bool
 WorkspaceResult.secrets_not_received tag omitempty

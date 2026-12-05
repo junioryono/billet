@@ -23,6 +23,14 @@ SELECT seq, id, event_type, at, payload
  ORDER BY seq
  LIMIT CAST(@max_rows AS BIGINT);
 
+-- name: GiveUpApplicationWebhookDeliveriesBefore :execrows
+-- Gives up on every delivery still owed whose event was told before @before: what its
+-- webhook could not be sent while its event was kept, so an event is never kept for ever
+-- for a webhook that never opens. It counts no try.
+UPDATE application_webhook_deliveries
+   SET state = 'failed', last_error = @last_error, settled_at = @settled_at
+ WHERE state = 'pending' AND created_at < CAST(@before AS TEXT);
+
 -- name: DeleteApplicationEventsBefore :execrows
 -- Forgets the events older than @before whose delivery is not still owed.
 DELETE FROM application_event_log
@@ -61,8 +69,52 @@ UPDATE application_webhooks
 DELETE FROM application_webhooks WHERE application_id = @application_id;
 
 -- name: InsertApplicationWebhookDelivery :exec
+-- Owes an event's delivery, due at @next_at or, while its webhook's destination waits out a
+-- failed try, when the deliveries it already owes are next due: a new event joins its
+-- destination's wait rather than asking a destination that is not answering again at once.
 INSERT INTO application_webhook_deliveries (event_id, application_id, event_type, state, next_at, created_at)
-VALUES (@event_id, @application_id, @event_type, 'pending', @next_at, @created_at);
+VALUES (@event_id, @application_id, @event_type, 'pending',
+        (SELECT COALESCE(MAX(d.next_at), CAST(@next_at AS TEXT))
+           FROM application_webhook_deliveries d
+          WHERE d.application_id = @application_id AND d.state = 'pending'
+            AND d.next_at > CAST(@next_at AS TEXT)),
+        @created_at);
+
+-- name: PostponeApplicationWebhookDeliveries :execrows
+-- Moves what an application's webhook is owed and due before @next_at to @next_at,
+-- counting no try: a webhook billet could not tell opens waits a little, behind those
+-- that can be sent, rather than holding the head of every look. Only while the webhook
+-- that was read stands, by its version and data key: one set or tested since is not held
+-- back by the old one's fault.
+UPDATE application_webhook_deliveries
+   SET next_at = @next_at
+ WHERE application_webhook_deliveries.application_id = @application_id AND state = 'pending'
+   AND next_at < CAST(@next_at AS TEXT)
+   AND EXISTS (SELECT 1 FROM application_webhooks w
+                WHERE w.application_id = application_webhook_deliveries.application_id
+                  AND w.version = @version AND w.data_key_id = @data_key_id);
+
+-- name: WakeApplicationWebhookDeliveries :execrows
+-- Makes what an application's webhook is owed due at @now, its tries as they are: its
+-- destination answered, so what waited out an earlier failure is sent at the next look.
+UPDATE application_webhook_deliveries
+   SET next_at = @now
+ WHERE application_id = @application_id AND state = 'pending' AND next_at > CAST(@now AS TEXT);
+
+-- name: WakeApplicationWebhookDelivery :execrows
+-- Makes one delivery due at @now: an operator's test asks its destination now, and alone,
+-- whatever the rest of what its webhook is owed waits for.
+UPDATE application_webhook_deliveries
+   SET next_at = @now
+ WHERE event_id = @event_id AND state = 'pending';
+
+-- name: RestartApplicationWebhookDeliveries :execrows
+-- Starts what an application's webhook is owed afresh at @now, its tries and its wait: a
+-- webhook set over another is a new destination, owed what the other was, with tries of
+-- its own.
+UPDATE application_webhook_deliveries
+   SET next_at = @now, attempts = 0, last_error = ''
+ WHERE application_id = @application_id AND state = 'pending';
 
 -- name: ListApplicationsWithDueDeliveries :many
 -- The applications owed a delivery now, the one owed longest first, bounded: an

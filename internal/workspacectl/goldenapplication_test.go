@@ -292,3 +292,21 @@ func TestADeclaredBuildUnderAFullCeilingIsRefusedTheDenyList(t *testing.T) {
 		t.Errorf("a declared build reaching a denied network under a full ceiling = %v, want refused", err)
 	}
 }
+
+// A DECLARED BUILD UNDER A LIMITED CEILING IS REFUSED A NETWORK ITS OPERATOR'S DENY LIST CARVES A
+// HOST OUT OF, at admission, though its ceiling's list allows the network (#1513): its tap is a
+// bridge guest's, which the deny list does not reach.
+func TestADeclaredBuildUnderALimitedCeilingIsRefusedTheDenyList(t *testing.T) {
+	t.Parallel()
+
+	h := newNetworkHarness(t, ceiling)
+	h.cfg.Network.Egress = &config.TierEgress{Allow: []string{"203.0.113.0/24", "registry.npmjs.org"}}
+	h.cfg.Network.Deny = []string{"203.0.113.7/32"}
+	h.declares(strings.Replace(appDeclaration, "egress: [registry.npmjs.org]", "egress: [203.0.113.0/24]", 1))
+
+	_, err := AdmitGoldenBuild(t.Context(), h.cfg, h.access, appRequest(), DeclarationRead{})
+	if !errors.Is(err, alloc.ErrWorkspaceRefused) ||
+		!strings.Contains(fmt.Sprint(err), "build.egress: 203.0.113.0/24 overlaps 203.0.113.7/32") {
+		t.Errorf("a declared build reaching a denied host under a limited ceiling = %v, want refused", err)
+	}
+}

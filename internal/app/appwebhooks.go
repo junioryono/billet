@@ -48,6 +48,9 @@ const (
 	webhookRetryFirst  = 30 * time.Second
 	webhookRetryMost   = time.Hour
 	webhookMaxAttempts = 10
+	// webhookUnreadWait is how long what a webhook billet could not tell opens waits,
+	// counting no try.
+	webhookUnreadWait = time.Minute
 	// webhookFailureBytes bounds what a failed delivery records.
 	webhookFailureBytes = 300
 	// WebhookRotationGrace is how long a rotated-out secret still signs beside the new
@@ -344,11 +347,14 @@ func (OpenedWebhook) MarshalText() ([]byte, error) { return []byte(redactedWebho
 // LogValue is the slog-safe rendering.
 func (OpenedWebhook) LogValue() slog.Value { return slog.StringValue(redactedWebhook) }
 
-// sealedValueRefused says whether a sealed value's open failed on a proof it never opens:
-// its key, its data key or its place refused it, never a service that did not answer.
+// sealedValueRefused says whether a sealed value's open failed on a proof that this value
+// never opens: it does not authenticate for its place, or is not one billet sealed. A
+// fault of the host's keys (a key file absent or not this deployment's, a key-management
+// key disabled) is the host's, not the webhook's, and like a service that did not answer
+// counts no try: every application's backlog waits for the key rather than being given up
+// on, and the retention bounds what waits.
 func sealedValueRefused(err error) bool {
-	for _, proved := range []error{sealing.ErrWrongKey, sealing.ErrKeyAbsent, sealing.ErrDataKeyUnopened,
-		sealing.ErrBadPlace, sealing.ErrKeyMismatch, sealing.ErrNotThisDeployment, sealing.ErrKeyUnusable} {
+	for _, proved := range []error{sealing.ErrWrongKey, sealing.ErrMalformed, sealing.ErrBadPlace} {
 		if errors.Is(err, proved) {
 			return true
 		}
@@ -371,6 +377,16 @@ func OpenApplicationWebhook(ctx context.Context, a *alloc.Allocator, ring sealin
 	if err != nil {
 		return OpenedWebhook{}, err
 	}
+
+	return openWebhookRow(ctx, a, ring, &w, now)
+}
+
+// openWebhookRow opens the webhook row w, as it was read: what failed to open is that
+// row, by its version and data key, whatever stands by the time it is answered.
+func openWebhookRow(ctx context.Context, a *alloc.Allocator, ring sealing.Ring, w *alloc.ApplicationWebhook,
+	now time.Time,
+) (OpenedWebhook, error) {
+	applicationID := w.ApplicationID
 
 	dk, err := a.ExistingDataKey(ctx, string(sealing.DomainApplicationWebhooks), applicationID)
 
@@ -581,11 +597,9 @@ func (d *webhookDeliverer) deliverTo(ctx context.Context, applicationID string) 
 // due is what the turn read it is owed.
 func (d *webhookDeliverer) open(ctx context.Context, applicationID string, due []alloc.WebhookDelivery,
 ) (OpenedWebhook, bool) {
-	hook, err := OpenApplicationWebhook(ctx, d.a, d.ring(ctx), applicationID, d.now())
+	w, err := d.a.ReadApplicationWebhook(ctx, applicationID)
 
 	switch {
-	case err == nil:
-		return hook, true
 	case ctx.Err() != nil:
 		return OpenedWebhook{}, false
 	case errors.Is(err, alloc.ErrApplicationWebhookNotFound):
@@ -593,34 +607,55 @@ func (d *webhookDeliverer) open(ctx context.Context, applicationID string, due [
 		// only what this turn read is given up on, never a delivery owed to a webhook set
 		// since, and no try is counted, since none was made.
 		for i := range due {
-			if err := d.a.GiveUpWebhookDelivery(ctx, due[i].EventID, "its webhook was removed"); err != nil &&
-				ctx.Err() == nil {
-				d.log.Warn("could not give up on a webhook delivery; it is read again", "application",
-					applicationID, "event", due[i].EventID, "error", err)
+			if err := d.a.GiveUpWebhookDelivery(ctx, due[i].EventID, "its webhook was removed"); err != nil {
+				if ctx.Err() == nil {
+					d.log.Warn("could not give up on a webhook delivery; it is read again", "application",
+						applicationID, "event", due[i].EventID, "error", err)
+				}
+
+				break
 			}
 		}
 
 		return OpenedWebhook{}, false
+	case err != nil:
+		d.log.Warn("could not read an application's webhook; its deliveries wait", "application",
+			applicationID, "error", err)
+
+		return OpenedWebhook{}, false
+	}
+
+	hook, err := openWebhookRow(ctx, d.a, d.ring(ctx), &w, d.now())
+
+	switch {
+	case err == nil:
+		return hook, true
+	case ctx.Err() != nil:
+		return OpenedWebhook{}, false
 	case !errors.Is(err, errWebhookUnopened):
-		// COULD NOT TELL (the ledger, the key's custody) counts against nothing: the turn
-		// ends and the next look reads it again.
+		// COULD NOT TELL (a key service, the host's keys) counts against nothing, and waits
+		// a little behind those that can be sent, so applications whose webhooks cannot be
+		// told open never hold the head of every look, nor ask the key service at each one.
 		d.log.Warn("could not open an application's webhook; its deliveries wait", "application",
 			applicationID, "error", err)
+
+		if err := d.a.PostponeWebhookDeliveries(ctx, alloc.WebhookTry{ApplicationID: applicationID, Version: w.Version,
+			DataKeyID: w.DataKeyID}, d.now().Add(webhookUnreadWait)); err != nil &&
+			ctx.Err() == nil {
+			d.log.Warn("could not postpone an application's webhook deliveries", "application", applicationID,
+				"error", err)
+		}
 
 		return OpenedWebhook{}, false
 	}
 
 	// A WEBHOOK WHOSE VALUES DO NOT OPEN counts as a failed try of what it is owed, so one
 	// that never opens is given up on after its tries and reported, never owed for ever,
-	// and one that opens again (a key file put back) is delivered. It is the webhook as
-	// it stands, by its version and data key, that failed.
+	// and one that opens again (a key file put back) is delivered. It is the row that was
+	// read and failed, by its version and data key, that is charged: a webhook set since
+	// is owed nothing of it.
 	d.log.Warn("an application's webhook could not be opened; its deliveries wait", "application",
 		applicationID, "error", err)
-
-	w, readErr := d.a.ReadApplicationWebhook(ctx, applicationID)
-	if readErr != nil {
-		return OpenedWebhook{}, false
-	}
 
 	d.retry(ctx, alloc.WebhookTry{ApplicationID: applicationID, Version: w.Version, DataKeyID: w.DataKeyID},
 		&due[0], "its webhook could not be opened")
@@ -634,10 +669,13 @@ func (d *webhookDeliverer) deliver(ctx context.Context, hook *OpenedWebhook, w *
 	if w.Payload == "" {
 		// AN EVENT THE LOG NO LONGER HOLDS has nothing to send, and is given up on rather
 		// than owed for ever, counting no try.
-		if err := d.a.GiveUpWebhookDelivery(ctx, w.EventID, "its event is no longer kept"); err != nil &&
-			ctx.Err() == nil {
-			d.log.Warn("could not give up on a webhook delivery; it is read again", "application",
-				w.ApplicationID, "event", w.EventID, "error", err)
+		if err := d.a.GiveUpWebhookDelivery(ctx, w.EventID, "its event is no longer kept"); err != nil {
+			if ctx.Err() == nil {
+				d.log.Warn("could not give up on a webhook delivery; it is read again", "application",
+					w.ApplicationID, "event", w.EventID, "error", err)
+			}
+
+			return false
 		}
 
 		return true
@@ -661,9 +699,7 @@ func (d *webhookDeliverer) deliver(ctx context.Context, hook *OpenedWebhook, w *
 
 	signature, err := appevent.Sign(hook.Secrets(), w.EventID, at, []byte(w.Payload))
 	if err != nil {
-		d.settle(ctx, try, w, false, "its webhook has no secret to sign with")
-
-		return true
+		return d.settle(ctx, try, w, false, "its webhook has no secret to sign with")
 	}
 
 	header := http.Header{}
@@ -677,15 +713,11 @@ func (d *webhookDeliverer) deliver(ctx context.Context, hook *OpenedWebhook, w *
 
 	switch {
 	case err == nil:
-		d.settle(ctx, try, w, true, "")
-
-		return true
+		return d.settle(ctx, try, w, true, "")
 	case ctx.Err() != nil:
 		return false
 	case errors.Is(err, alerts.ErrPermanent):
-		d.settle(ctx, try, w, false, webhookFailureText(err))
-
-		return true
+		return d.settle(ctx, try, w, false, webhookFailureText(err))
 	default:
 		d.retry(ctx, try, w, webhookFailureText(err))
 
@@ -711,22 +743,31 @@ func (d *webhookDeliverer) retry(ctx context.Context, webhook alloc.WebhookTry, 
 	}
 }
 
-// settle ends w by its try's answer, delivered or given up on, while webhook stands.
+// settle ends w by its try's answer, delivered or given up on, while webhook stands, and
+// says whether its answer was recorded: a turn whose answers are not recorded ends, never
+// sending the same deliveries again while it lasts. An answer the fence refused, the
+// webhook having moved, is recorded as nothing to record.
 func (d *webhookDeliverer) settle(ctx context.Context, webhook alloc.WebhookTry, w *alloc.WebhookDelivery,
 	delivered bool, why string,
-) {
+) bool {
 	ended, err := d.a.SettleWebhookDelivery(ctx, webhook, w.EventID, delivered, why)
 
 	switch {
-	case err != nil && ctx.Err() == nil:
-		// DELIVERED AND NOT RECORDED: the next pass sends it again, and the receiver
-		// deduplicates it by its webhook-id.
-		d.log.Warn("could not record a webhook delivery's end; it may be sent again", "application",
-			w.ApplicationID, "event", w.EventID, "error", err)
+	case err != nil:
+		if ctx.Err() == nil {
+			// DELIVERED AND NOT RECORDED: a later look sends it again, and the receiver
+			// deduplicates it by its webhook-id.
+			d.log.Warn("could not record a webhook delivery's end; it may be sent again", "application",
+				w.ApplicationID, "event", w.EventID, "error", err)
+		}
+
+		return false
 	case ended && !delivered:
 		d.log.Warn("gave up on an application's webhook delivery; it is reported, and never sent again",
 			"application", w.ApplicationID, "event", w.EventID, "why", why)
 	}
+
+	return true
 }
 
 // webhookRetryAfter is the wait after a delivery's attempts-th failed try: the first

@@ -716,8 +716,13 @@ func (a *Allocator) ExistingDataKey(ctx context.Context, domain, owner string) (
 // ErrNoDataKey. A copy of the ledger taken before still holds it, which the sealing
 // ADR names.
 func (a *Allocator) ShredDataKey(ctx context.Context, domain, owner, by string) error {
-	if strings.TrimSpace(by) == "" {
+	switch {
+	case strings.TrimSpace(by) == "":
 		return fmt.Errorf("%w: a shred names who asked", ErrSealingKeyRefused)
+	case domain == applicationWebhooksDomain:
+		// A WEBHOOK'S DATA KEY IS SHREDDED WITH ITS WEBHOOK, never apart from it, so no
+		// webhook names a data key that is gone.
+		return fmt.Errorf("%w: an application's webhook data key is shredded with its webhook", ErrSealingKeyRefused)
 	}
 
 	return a.db.Tx(ctx, func(tx *sql.Tx) error {

@@ -83,6 +83,9 @@ const (
 	// ReleaseContextUnavailable is a session that starts from a version kept in a store this
 	// control plane is not configured with (#1023): none of its asking again restores it.
 	ReleaseContextUnavailable ReleaseReason = "context_unavailable"
+	// ReleaseSiteNotOffered is a session not yet recorded running, at a site
+	// server.browsers.sites no longer names.
+	ReleaseSiteNotOffered ReleaseReason = "site_not_offered"
 	// ReleaseKeepAlive is a keep-alive session whose probe has answered, or could not
 	// (#1032): its run is over, and it saves only on a proved sign-in.
 	ReleaseKeepAlive ReleaseReason = "keep_alive"
@@ -92,7 +95,8 @@ const (
 func (r ReleaseReason) Valid() bool {
 	switch r {
 	case ReleaseExplicit, ReleaseIdleTimeout, ReleaseAbsoluteTimeout, ReleaseApplicationRemoved,
-		ReleaseFailedStart, ReleaseOperator, ReleaseContextDeleted, ReleaseContextUnavailable, ReleaseKeepAlive:
+		ReleaseFailedStart, ReleaseOperator, ReleaseContextDeleted, ReleaseContextUnavailable,
+		ReleaseSiteNotOffered, ReleaseKeepAlive:
 		return true
 	default:
 		return false

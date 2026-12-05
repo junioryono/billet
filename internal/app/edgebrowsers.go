@@ -300,7 +300,7 @@ type cdpLedger interface {
 	// AdmitBrowserView is a live view's last admission, and MarkBrowserViewOpened the
 	// record of its open once the edge upgraded its viewer (#1028).
 	AdmitBrowserView(ctx context.Context, applicationID, id, sessionID, computeID string) (browser.Session, error)
-	MarkBrowserViewOpened(ctx context.Context, applicationID, id string) error
+	MarkBrowserViewOpened(ctx context.Context, applicationID, id, sessionID string) error
 	// The embed origins a session's viewer page may be framed by (#1026).
 	BrowserSessionEmbedOrigins(ctx context.Context, id string) ([]string, error)
 }
@@ -407,7 +407,16 @@ func (e *edgeBrowserCDP) OpenView(ctx context.Context, ref edge.ViewRef) (*edge.
 
 	return &edge.ViewStream{Stream: o.stream, Life: o.life, Abort: o.abort, End: o.end,
 		Opened: func(ctx context.Context) error {
-			return e.a.MarkBrowserViewOpened(ctx, ref.ApplicationID, ref.ViewID)
+			err := e.a.MarkBrowserViewOpened(ctx, ref.ApplicationID, ref.ViewID, ref.SessionID)
+
+			switch {
+			case errors.Is(err, alloc.ErrBrowserLiveViewNotFound):
+				return edge.ErrViewEnded
+			case errors.Is(err, alloc.ErrBrowserViewNotRunning):
+				return edge.ErrViewMoved
+			}
+
+			return err
 		}}, nil
 }
 

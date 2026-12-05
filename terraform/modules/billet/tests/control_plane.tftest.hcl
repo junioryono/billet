@@ -1073,3 +1073,158 @@ run "a_fractional_root_volume_is_refused" {
 
   expect_failures = [var.root_volume_gib]
 }
+
+# THE SEALING KEYS' GRANT (#1024, #1060) IS THE THREE OPERATIONS BILLET CALLS ON EXACTLY
+# THE KEYS GIVEN: the committed rendering of internal/awspolicy's statement, its
+# placeholder replaced by the list, so two keys are two resources and nothing else.
+run "sealing_keys_are_granted_three_operations_and_nothing_else" {
+  command = plan
+
+  module {
+    source = "./modules/control-plane-ec2-sqlite"
+  }
+
+  variables {
+    name              = "billet-test"
+    vpc_id            = "vpc-0f0f0f0f0f0f0f0f0"
+    subnet_id         = "subnet-0e0e0e0e0e0e0e0e0"
+    availability_zone = "us-east-1a"
+    vpc_cidr          = "10.0.0.0/16"
+    subnet_in_vpc_ok  = true
+    # GIVEN OUT OF ORDER, so the rendering's sort() is what puts them in the generator's.
+    sealing_kms_key_arns = [
+      "arn:aws:kms:us-east-1:123456789012:key/mrk-0123456789abcdef0123456789abcdef",
+      "arn:aws:kms:us-east-1:123456789012:key/11111111-2222-3333-4444-555555555555",
+    ]
+  }
+
+  assert {
+    condition = jsondecode(aws_iam_role_policy.sealing[0].policy).Statement == [{
+      Sid    = "BilletSealingKeys"
+      Effect = "Allow"
+      Action = ["kms:Decrypt", "kms:Encrypt", "kms:GenerateDataKey"]
+      Resource = [
+        "arn:aws:kms:us-east-1:123456789012:key/11111111-2222-3333-4444-555555555555",
+        "arn:aws:kms:us-east-1:123456789012:key/mrk-0123456789abcdef0123456789abcdef",
+      ]
+    }]
+    error_message = "the sealing grant must be kms:Decrypt, kms:Encrypt and kms:GenerateDataKey on exactly the keys given"
+  }
+
+  assert {
+    condition     = aws_iam_role_policy.sealing[0].role == "billet-test-control-plane"
+    error_message = "the sealing grant must land on the role the controller runs with"
+  }
+}
+
+run "no_sealing_keys_no_sealing_grant" {
+  command = plan
+
+  module {
+    source = "./modules/control-plane-ec2-sqlite"
+  }
+
+  variables {
+    name              = "billet-test"
+    vpc_id            = "vpc-0f0f0f0f0f0f0f0f0"
+    subnet_id         = "subnet-0e0e0e0e0e0e0e0e0"
+    availability_zone = "us-east-1a"
+    vpc_cidr          = "10.0.0.0/16"
+    subnet_in_vpc_ok  = true
+  }
+
+  assert {
+    condition     = length(aws_iam_role_policy.sealing) == 0
+    error_message = "a control plane naming no sealing key in KMS needs no KMS grant"
+  }
+}
+
+run "a_sealing_key_alias_is_refused" {
+  command = plan
+
+  module {
+    source = "./modules/control-plane-ec2-sqlite"
+  }
+
+  variables {
+    name                 = "billet-test"
+    vpc_id               = "vpc-0f0f0f0f0f0f0f0f0"
+    subnet_id            = "subnet-0e0e0e0e0e0e0e0e0"
+    availability_zone    = "us-east-1a"
+    vpc_cidr             = "10.0.0.0/16"
+    subnet_in_vpc_ok     = true
+    sealing_kms_key_arns = ["arn:aws:kms:us-east-1:123456789012:alias/billet"]
+  }
+
+  expect_failures = [var.sealing_kms_key_arns]
+}
+
+run "a_supplied_profile_names_the_role_its_sealing_grant_lands_on" {
+  command = plan
+
+  module {
+    source = "./modules/control-plane-ec2-sqlite"
+  }
+
+  variables {
+    name                    = "billet-test"
+    vpc_id                  = "vpc-0f0f0f0f0f0f0f0f0"
+    subnet_id               = "subnet-0e0e0e0e0e0e0e0e0"
+    availability_zone       = "us-east-1a"
+    vpc_cidr                = "10.0.0.0/16"
+    subnet_in_vpc_ok        = true
+    create_instance_profile = false
+    instance_profile_name   = "fleet-node"
+    sealing_kms_key_arns    = ["arn:aws:kms:us-east-1:123456789012:key/11111111-2222-3333-4444-555555555555"]
+  }
+
+  expect_failures = [var.sealing_kms_key_arns]
+}
+
+# A SUPPLIED PROFILE'S ROLE CARRIES THE SEALING GRANT, named beside it: the role the
+# controller runs with.
+run "a_supplied_profiles_role_carries_its_sealing_grant" {
+  command = plan
+
+  module {
+    source = "./modules/control-plane-ec2-sqlite"
+  }
+
+  variables {
+    name                       = "billet-test"
+    vpc_id                     = "vpc-0f0f0f0f0f0f0f0f0"
+    subnet_id                  = "subnet-0e0e0e0e0e0e0e0e0"
+    availability_zone          = "us-east-1a"
+    vpc_cidr                   = "10.0.0.0/16"
+    subnet_in_vpc_ok           = true
+    create_instance_profile    = false
+    instance_profile_name      = "fleet-node"
+    instance_profile_role_name = "fleet-node-role"
+    sealing_kms_key_arns       = ["arn:aws:kms:us-east-1:123456789012:key/11111111-2222-3333-4444-555555555555"]
+  }
+
+  assert {
+    condition     = aws_iam_role_policy.sealing[0].role == "fleet-node-role" && output.sealing_role_name == "fleet-node-role"
+    error_message = "the sealing grant must land on the role behind the supplied profile"
+  }
+}
+
+run "a_sealing_key_outside_its_regions_partition_is_refused" {
+  command = plan
+
+  module {
+    source = "./modules/control-plane-ec2-sqlite"
+  }
+
+  variables {
+    name                 = "billet-test"
+    vpc_id               = "vpc-0f0f0f0f0f0f0f0f0"
+    subnet_id            = "subnet-0e0e0e0e0e0e0e0e0"
+    availability_zone    = "us-east-1a"
+    vpc_cidr             = "10.0.0.0/16"
+    subnet_in_vpc_ok     = true
+    sealing_kms_key_arns = ["arn:aws-us-gov:kms:us-east-1:123456789012:key/11111111-2222-3333-4444-555555555555"]
+  }
+
+  expect_failures = [var.sealing_kms_key_arns]
+}

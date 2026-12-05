@@ -1,6 +1,7 @@
 package alloc
 
 import (
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"strings"
@@ -11,6 +12,7 @@ import (
 	"github.com/junioryono/billet/internal/appevent"
 	"github.com/junioryono/billet/internal/browser"
 	"github.com/junioryono/billet/internal/sealing"
+	"github.com/junioryono/billet/internal/state"
 	"github.com/junioryono/billet/internal/workspace"
 )
 
@@ -380,7 +382,6 @@ func TestALiveViewsOpenIsToldOnlyOnceItOpened(t *testing.T) {
 		}
 
 		before := len(eventsOf(t, r.a, r.app.ID))
-		lastUse := sessionOf(t, r.a, r.session.ID).LastActivity
 
 		*r.now = r.now.Add(time.Second)
 
@@ -399,10 +400,6 @@ func TestALiveViewsOpenIsToldOnlyOnceItOpened(t *testing.T) {
 
 		if got := eventsOf(t, r.a, r.app.ID); len(got) != before {
 			t.Errorf("%s: a refused open told %v", name, typesOf(got[before:]))
-		}
-
-		if use := sessionOf(t, r.a, r.session.ID).LastActivity; !use.Equal(lastUse) {
-			t.Errorf("%s: a refused open recorded a use at %v", name, use)
 		}
 	}
 
@@ -428,7 +425,7 @@ func TestALiveViewsOpenIsToldOnlyOnceItOpened(t *testing.T) {
 	}
 
 	// ANOTHER APPLICATION'S RECORD OF IT IS REFUSED, and records nothing.
-	if err := wantErr(r.a.MarkBrowserViewOpened(t.Context(), strings.Repeat("6", 32), v.ID),
+	if err := wantErr(r.a.MarkBrowserViewOpened(t.Context(), strings.Repeat("6", 32), v.ID, r.session.ID),
 		ErrBrowserLiveViewNotFound); err != nil {
 		t.Errorf("another application's record: %v", err)
 	}
@@ -439,7 +436,7 @@ func TestALiveViewsOpenIsToldOnlyOnceItOpened(t *testing.T) {
 
 	// OPENED: told once, however often its viewer reopens.
 	for i := range 3 {
-		if err := r.a.MarkBrowserViewOpened(t.Context(), r.app.ID, v.ID); err != nil {
+		if err := r.a.MarkBrowserViewOpened(t.Context(), r.app.ID, v.ID, r.session.ID); err != nil {
 			t.Fatalf("record %d: %v", i, err)
 		}
 	}
@@ -456,7 +453,7 @@ func TestALiveViewsOpenIsToldOnlyOnceItOpened(t *testing.T) {
 		t.Fatalf("mint: %v", err)
 	}
 
-	if err := r.a.MarkBrowserViewOpened(t.Context(), r.app.ID, other.ID); err != nil {
+	if err := r.a.MarkBrowserViewOpened(t.Context(), r.app.ID, other.ID, r.session.ID); err != nil {
 		t.Fatalf("the second token's record: %v", err)
 	}
 
@@ -777,7 +774,7 @@ func TestTheStreamIsDenseAndOutlivesItsLog(t *testing.T) {
 		t.Fatalf("the page after 15 is %+v, %v", page, err)
 	}
 
-	// SETTLE ALL BUT ONE, THEN FORGET EVERYTHING OLDER THAN AN HOUR AHEAD.
+	// GIVE UP ON ALL BUT ONE, THEN FORGET EVERYTHING OLDER THAN AN HOUR AHEAD.
 	due, err := a.DueWebhookDeliveries(t.Context(), app.ID, time.Now().Add(time.Minute), told)
 	if err != nil || len(due) != told {
 		t.Fatalf("owed %d, %v", len(due), err)
@@ -789,27 +786,37 @@ func TestTheStreamIsDenseAndOutlivesItsLog(t *testing.T) {
 		}
 	}
 
-	// NOTHING NEWER THAN THE CUTOFF IS FORGOTTEN.
+	// NOTHING NEWER THAN THE CUTOFF IS FORGOTTEN, OR GIVEN UP ON.
 	if n, err := a.ForgetApplicationEventsBefore(t.Context(), time.Now().Add(-time.Hour)); err != nil || n != 0 {
 		t.Fatalf("a cutoff an hour ago forgot %d events, %v", n, err)
+	}
+
+	if d, err := a.WebhookDeliveryOf(t.Context(), due[0].EventID); err != nil || d.State != DeliveryPending {
+		t.Fatalf("a cutoff an hour ago left the delivery owed %+v, %v", d, err)
 	}
 
 	if n, err := a.ForgetWebhookDeliveriesBefore(t.Context(), time.Now().Add(-time.Hour)); err != nil || n != 0 {
 		t.Fatalf("a cutoff an hour ago forgot %d deliveries, %v", n, err)
 	}
 
+	// WHAT IS STILL OWED PAST ITS EVENT'S RETENTION IS GIVEN UP ON, counting no try, and its
+	// event forgotten with the rest: nothing is kept for ever for a webhook that never opens.
 	forgot, err := a.ForgetApplicationEventsBefore(t.Context(), time.Now().Add(time.Hour))
-	if err != nil || forgot != told-1 {
-		t.Fatalf("forgot %d events, %v; want every one but the one still owed", forgot, err)
+	if err != nil || forgot != told {
+		t.Fatalf("forgot %d events, %v; want every one", forgot, err)
 	}
 
-	if n, err := a.ForgetWebhookDeliveriesBefore(t.Context(), time.Now().Add(time.Hour)); err != nil || n != told-1 {
+	if d, err := a.WebhookDeliveryOf(t.Context(), due[0].EventID); err != nil || d.State != DeliveryFailed ||
+		d.Attempts != 0 || d.LastError != deliveryOutlivedItsEvent {
+		t.Fatalf("a delivery owed past its event's retention reads %+v, %v", d, err)
+	}
+
+	if n, err := a.ForgetWebhookDeliveriesBefore(t.Context(), time.Now().Add(time.Hour)); err != nil || n != told {
 		t.Fatalf("forgot %d deliveries, %v", n, err)
 	}
 
-	left, err := a.ApplicationEventsAfter(t.Context(), app.ID, 0, 100)
-	if err != nil || len(left) != 1 || left[0].ID != due[0].EventID {
-		t.Fatalf("the log keeps %+v, %v; want the event still owed", left, err)
+	if left, err := a.ApplicationEventsAfter(t.Context(), app.ID, 0, 100); err != nil || len(left) != 0 {
+		t.Fatalf("the log keeps %+v, %v", left, err)
 	}
 
 	if _, err := a.QueueWebhookTest(t.Context(), app.ID, "operator ops"); err != nil {
@@ -1008,5 +1015,354 @@ func TestASaveLostBeforeItsSessionStartedIsNotTold(t *testing.T) {
 
 	if got := eventsOf(t, a, app.ID); len(got) != 0 {
 		t.Fatalf("a session that never started told %v", typesOf(got))
+	}
+}
+
+// withWebhook sets app's webhook, sealed values standing in, and answers the try a
+// delivery to it would name.
+func withWebhook(t *testing.T, a *Allocator, app Application) WebhookTry {
+	t.Helper()
+
+	ring, _, keyID := keyed(t, a)
+
+	return withWebhookUnder(t, a, app, ring, keyID)
+}
+
+// withWebhookUnder is withWebhook under a sealing key already minted.
+func withWebhookUnder(t *testing.T, a *Allocator, app Application, ring sealing.Ring, keyID string) WebhookTry {
+	t.Helper()
+
+	dk, err := webhookKey(t, a, ring, keyID, app.ID)
+	if err != nil {
+		t.Fatalf("RecordApplicationWebhookDataKey: %v", err)
+	}
+
+	version, err := a.PutApplicationWebhook(t.Context(), SealedWebhook{ApplicationID: app.ID, DataKeyID: dk.ID,
+		SealedURL: "u", SealedSecret: "s"}, WebhookSet, "operator ops")
+	if err != nil {
+		t.Fatalf("PutApplicationWebhook: %v", err)
+	}
+
+	return WebhookTry{ApplicationID: app.ID, Version: version, DataKeyID: dk.ID}
+}
+
+// AN EVENT TOLD WHILE ITS WEBHOOK WAITS OUT A FAILED TRY WAITS WITH IT, and a webhook set
+// over it starts what it owes afresh: due at once, with no tries spent.
+func TestANewEventJoinsItsDestinationsWaitAndASetStartsAfresh(t *testing.T) {
+	now := time.Date(2026, 12, 4, 12, 0, 0, 0, time.UTC)
+	clock := func() time.Time { return now }
+
+	a, _ := newBrowserAllocator(t, clock)
+	app := newApp(t, a)
+	try := withWebhook(t, a, app)
+
+	first, err := a.QueueWebhookTest(t.Context(), app.ID, "operator ops")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	wait := now.Add(time.Hour)
+
+	if _, err := a.RetryWebhookDeliveries(t.Context(), try, now, wait, "it timed out", 10); err != nil {
+		t.Fatalf("RetryWebhookDeliveries: %v", err)
+	}
+
+	now = now.Add(time.Minute)
+
+	// AN EVENT OF ITS SESSIONS', as any change tells one: an operator's test wakes what is
+	// owed, which TestAPostponedWebhookWaitsAndATestWakesIt holds.
+	var second string
+
+	if err := a.db.Tx(t.Context(), func(tx *sql.Tx) error {
+		second, err = a.appendEventIDTx(t.Context(), state.WriteQueries(tx), appevent.Event{ApplicationID: app.ID,
+			Type: appevent.SessionStarted})
+
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	if d, err := a.WebhookDeliveryOf(t.Context(), second); err != nil || !d.NextAt.Equal(wait) || d.Attempts != 0 {
+		t.Fatalf("an event told during its destination's wait is due %v, %v (%+v)", d.NextAt, err, d)
+	}
+
+	if due, err := a.DueWebhookDeliveries(t.Context(), app.ID, now, 10); err != nil || len(due) != 0 {
+		t.Fatalf("owed during the wait: %+v, %v", due, err)
+	}
+
+	// A WEBHOOK SET OVER IT STARTS WHAT IT OWES AFRESH.
+	if _, err := a.PutApplicationWebhook(t.Context(), SealedWebhook{ApplicationID: app.ID, PriorVersion: try.Version,
+		DataKeyID: try.DataKeyID, SealedURL: "u2", SealedSecret: "s2"}, WebhookSet, "operator ops"); err != nil {
+		t.Fatalf("PutApplicationWebhook: %v", err)
+	}
+
+	due, err := a.DueWebhookDeliveries(t.Context(), app.ID, now, 10)
+	if err != nil || len(due) != 2 || due[0].EventID != first || due[0].Attempts != 0 || due[1].EventID != second {
+		t.Fatalf("after a set, owed now: %+v, %v", due, err)
+	}
+
+	if d, err := a.WebhookDeliveryOf(t.Context(), first); err != nil || d.LastError != "" || !d.NextAt.Equal(now) {
+		t.Fatalf("after a set the first reads %+v, %v", d, err)
+	}
+
+	// A ROTATION IS THE SAME DESTINATION, and keeps its wait.
+	if _, err := a.RetryWebhookDeliveries(t.Context(), WebhookTry{ApplicationID: app.ID, Version: try.Version + 1,
+		DataKeyID: try.DataKeyID}, now, wait.Add(time.Hour), "it timed out", 10); err != nil {
+		t.Fatalf("RetryWebhookDeliveries: %v", err)
+	}
+
+	if _, err := a.PutApplicationWebhook(t.Context(), SealedWebhook{ApplicationID: app.ID,
+		PriorVersion: try.Version + 1, DataKeyID: try.DataKeyID, SealedURL: "u2", SealedSecret: "s3",
+		SealedPriorSecret: "s2", PriorUntil: now.Add(time.Hour)}, WebhookRotate, "operator ops"); err != nil {
+		t.Fatalf("PutApplicationWebhook: %v", err)
+	}
+
+	if due, err := a.DueWebhookDeliveries(t.Context(), app.ID, now, 10); err != nil || len(due) != 0 {
+		t.Fatalf("a rotation started the wait again: %+v, %v", due, err)
+	}
+}
+
+// A WEBHOOK BILLET COULD NOT TELL OPENS IS POSTPONED, counting no try, behind an
+// application owed since, and only while it stands; an operator's test is due at once,
+// alone, and its destination answering wakes everything else its webhook is owed, its
+// tries as they are.
+func TestAPostponedWebhookWaitsAndATestWakesIt(t *testing.T) {
+	now := time.Date(2026, 12, 4, 12, 0, 0, 0, time.UTC)
+	clock := func() time.Time { return now }
+
+	a, _ := newBrowserAllocator(t, clock)
+	ring, _, keyID := keyed(t, a)
+	stuck := newApp(t, a)
+
+	other, err := a.CreateApplication(t.Context(), NewApplication{Name: "frontend",
+		Owner:  ApplicationOwner{ID: 4242, Login: "acme", Type: "Organization"},
+		Quotas: appQuotas, Ceilings: appCeilings, By: "operator ops"})
+	if err != nil {
+		t.Fatalf("CreateApplication: %v", err)
+	}
+
+	try := withWebhookUnder(t, a, stuck, ring, keyID)
+	withWebhookUnder(t, a, other, ring, keyID)
+
+	first, err := a.QueueWebhookTest(t.Context(), stuck.ID, "operator ops")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// A FAILED TRY BEFORE, so the test's wake is seen to keep its tries.
+	if _, err := a.RetryWebhookDeliveries(t.Context(), try, now, now, "it timed out", 10); err != nil {
+		t.Fatal(err)
+	}
+
+	now = now.Add(time.Second)
+
+	if _, err := a.QueueWebhookTest(t.Context(), other.ID, "operator ops"); err != nil {
+		t.Fatal(err)
+	}
+
+	// A POSTPONE OF A WEBHOOK THAT NO LONGER STANDS MOVES NOTHING.
+	if err := a.PostponeWebhookDeliveries(t.Context(), WebhookTry{ApplicationID: stuck.ID, Version: try.Version + 1,
+		DataKeyID: try.DataKeyID}, now.Add(time.Minute)); err != nil {
+		t.Fatalf("PostponeWebhookDeliveries: %v", err)
+	}
+
+	if d, err := a.WebhookDeliveryOf(t.Context(), first); err != nil || !d.NextAt.Equal(now.Add(-time.Second)) {
+		t.Fatalf("a postpone of a webhook that no longer stands moved it to %v, %v", d.NextAt, err)
+	}
+
+	if err := a.PostponeWebhookDeliveries(t.Context(), try, now.Add(time.Minute)); err != nil {
+		t.Fatalf("PostponeWebhookDeliveries: %v", err)
+	}
+
+	if d, err := a.WebhookDeliveryOf(t.Context(), first); err != nil || d.Attempts != 1 ||
+		!d.NextAt.Equal(now.Add(time.Minute)) {
+		t.Fatalf("a postponed delivery reads %+v, %v", d, err)
+	}
+
+	if owed, err := a.ApplicationsOwedDeliveries(t.Context(), now, 10); err != nil || len(owed) != 1 ||
+		owed[0] != other.ID {
+		t.Fatalf("owed %v, %v; want the other application alone", owed, err)
+	}
+
+	// A POSTPONE NEVER BRINGS ONE FORWARD.
+	if err := a.PostponeWebhookDeliveries(t.Context(), try, now); err != nil {
+		t.Fatal(err)
+	}
+
+	if d, err := a.WebhookDeliveryOf(t.Context(), first); err != nil || !d.NextAt.Equal(now.Add(time.Minute)) {
+		t.Fatalf("a postpone to sooner moved it to %v, %v", d.NextAt, err)
+	}
+
+	// AN OPERATOR'S TEST IS DUE NOW, ALONE: one that fails is its own try, never the
+	// backlog's.
+	test, err := a.QueueWebhookTest(t.Context(), stuck.ID, "operator ops")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	due, err := a.DueWebhookDeliveries(t.Context(), stuck.ID, now, 10)
+	if err != nil || len(due) != 1 || due[0].EventID != test {
+		t.Fatalf("after a test, owed now: %+v, %v; want the test alone", due, err)
+	}
+
+	// ITS DESTINATION ANSWERING WAKES WHAT WAITED, its tries as they are.
+	if ended, err := a.SettleWebhookDelivery(t.Context(), try, test, true, ""); err != nil || !ended {
+		t.Fatalf("SettleWebhookDelivery: %v, %v", ended, err)
+	}
+
+	due, err = a.DueWebhookDeliveries(t.Context(), stuck.ID, now, 10)
+	if err != nil || len(due) != 1 || due[0].EventID != first || due[0].Attempts != 1 {
+		t.Fatalf("after its destination answered, owed now: %+v, %v", due, err)
+	}
+}
+
+// THE APPLICATION OWED LONGEST IS LOOKED AT FIRST, whatever its id.
+func TestTheApplicationOwedLongestIsLookedAtFirst(t *testing.T) {
+	now := time.Date(2026, 12, 4, 12, 0, 0, 0, time.UTC)
+	clock := func() time.Time { return now }
+
+	a, _ := newBrowserAllocator(t, clock)
+	ring, _, keyID := keyed(t, a)
+	one := newApp(t, a)
+
+	two, err := a.CreateApplication(t.Context(), NewApplication{Name: "frontend",
+		Owner:  ApplicationOwner{ID: 4242, Login: "acme", Type: "Organization"},
+		Quotas: appQuotas, Ceilings: appCeilings, By: "operator ops"})
+	if err != nil {
+		t.Fatalf("CreateApplication: %v", err)
+	}
+
+	withWebhookUnder(t, a, one, ring, keyID)
+	withWebhookUnder(t, a, two, ring, keyID)
+
+	// THE ONE WHOSE ID SORTS LATER IS OWED FIRST, so an order by id alone is wrong.
+	earlier, later := one, two
+	if earlier.ID < later.ID {
+		earlier, later = later, earlier
+	}
+
+	if _, err := a.QueueWebhookTest(t.Context(), earlier.ID, "operator ops"); err != nil {
+		t.Fatal(err)
+	}
+
+	now = now.Add(time.Minute)
+
+	if _, err := a.QueueWebhookTest(t.Context(), later.ID, "operator ops"); err != nil {
+		t.Fatal(err)
+	}
+
+	owed, err := a.ApplicationsOwedDeliveries(t.Context(), now, 10)
+	if err != nil || len(owed) != 2 || owed[0] != earlier.ID || owed[1] != later.ID {
+		t.Fatalf("owed %v, %v; want %s, then %s", owed, err, earlier.ID, later.ID)
+	}
+
+	if owed, err := a.ApplicationsOwedDeliveries(t.Context(), now, 1); err != nil || len(owed) != 1 ||
+		owed[0] != earlier.ID {
+		t.Fatalf("a look of one is %v, %v", owed, err)
+	}
+}
+
+// A VIEW'S OPEN IS RECORDED ONLY WHILE IT MAY STILL OPEN: its token revoked, its key
+// revoked, its application removed or its session asked to release since its admission
+// records nothing and tells nothing.
+func TestAViewsOpenIsRecordedOnlyWhileItMayStillOpen(t *testing.T) {
+	for name, c := range map[string]struct {
+		turn func(r *viewRig, v browser.LiveView)
+		want error
+	}{
+		"the token revoked": {func(r *viewRig, v browser.LiveView) {
+			if _, err := r.a.RevokeBrowserLiveView(t.Context(), v.ID, r.app.ID, r.key.ID, "application"); err != nil {
+				t.Fatalf("RevokeBrowserLiveView: %v", err)
+			}
+		}, ErrBrowserLiveViewNotFound},
+		"its key revoked": {func(r *viewRig, _ browser.LiveView) {
+			if _, err := r.a.RevokeApplicationKey(t.Context(), r.key.ID, ApplicationKeyRevoked, "operator ops"); err != nil {
+				t.Fatalf("RevokeApplicationKey: %v", err)
+			}
+		}, ErrBrowserLiveViewNotFound},
+		"its application removed": {func(r *viewRig, _ browser.LiveView) {
+			if _, err := r.a.RemoveApplication(t.Context(), r.app.ID, "operator ops"); err != nil {
+				t.Fatalf("RemoveApplication: %v", err)
+			}
+		}, ErrBrowserLiveViewNotFound},
+		"its session asked to release": {func(r *viewRig, _ browser.LiveView) {
+			if err := r.a.RequestBrowserRelease(t.Context(), r.session.ID, browser.ReleaseExplicit,
+				"application"); err != nil {
+				t.Fatalf("RequestBrowserRelease: %v", err)
+			}
+		}, ErrBrowserViewNotRunning},
+		// ITS SESSION'S END TOOK THE TOKEN WITH IT: the session's stop, not the token's end.
+		"its session ended": {func(r *viewRig, _ browser.LiveView) {
+			computeGone(t, r.a, sessionOf(t, r.a, r.session.ID))
+
+			if got := sessionOf(t, r.a, r.session.ID); got.State == browser.StateRunning {
+				t.Fatalf("the session still runs, so the case proves nothing")
+			}
+		}, ErrBrowserViewNotRunning},
+	} {
+		r := newViewRig(t)
+
+		v, err := r.mint(t, hashOf("view-1"), browser.ViewInput)
+		if err != nil {
+			t.Fatalf("%s: mint: %v", name, err)
+		}
+
+		if _, err := r.a.AdmitBrowserView(t.Context(), r.app.ID, v.ID, r.session.ID, r.compute.ID); err != nil {
+			t.Fatalf("%s: AdmitBrowserView: %v", name, err)
+		}
+
+		c.turn(r, v)
+		before := len(eventsOf(t, r.a, r.app.ID))
+
+		if err := wantErr(r.a.MarkBrowserViewOpened(t.Context(), r.app.ID, v.ID, r.session.ID), c.want); err != nil {
+			t.Errorf("%s: %v", name, err)
+		}
+
+		if got := eventsOf(t, r.a, r.app.ID); len(got) != before {
+			t.Errorf("%s: a refused record told %v", name, typesOf(got[before:]))
+		}
+	}
+}
+
+// A SESSION WHOSE SAVE IS KEPT LOST NOTHING: released without a save after its version was
+// made ready, it tells no lost save.
+func TestASessionWhoseSaveIsKeptLostNothing(t *testing.T) {
+	a, epoch := newContextAllocator(t, nil)
+	g := publishedBrowserGolden(t, a, epoch)
+	app := newApp(t, a)
+	ring, _, keyID := keyed(t, a)
+	c := newContext(t, a, app, "user-5")
+	dk := withDataKey(t, a, ring, keyID, c.ID)
+
+	s := runningContextSession(t, a, contextSessionRequest(t, a, app, g, c.ID, true))
+	v := savedVersion(t, a, s, dk.ID)
+
+	if err := a.MarkContextVersionReady(t.Context(), v.ID, 4096, dk.ID); err != nil {
+		t.Fatalf("MarkContextVersionReady: %v", err)
+	}
+
+	if err := a.ReleasedWithoutSave(t.Context(), s.ID, "contexts are not kept"); err != nil {
+		t.Fatalf("ReleasedWithoutSave: %v", err)
+	}
+
+	if got := eventsOf(t, a, app.ID); !sameTypes(got, appevent.SessionStarted, appevent.ContextSaved) {
+		t.Fatalf("a session whose save is kept told %v", typesOf(got))
+	}
+}
+
+// A WEBHOOK'S DATA KEY IS SHREDDED WITH ITS WEBHOOK, never by the generic path.
+func TestAWebhooksDataKeyIsShreddedOnlyWithItsWebhook(t *testing.T) {
+	a, _ := newBrowserAllocator(t, nil)
+	app := newApp(t, a)
+	try := withWebhook(t, a, app)
+
+	if err := a.ShredDataKey(t.Context(), applicationWebhooksDomain, app.ID, "operator ops"); !errors.Is(err,
+		ErrSealingKeyRefused) {
+		t.Fatalf("ShredDataKey of a webhook's data key = %v", err)
+	}
+
+	if dk, err := a.ExistingDataKey(t.Context(), applicationWebhooksDomain, app.ID); err != nil ||
+		dk.ID != try.DataKeyID {
+		t.Fatalf("the webhook's data key reads %+v, %v; want it kept", dk, err)
 	}
 }

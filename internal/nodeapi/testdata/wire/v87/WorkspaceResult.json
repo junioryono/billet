@@ -71,10 +71,6 @@
     },
     "nothing_kept": true
   },
-  "probed": {
-    "answer": "WorkspaceResult.probed.answer",
-    "reason": "WorkspaceResult.probed.reason"
-  },
   "profile_absent": true,
   "secrets_not_received": true,
   "secrets_held": {

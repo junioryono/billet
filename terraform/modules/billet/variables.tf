@@ -353,6 +353,33 @@ variable "backup_kms_key_arn" {
   }
 }
 
+variable "sealing_kms_key_arns" {
+  description = "The ARNs of the AWS KMS keys the control plane's sealing keys are held in (`billet sealing key init --kms`), granted kms:GenerateDataKey, kms:Encrypt and kms:Decrypt on the role the controller runs with, and nothing else. In this root that is the fleet's node role, so any host carrying it could open every value sealed under the keys: attach the fleet's instance profile to the controller alone. Empty grants nothing. List the keys `billet init iam --control-plane-sealing` names; the list's length must be known at plan, since the grant's count is."
+  type        = list(string)
+  default     = []
+  nullable    = false
+
+  # THE RULE BILLET NAMES A KEY BY (config.ValidKMSKeyARN): a literal ARN of at most 2048
+  # bytes, a region of AWS's shape outside the ISO partitions and the European Sovereign
+  # Cloud, and the partition that region's endpoint is in.
+  validation {
+    condition = alltrue([for arn in var.sealing_kms_key_arns :
+      try(length(arn) <= 2048, false) &&
+      can(regex("^arn:(aws|aws-cn|aws-us-gov):kms:[a-z]{2,}(-[a-z]+)+-[0-9]+:[0-9]{12}:key/[A-Za-z0-9-]+$", arn)) &&
+      !strcontains(try(split(":", arn)[3], ""), "-iso") && !startswith(try(split(":", arn)[3], ""), "eusc-") &&
+      try(split(":", arn)[1], "") == (startswith(try(split(":", arn)[3], ""), "cn-") ? "aws-cn" :
+    startswith(try(split(":", arn)[3], ""), "us-gov-") ? "aws-us-gov" : "aws")])
+    error_message = "each of sealing_kms_key_arns must be one KMS key's literal ARN (arn:PARTITION:kms:REGION:ACCOUNT:key/ID), never an alias, in the partition of its region (aws-cn for cn-, aws-us-gov for us-gov-, aws otherwise); billet names no key in the ISO partitions or the European Sovereign Cloud."
+  }
+
+  validation {
+    condition = (length(var.sealing_kms_key_arns) <= 16 &&
+      length(distinct(var.sealing_kms_key_arns)) == length(var.sealing_kms_key_arns) &&
+    length(distinct([for arn in var.sealing_kms_key_arns : try(split(":", arn)[1], "")])) <= 1)
+    error_message = "sealing_kms_key_arns names at most 16 keys (the role's inline policies share IAM's 10,240 characters), each once, and all of them in one partition, which one role is in."
+  }
+}
+
 variable "backup_retention_days" {
   description = "How long a NONCURRENT archive version is kept; the current object of every archive is kept forever, because billet has no delete. Zero creates no lifecycle rule."
   type        = number
@@ -412,7 +439,7 @@ variable "job_instance_profile_role_arn" {
 }
 
 variable "node_permissions_boundary_arn" {
-  description = "A managed policy ARN to set as the node role's permissions boundary, or empty for none. The boundary caps whatever is ever put on the role, inline policies another principal adds included: an operator whose automation may add a deployment-scoped grant to the role for a while (the acceptance matrix puts each run's `billet init iam` policy there) sets one so that grant can never exceed it. It caps every policy this module puts on the role too (the node policy, pass_role, spot and builder, and in the root the controller's backup grant, because there the node role is the control plane's), so it must allow all of them, or backups, spot and PassRole launches are refused. It does not cap job_instance_profile_role_arn, a role the node may pass, which must be bounded or narrower on its own."
+  description = "A managed policy ARN to set as the node role's permissions boundary, or empty for none. The boundary caps whatever is ever put on the role, inline policies another principal adds included: an operator whose automation may add a deployment-scoped grant to the role for a while (the acceptance matrix puts each run's `billet init iam` policy there) sets one so that grant can never exceed it. It caps every policy this module puts on the role too (the node policy, pass_role, spot and builder, and in the root the controller's backup grant and its sealing keys' grant, kms:Decrypt, kms:Encrypt and kms:GenerateDataKey on sealing_kms_key_arns, because there the node role is the control plane's), so it must allow all of them, or backups, spot, PassRole launches and every open of a value sealed under a key in KMS are refused. It does not cap job_instance_profile_role_arn, a role the node may pass, which must be bounded or narrower on its own."
   type        = string
   default     = ""
 

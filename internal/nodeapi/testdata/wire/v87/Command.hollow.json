@@ -177,12 +177,6 @@
       "profile": {
         "size": 0,
         "digest": ""
-      },
-      "probe": {
-        "url": "",
-        "signed_in": "",
-        "signed_out": "",
-        "within_ms": 0
       }
     },
     "home_probe": {

@@ -18,6 +18,7 @@ import (
 	"github.com/junioryono/billet/internal/guestclone"
 	"github.com/junioryono/billet/internal/guesthold"
 	"github.com/junioryono/billet/internal/guestsecrets"
+	"github.com/junioryono/billet/internal/lease"
 	"github.com/junioryono/billet/internal/nodeapi"
 	"github.com/junioryono/billet/internal/provider"
 	"github.com/junioryono/billet/internal/workspace"
@@ -396,7 +397,7 @@ func (r *Runner) goldenBuild(ctx context.Context, cmd nodeapi.WorkspaceCommand, 
 		// ITS BUILD'S NETWORK, AS ITS DECLARATION LISTS IT (#518): an application's build runs
 		// only listed, on GitHub's runner endpoints and its build.egress, which the control
 		// plane held to its ceiling, never open; an empty list is GitHub's endpoints alone.
-		policy, timeout, err := buildOf(app)
+		policy, timeout, err := buildOf(app, cmd.Application.BuildHosts)
 		if err != nil {
 			out.NothingStarted = r.nothingStarted(ctx, name)
 
@@ -438,14 +439,31 @@ func applicationOf(a nodeapi.GoldenApplication) (provider.GoldenApplication, err
 }
 
 // buildOf is what an application's build runs on and within, as its declaration says: the
-// network, its build.egress and GitHub's runner endpoints, listed; and its build.timeout.
-func buildOf(app provider.GoldenApplication) (*egress.Policy, time.Duration, error) {
+// network, its build.egress (with its build.registries' hosts, as its control plane checked
+// them: buildHosts) and GitHub's runner endpoints, listed; and its build.timeout.
+//
+// A REGISTRY'S HOSTS ARE THE PLANE'S, never this billet's own (#1513): the plane held the ones
+// it names to the operator's ceiling, and a node whose billet names others would reach what
+// nobody checked. A declaration naming registries without them is refused, never built on its
+// list alone.
+func buildOf(app provider.GoldenApplication, buildHosts []string) (*egress.Policy, time.Duration, error) {
 	spec, err := goldenspec.Decode([]byte(app.Declaration))
 	if err != nil {
 		return nil, 0, fmt.Errorf("the application's declaration: %w", err)
 	}
 
-	policy, err := egress.Compile(spec.Build.Egress)
+	hosts := spec.Build.Egress
+
+	if len(spec.Build.Registries) > 0 {
+		if len(buildHosts) == 0 {
+			return nil, 0, errors.New("the application's declaration names build.registries, and its control " +
+				"plane sent none of their hosts it checked")
+		}
+
+		hosts = buildHosts
+	}
+
+	policy, err := egress.Compile(hosts)
 	if err != nil {
 		return nil, 0, fmt.Errorf("the application's build.egress: %w", err)
 	}
@@ -543,6 +561,23 @@ func (r *Runner) goldenHeld(ctx context.Context, cmd nodeapi.WorkspaceCommand, o
 		if answer.Reason == "" {
 			answer.Reason = nodeapi.UnfitGuest
 		}
+
+		// WHAT ITS RESOLVER REFUSED IT (#1513), from this node's own record of the build's
+		// guest, so a host its build.egress missed is named rather than discovered. A record this
+		// node could not read is a lower bound of nothing, never nothing refused, said only where
+		// a refused name could explain the failure: a build's own, or one past its timeout.
+		read := false
+
+		if r.egress != nil {
+			if refused, incomplete, ok := r.egress.Refused(name); ok {
+				answer.Refused, answer.RefusedIncomplete = heldRefusals(refused, incomplete)
+				read = true
+			}
+		}
+
+		if !read && (answer.Reason == nodeapi.UnfitBuild || answer.Reason == nodeapi.UnfitTimedOut) {
+			answer.RefusedIncomplete = true
+		}
 	}
 
 	if err := answer.Check(); err != nil {
@@ -552,6 +587,33 @@ func (r *Runner) goldenHeld(ctx context.Context, cmd nodeapi.WorkspaceCommand, o
 	out.Hold = &answer
 
 	return nil
+}
+
+// heldRefusals is what golden_held names of the names a build's resolver refused: those a
+// resolver keeps as themselves (lease.ValidEgressName), a registry's host first, since that is
+// the one a build's declaration missed, and then the rest as the record orders them, most
+// asked first; at most nodeapi.MaxHoldRefused. Incomplete says they are a lower bound: the
+// record was one, or a name was left out.
+func heldRefusals(refused []egress.Refused, incomplete bool) ([]string, bool) {
+	var registries, rest []string
+
+	for _, r := range refused {
+		switch _, ok := config.RegistryOf(r.Name); {
+		case !lease.ValidEgressName(r.Name):
+			incomplete = true
+		case ok:
+			registries = append(registries, r.Name)
+		default:
+			rest = append(rest, r.Name)
+		}
+	}
+
+	names := slices.Concat(registries, rest)
+	if len(names) > nodeapi.MaxHoldRefused {
+		names, incomplete = names[:nodeapi.MaxHoldRefused], true
+	}
+
+	return names, incomplete
 }
 
 // captureApplication captures an application's build, its application and the tokens its

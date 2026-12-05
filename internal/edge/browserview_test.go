@@ -41,6 +41,8 @@ type fakeViews struct {
 	// each answers.
 	marked  int
 	markErr error
+	// markHook, when set, runs as an open is recorded.
+	markHook func()
 	// during, when set, runs as a view opens, after the edge holds its grant.
 	during func()
 	// opensUntil and keyExpires are what the token and its key say, by the source's clock,
@@ -156,11 +158,16 @@ func (f *fakeViews) OpenView(_ context.Context, _ ViewRef) (*ViewStream, *api.Re
 		_ = near.Close()
 	}, Opened: func(context.Context) error {
 		f.mu.Lock()
-		defer f.mu.Unlock()
-
+		hook := f.markHook
 		f.marked++
+		err := f.markErr
+		f.mu.Unlock()
 
-		return f.markErr
+		if hook != nil {
+			hook()
+		}
+
+		return err
 	}}, nil
 }
 
@@ -1105,10 +1112,56 @@ func TestAViewsOpenIsRecordedOnceUpgradedOrItEnds(t *testing.T) {
 
 	_ = s.Close()
 
-	failed := newViewRig(t, false)
-	failed.views.markErr = errors.New("the ledger did not answer")
+	// A RECORD REFUSED ENDS THE VIEW AS WHAT REFUSED IT: its token's end and its session's
+	// stop as themselves, so the viewer does not connect again, and anything else as a
+	// relay lost, which it does.
+	for markErr, want := range map[error]int{
+		errors.New("the ledger did not answer"): websocket.CloseRelayLost,
+		ErrViewEnded:                            websocket.CloseAuthorisationEnded,
+		ErrViewMoved:                            websocket.CloseMoved,
+	} {
+		failed := newViewRig(t, false)
+		failed.views.markErr = markErr
 
-	s, err = failed.open(t, viewToken)
+		s, err := failed.open(t, viewToken)
+		if err != nil {
+			t.Fatalf("open: %v", err)
+		}
+
+		done := make(chan error, 1)
+
+		go func() {
+			_, err := io.ReadAll(s)
+			done <- err
+		}()
+
+		select {
+		case err := <-done:
+			if code := websocket.CloseCode(err); code != want {
+				t.Errorf("a view whose record answered %v closed with %d (%v), want %d", markErr, code, err, want)
+			}
+		case <-time.After(10 * time.Second):
+			t.Fatalf("a view whose record answered %v was never ended", markErr)
+		}
+
+		waitFor(t, func() bool { _, _, aborted, _ := failed.views.counts(); return aborted == 1 })
+
+		if got := failed.views.marks(); got != 1 {
+			t.Errorf("the open was asked to be recorded %d times", got)
+		}
+	}
+}
+
+// A VIEW WHOSE SESSION STOPPED AS ITS OPEN WAS RECORDED SAYS SO, though the ledger answers
+// its token ended: a session's end takes its views' tokens with it.
+func TestAViewWhoseSessionStoppedAsItOpenedSaysSo(t *testing.T) {
+	t.Parallel()
+
+	vr := newViewRig(t, false)
+	vr.views.markErr = ErrViewEnded
+	vr.views.markHook = vr.views.stop
+
+	s, err := vr.open(t, viewToken)
 	if err != nil {
 		t.Fatalf("open: %v", err)
 	}
@@ -1122,17 +1175,61 @@ func TestAViewsOpenIsRecordedOnceUpgradedOrItEnds(t *testing.T) {
 
 	select {
 	case err := <-done:
-		if code := websocket.CloseCode(err); code != websocket.CloseRelayLost {
-			t.Errorf("a view whose open was not recorded closed with %d (%v), want %d", code, err,
-				websocket.CloseRelayLost)
+		if code := websocket.CloseCode(err); code != websocket.CloseMoved {
+			t.Errorf("a view whose session stopped as it opened closed with %d (%v), want %d", code, err,
+				websocket.CloseMoved)
 		}
 	case <-time.After(10 * time.Second):
-		t.Fatal("a view whose open was not recorded was never ended")
+		t.Fatal("the view was never ended")
 	}
+}
 
-	waitFor(t, func() bool { _, _, aborted, _ := failed.views.counts(); return aborted == 1 })
+// A VIEW WHOSE OPEN COULD NOT BE RECORDED IS ENDED AS WHAT ENDED AROUND IT, whatever the
+// ledger answered: the edge stopping, its grant ending, or its session stopping as the
+// open was recorded.
+func TestAViewWhoseRecordFailedSaysWhatEndedAroundIt(t *testing.T) {
+	t.Parallel()
 
-	if got := failed.views.marks(); got != 1 {
-		t.Errorf("the open was asked to be recorded %d times", got)
+	for name, c := range map[string]struct {
+		turn func(vr *viewRig, stop context.CancelFunc)
+		want int
+	}{
+		"the edge stopping":    {func(_ *viewRig, stop context.CancelFunc) { stop() }, websocket.CloseGoingAway},
+		"its grant ended":      {func(vr *viewRig, _ context.CancelFunc) { vr.srv.views.held.end("v1") }, websocket.CloseAuthorisationEnded},
+		"its session stopping": {func(vr *viewRig, _ context.CancelFunc) { vr.views.stop() }, websocket.CloseMoved},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			base, stop := context.WithCancel(t.Context())
+			t.Cleanup(stop)
+
+			vr := newViewRigIn(t, base, false)
+			vr.views.life, vr.views.stop = context.WithCancel(base)
+			vr.views.markErr = errors.New("the ledger did not answer")
+			vr.views.markHook = func() { c.turn(vr, stop) }
+
+			s, err := vr.open(t, viewToken)
+			if err != nil {
+				t.Fatalf("open: %v", err)
+			}
+
+			done := make(chan error, 1)
+
+			go func() {
+				_, err := io.ReadAll(s)
+				done <- err
+			}()
+
+			select {
+			case err := <-done:
+				// GOING AWAY READS AS THE STREAM'S CLEAN END to a client's stream.
+				if code := websocket.CloseCode(err); code != c.want && (c.want != websocket.CloseGoingAway || err != nil) {
+					t.Errorf("closed with %d (%v), want %d", code, err, c.want)
+				}
+			case <-time.After(10 * time.Second):
+				t.Fatal("the view was never ended")
+			}
+		})
 	}
 }

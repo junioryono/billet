@@ -91,6 +91,11 @@ type actionsArchive struct {
 	// to it never reached its volume, which the kernel says once: no finalization
 	// publishes it, and the session's cleanup discards it (writeslost.go).
 	WritesLost bool `json:"writes_lost,omitempty"`
+	// CandidateName is the candidate a finalization makes, written before its
+	// Snapshot, which the receipt names once it is made; one that never became a
+	// receipt's is given back by the session's cleanup (#1523): nothing publishes an
+	// archive's candidate before its receipt, so none is ever unsettled.
+	CandidateName string `json:"candidate_name,omitempty"`
 	// Upload names this reservation's blocks, and Object the archive a download
 	// reads, on a store that keeps whole objects (actions_objects.go). Neither has a
 	// volume.
@@ -162,6 +167,18 @@ type actionsReceipt struct {
 	Size      int64                      `json:"size_bytes"`
 	Complete  bool                       `json:"complete,omitempty"`
 	OK        bool                       `json:"ok,omitempty"`
+	// Unsettled says a PublishCAS of the candidate may have landed and not been
+	// answered: written before each call and cleared by an answer that says it did not
+	// land, so the session's cleanup gives back only a candidate no publication of
+	// which is still unsettled (#1523).
+	Unsettled bool `json:"unsettled,omitempty"`
+	// CandidateGone says the session's cleanup gave the candidate back. Settles says
+	// this receipt keeps Unsettled, which a receipt an older release wrote does not: one
+	// without it may have been inside a PublishCAS when its process ended, so the node
+	// never gives its candidate back, and the store's eviction does once no session
+	// names it.
+	CandidateGone bool `json:"candidate_gone,omitempty"`
+	Settles       bool `json:"settles,omitempty"`
 	// Upload and Blocks are what a commit publishes on a store that keeps whole
 	// objects, whose receipts have no candidate, lease or fence.
 	Upload string   `json:"upload,omitempty"`
@@ -1091,6 +1108,13 @@ func (s *CacheService) finalizeActionsCache(
 			return nil, errors.New("finalization does not match the local reservation receipt")
 		}
 
+		// A SESSION ALREADY CLOSED PUBLISHES NOTHING MORE, as an archive's finalize does
+		// not: its cleanup may have given the candidate back, and a finalize that waited
+		// on its lock meanwhile is answered with the verdict it had, or none (#1523).
+		if session.closed && !receipt.Complete {
+			return actionsJSONResponse(map[string]any{"ok": false})
+		}
+
 		return s.publishActionsReceipt(ctx, session, receipt)
 	}
 	var archive *actionsArchive
@@ -1182,7 +1206,8 @@ func (s *CacheService) finalizeActionsCache(
 			return nil, abandon(err)
 		}
 	}
-	candidate, err := s.store.Snapshot(ctx, archive.Volume)
+	unsettled := false
+	candidate, err := s.snapshotNamed(ctx, session, archive.Volume, &archive.CandidateName, &unsettled)
 	s.countedPublication(session.instance, "an Actions cache snapshot", err)
 	if writesLost(err) {
 		err = s.noteWritesLost(session, &archive.WritesLost, archive.Volume.Handle, err)
@@ -1198,7 +1223,7 @@ func (s *CacheService) finalizeActionsCache(
 	receipt := &actionsReceipt{
 		ID: actionsReceiptID(archive.CacheKey, archive.Version), CacheKey: archive.CacheKey,
 		StoreKey: archive.StoreKey, Version: archive.Version, Candidate: candidate,
-		Lease: lease, Fence: fence, EntryID: strconv.FormatUint(entryNumber, 10), Size: size,
+		Lease: lease, Fence: fence, EntryID: strconv.FormatUint(entryNumber, 10), Size: size, Settles: true,
 	}
 	delete(session.actions, archive.ID)
 	session.receipts[receipt.ID] = receipt
@@ -1245,8 +1270,13 @@ func (s *CacheService) publishActionsReceipt(
 		if err := s.actionsPublicationErr(ctx, session); err != nil {
 			return nil, err
 		}
+		var was bool
+		if was, err = unsettle(&receipt.Unsettled, func() error { return s.persistSession(session) }); err != nil {
+			return nil, err
+		}
 		err = s.store.PublishCAS(ctx, receipt.StoreKey, "", receipt.Candidate,
 			receipt.Lease, receipt.Fence)
+		settle(&receipt.Unsettled, was, err)
 		s.countedPublish(session.instance, err)
 		if !errors.Is(err, storecontract.ErrConflict) {
 			if err != nil {

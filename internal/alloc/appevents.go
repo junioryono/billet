@@ -168,7 +168,17 @@ func (a *Allocator) ForgetApplicationEventsBefore(ctx context.Context, before ti
 	var forgot int64
 
 	err := a.db.Tx(ctx, func(tx *sql.Tx) error {
-		n, err := state.WriteQueries(tx).DeleteApplicationEventsBefore(ctx, ts(before))
+		q := state.WriteQueries(tx)
+
+		// WHAT IS STILL OWED PAST ITS EVENT'S RETENTION IS GIVEN UP ON FIRST: a webhook that
+		// never opens, its keys absent from this host, holds no event for ever.
+		if _, err := q.GiveUpApplicationWebhookDeliveriesBefore(ctx,
+			ledgerdb.GiveUpApplicationWebhookDeliveriesBeforeParams{LastError: deliveryOutlivedItsEvent,
+				SettledAt: ts(a.now()), Before: ts(before)}); err != nil {
+			return fmt.Errorf("alloc: give up on the webhook deliveries owed since before %s: %w", ts(before), err)
+		}
+
+		n, err := q.DeleteApplicationEventsBefore(ctx, ts(before))
 		if err != nil {
 			return fmt.Errorf("alloc: forget the application events before %s: %w", ts(before), err)
 		}
@@ -180,6 +190,10 @@ func (a *Allocator) ForgetApplicationEventsBefore(ctx context.Context, before ti
 
 	return forgot, err
 }
+
+// deliveryOutlivedItsEvent is why a delivery still owed when its event's retention ended
+// was given up on.
+const deliveryOutlivedItsEvent = "it was not delivered while its event was kept"
 
 // ForgetWebhookDeliveriesBefore deletes the deliveries settled before before, and answers
 // how many. One still owed is kept.
@@ -435,6 +449,11 @@ func (a *Allocator) PutApplicationWebhook(ctx context.Context, w SealedWebhook, 
 		kind := application.EventWebhookSet
 		if change == WebhookRotate {
 			kind = application.EventWebhookSecretRotated
+		} else if _, err := q.RestartApplicationWebhookDeliveries(ctx,
+			ledgerdb.RestartApplicationWebhookDeliveriesParams{Now: at, ApplicationID: w.ApplicationID}); err != nil {
+			// A NEW DESTINATION IS OWED WHAT THE OLD ONE WAS, afresh: neither the old one's
+			// wait nor its spent tries.
+			return fmt.Errorf("alloc: start application %s's webhook deliveries afresh: %w", w.ApplicationID, err)
 		}
 
 		return a.recordApplicationEventTx(ctx, q, w.ApplicationID, kind, "", by,
@@ -545,6 +564,13 @@ func (a *Allocator) QueueWebhookTest(ctx context.Context, applicationID, by stri
 		if id, err = a.appendEventIDTx(ctx, q, appevent.Event{ApplicationID: applicationID,
 			Type: appevent.WebhookTest}); err != nil {
 			return err
+		}
+
+		// AN OPERATOR'S TEST ASKS ITS DESTINATION NOW, alone: one that fails is its own try,
+		// never the backlog's, and one delivered wakes the backlog (SettleWebhookDelivery).
+		if _, err := q.WakeApplicationWebhookDelivery(ctx, ledgerdb.WakeApplicationWebhookDeliveryParams{
+			Now: ts(a.now()), EventID: id}); err != nil {
+			return fmt.Errorf("alloc: wake application %s's webhook test: %w", applicationID, err)
 		}
 
 		return a.recordApplicationEventTx(ctx, q, applicationID, application.EventWebhookTested, "", by, "")
@@ -701,19 +727,47 @@ func (a *Allocator) SettleWebhookDelivery(ctx context.Context, webhook WebhookTr
 	var ended bool
 
 	err := a.db.Tx(ctx, func(tx *sql.Tx) error {
-		n, err := state.WriteQueries(tx).SettleApplicationWebhookDelivery(ctx,
+		q := state.WriteQueries(tx)
+		now := ts(a.now())
+
+		n, err := q.SettleApplicationWebhookDelivery(ctx,
 			ledgerdb.SettleApplicationWebhookDeliveryParams{State: string(settled), LastError: why,
-				SettledAt: ts(a.now()), EventID: eventID, Version: webhook.Version, DataKeyID: webhook.DataKeyID})
+				SettledAt: now, EventID: eventID, Version: webhook.Version, DataKeyID: webhook.DataKeyID})
 		if err != nil {
 			return fmt.Errorf("alloc: settle webhook delivery %s: %w", eventID, err)
 		}
 
 		ended = n > 0
 
+		// ITS DESTINATION ANSWERED, so what waited out an earlier failure is sent at the next
+		// look rather than at the end of its wait.
+		if ended && delivered {
+			if _, err := q.WakeApplicationWebhookDeliveries(ctx, ledgerdb.WakeApplicationWebhookDeliveriesParams{
+				Now: now, ApplicationID: webhook.ApplicationID}); err != nil {
+				return fmt.Errorf("alloc: wake application %s's webhook deliveries: %w", webhook.ApplicationID, err)
+			}
+		}
+
 		return nil
 	})
 
 	return ended, err
+}
+
+// PostponeWebhookDeliveries moves what webhook is owed and due before next to next,
+// counting no try, while it stands: a webhook billet could not tell opens waits behind
+// those that can be sent, rather than holding the head of every look.
+func (a *Allocator) PostponeWebhookDeliveries(ctx context.Context, webhook WebhookTry, next time.Time) error {
+	return a.db.Tx(ctx, func(tx *sql.Tx) error {
+		if _, err := state.WriteQueries(tx).PostponeApplicationWebhookDeliveries(ctx,
+			ledgerdb.PostponeApplicationWebhookDeliveriesParams{NextAt: ts(next),
+				ApplicationID: webhook.ApplicationID, Version: webhook.Version,
+				DataKeyID: webhook.DataKeyID}); err != nil {
+			return fmt.Errorf("alloc: postpone application %s's webhook deliveries: %w", webhook.ApplicationID, err)
+		}
+
+		return nil
+	})
 }
 
 // GiveUpWebhookDelivery gives up on a delivery with nothing to try, its webhook or its

@@ -120,7 +120,8 @@ variable "spot_node_names" {
     # quota is IAM's 10,240 characters for ALL of a role's inline policies
     # combined, which the node role shares between its generated rendering
     # (about 3 KB with sentinels, more with real values), the builder grant
-    # (1.4 KB), PassRole and the root's backup grant; a worst-case queue ARN
+    # (1.4 KB), PassRole, the root's backup grant and its sealing keys' grant
+    # (about 300 characters and 80 a key); a worst-case queue ARN
     # with a 64-character name is 113 characters, so 17 queues cost about 2.1 KB
     # and fit beside the module's own renderings with room to spare. Lambda's
     # 4 KB environment would admit about 60 names and is not the limit.
@@ -236,7 +237,7 @@ variable "job_instance_profile_role_arn" {
 }
 
 variable "node_permissions_boundary_arn" {
-  description = "A managed policy ARN to set as the node role's permissions boundary, or empty for none. The boundary caps whatever is ever put on the role, inline policies another principal adds included: an operator whose automation may add a deployment-scoped grant to the role for a while (the acceptance matrix puts each run's `billet init iam` policy there) sets one so that grant can never exceed it. It caps every policy this module puts on the role too (the node policy, pass_role, spot and builder, and in the root the controller's backup grant, because there the node role is the control plane's), so it must allow all of them, or backups, spot and PassRole launches are refused. It does not cap job_instance_profile_role_arn, a role the node may pass, which must be bounded or narrower on its own."
+  description = "A managed policy ARN to set as the node role's permissions boundary, or empty for none. The boundary caps whatever is ever put on the role, inline policies another principal adds included: an operator whose automation may add a deployment-scoped grant to the role for a while (the acceptance matrix puts each run's `billet init iam` policy there) sets one so that grant can never exceed it. It caps every policy this module puts on the role too (the node policy, pass_role, spot and builder, and in the root the controller's backup grant and its sealing keys' grant, kms:Decrypt, kms:Encrypt and kms:GenerateDataKey on sealing_kms_key_arns, because there the node role is the control plane's), so it must allow all of them, or backups, spot, PassRole launches and every open of a value sealed under a key in KMS are refused. It does not cap job_instance_profile_role_arn, a role the node may pass, which must be bounded or narrower on its own."
   type        = string
   default     = ""
 

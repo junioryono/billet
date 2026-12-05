@@ -93,10 +93,6 @@
       },
       "nothing_kept": true
     },
-    "probed": {
-      "answer": "CommandResult.workspace.probed.answer",
-      "reason": "CommandResult.workspace.probed.reason"
-    },
     "profile_absent": true,
     "secrets_not_received": true,
     "secrets_held": {

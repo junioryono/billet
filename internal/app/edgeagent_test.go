@@ -106,6 +106,11 @@ func TestAnAgentsStateIsReadFromItsGuestThroughItsNode(t *testing.T) {
 			`"at":"2026-12-02T09:30:00Z","exit":"deliberate"}` + "\n"}, opens: 1,
 			want: api.AgentState{Read: apiwire.AgentRead, ReportedBy: apiwire.AgentReportedByGuest,
 				Session: "exited", State: "finished", Event: "Stop", At: "2026-12-02T09:30:00Z", Exit: "deliberate"}},
+		// #1462: THE LAST START ITS OWNER ASKED, and what became of it.
+		"an owner's start": {ws: running, plane: &agentPlane{answer: `{"session":"up","state":"none",` +
+			`"start_request":"` + strings.Repeat("5e", 16) + `","start_outcome":"started"}` + "\n"}, opens: 1,
+			want: api.AgentState{Read: apiwire.AgentRead, ReportedBy: apiwire.AgentReportedByGuest, Session: "up",
+				State: "none", StartRequest: strings.Repeat("5e", 16), StartOutcome: apiwire.AgentStartStarted}},
 		"silent": {ws: running, plane: &agentPlane{silent: true}, opens: 1,
 			want: unknownAgent(apiwire.AgentWhyUnreachable)},
 		"an older node": {ws: running, plane: &agentPlane{err: fmt.Errorf("x: %w", nodeplane.ErrChannelTooOld)},

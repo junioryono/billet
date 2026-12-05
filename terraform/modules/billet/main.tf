@@ -155,6 +155,10 @@ module "control_plane" {
   backup_kms_key_arn    = var.backup_kms_key_arn
   backup_retention_days = var.backup_retention_days
 
+  # THE SEALING KEYS' GRANT FOLLOWS THE ROLE THE CONTROLLER RUNS WITH, the fleet's, as
+  # the backup grant does.
+  sealing_kms_key_arns = var.sealing_kms_key_arns
+
   tags = var.tags
 }
 

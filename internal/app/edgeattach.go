@@ -242,18 +242,36 @@ func (e *edgeAttach) Recheck(ctx context.Context, g *webauth.Grant, id string) *
 // reaches the repository, is forbidden; GitHub not answering is could-not-tell. shared
 // says a collaborator asked (#1322), who is told it is the owner GitHub refused.
 func (e *edgeAttach) prove(ctx context.Context, ws workspace.Workspace, shared bool) *api.Refusal {
-	err := e.prover.ProveOwner(ctx, ws, "attach to")
+	return proveOwner(ctx, e.prover, ws, shared, "attach to", attachOwnerRefusals)
+}
+
+// ownerRefusals are the words a proof of an owner is refused in that name what it would have
+// given: a terminal, or an agent's start (#1462).
+type ownerRefusals struct {
+	noProof, unrecorded, ownerNotProved *api.Refusal
+}
+
+var attachOwnerRefusals = ownerRefusals{noProof: refuseAttachNoProof, unrecorded: refuseAttachUnrecorded,
+	ownerNotProved: refuseAttachOwnerNotProved}
+
+// proveOwner asks GitHub through prover, by ws's recorded ids, whether its owner may still write
+// to it, for what, and words its answer with words: one decision for every act that reaches
+// what the owner's credentials reach.
+func proveOwner(ctx context.Context, prover ownerProver, ws workspace.Workspace, shared bool, what string,
+	words ownerRefusals,
+) *api.Refusal {
+	err := prover.ProveOwner(ctx, ws, what)
 
 	switch {
 	case err == nil:
 		return nil
 	case errors.Is(err, workspacectl.ErrNoWriteProof):
-		return refuseAttachNoProof
+		return words.noProof
 	case errors.Is(err, ErrWorkspacesAppAmbiguous):
 		// WHICH APP TO ASK IS THE CONFIGURATION'S AMBIGUITY, which says nothing of the owner.
 		return refuseAttachUnproved
 	case errors.Is(err, workspacectl.ErrNotProved) && errors.Is(err, github.ErrNoWriteAccess) && shared:
-		return refuseAttachOwnerNotProved
+		return words.ownerNotProved
 	case errors.Is(err, workspacectl.ErrNotProved) && errors.Is(err, github.ErrNoWriteAccess):
 		return refuseAttachNotProved
 	case errors.Is(err, workspacectl.ErrNotProved) && (errors.Is(err, github.ErrNotCovered) ||
@@ -262,7 +280,7 @@ func (e *edgeAttach) prove(ctx context.Context, ws workspace.Workspace, shared b
 	case errors.Is(err, workspacectl.ErrNotProved):
 		return refuseAttachUnproved
 	case errors.Is(err, alloc.ErrWorkspaceRefused):
-		return refuseAttachUnrecorded
+		return words.unrecorded
 	default:
 		return refuseAttachUnproved
 	}

@@ -1,0 +1,295 @@
+{
+  "id": "",
+  "kind": "",
+  "lease": {
+    "ID": "",
+    "Tier": "",
+    "Node": "",
+    "TargetNode": "",
+    "MacOSSlot": false,
+    "GuestOS": "",
+    "Provider": "",
+    "Providers": [
+      ""
+    ],
+    "Phase": "",
+    "VCPU": 0,
+    "Memory": 0,
+    "RequestedVCPU": 0,
+    "RequestedMemory": 0,
+    "InstanceType": "",
+    "Site": "",
+    "PriceUSDPerHour": 0,
+    "ImageCache": "",
+    "CacheGeneration": "",
+    "ActionsCache": "",
+    "PreferenceRank": 0,
+    "HeldSince": "",
+    "HolderIncarnation": "",
+    "ForceRelease": false,
+    "FailureReason": "",
+    "Disruption": "",
+    "DisruptedAt": "",
+    "Epoch": 0,
+    "RunID": 0,
+    "RequestID": 0
+  },
+  "job": {
+    "request_id": 0,
+    "run_id": 0,
+    "event": "",
+    "owner": "",
+    "repository": "",
+    "workflow_ref": ""
+  },
+  "tier": {
+    "label": "",
+    "image": "",
+    "trust": "",
+    "command": [
+      ""
+    ],
+    "workflows": [
+      ""
+    ],
+    "buildkit_cache_mount_limit": 0,
+    "cache_scope": {
+      "Owner": "",
+      "Repository": "",
+      "WorkflowRef": ""
+    },
+    "cache": {
+      "publish": "",
+      "docker": {
+        "enabled": false
+      },
+      "sticky_disks": {
+        "enabled": false
+      },
+      "actions": {
+        "enabled": false
+      },
+      "git": {
+        "enabled": false
+      },
+      "bazel": {
+        "enabled": false
+      },
+      "go": {
+        "enabled": false
+      }
+    },
+    "egress": {
+      "allow": [
+        ""
+      ]
+    },
+    "ssh": {
+      "host": "",
+      "port": 0,
+      "host_key": ""
+    }
+  },
+  "cache_authority": {
+    "lease_id": "",
+    "job_id": "",
+    "run_id": 0,
+    "owner": "",
+    "repository": "",
+    "event": "",
+    "proven": false,
+    "write_own_ref": false,
+    "publish_default": false
+  },
+  "upgrade": {
+    "version": "",
+    "manifest_sha256": "",
+    "rollout_id": "",
+    "generation": 0
+  },
+  "log_read": {
+    "lease": "",
+    "ranges": [
+      {
+        "first": 0,
+        "last": 0
+      }
+    ],
+    "max_bytes": 0
+  },
+  "attach": {
+    "lease": "",
+    "stream": "",
+    "token": ""
+  },
+  "workspace": {
+    "golden": {
+      "deployment": "",
+      "builder": "",
+      "scope": "",
+      "disk": "",
+      "fingerprint": "",
+      "record": "",
+      "state": "",
+      "memory": ""
+    },
+    "generation_evidence": {
+      "workspace": "",
+      "generation": "",
+      "source": "",
+      "fingerprint": "",
+      "record": "",
+      "state": "",
+      "memory": "",
+      "system_snap": "",
+      "volume_snap": ""
+    },
+    "generation_key": "",
+    "generations": [
+      ""
+    ],
+    "builders": [
+      ""
+    ],
+    "network": {
+      "allow": [
+        ""
+      ],
+      "preview_ports": [
+        0
+      ],
+      "previews": [
+        {
+          "port": 0,
+          "url": ""
+        }
+      ],
+      "deny": [
+        ""
+      ]
+    },
+    "deliveries": [
+      {
+        "kind": "",
+        "token": "",
+        "secrets": {
+          "epoch": 0,
+          "sequence": 0,
+          "entries": [
+            {
+              "target": "",
+              "name": "",
+              "value": {
+                "b": ""
+              }
+            }
+          ]
+        },
+        "home": {
+          "backend": "",
+          "owner": {
+            "org": 0,
+            "user": 0
+          },
+          "efs": {
+            "file_system": "",
+            "region": "",
+            "access_point": "",
+            "access_point_arn": "",
+            "mount_targets": [
+              ""
+            ],
+            "uid": 0,
+            "access_key_id": "",
+            "secret_access_key": "",
+            "session_token": "",
+            "expires_at": "0001-01-01T00:00:00Z"
+          },
+          "ceph": {
+            "fsid": "",
+            "monitors": [
+              ""
+            ],
+            "fs": "",
+            "path": "",
+            "entity": "",
+            "key": ""
+          }
+        }
+      }
+    ],
+    "home": {
+      "backend": "",
+      "owner": {
+        "org": 0,
+        "user": 0
+      },
+      "efs": {
+        "file_system": "",
+        "region": "",
+        "access_point": "",
+        "access_point_arn": "",
+        "mount_targets": [
+          ""
+        ],
+        "uid": 0,
+        "access_key_id": "",
+        "secret_access_key": "",
+        "session_token": "",
+        "expires_at": "0001-01-01T00:00:00Z"
+      },
+      "ceph": {
+        "fsid": "",
+        "monitors": [
+          ""
+        ],
+        "fs": "",
+        "path": "",
+        "entity": "",
+        "key": ""
+      }
+    },
+    "application": {
+      "declaration": "",
+      "commit": "",
+      "digest": "",
+      "repository": "",
+      "repository_id": 0,
+      "build_hosts": [
+        ""
+      ]
+    },
+    "cleared_tokens": [
+      {
+        "fingerprint": ""
+      }
+    ],
+    "clone": {
+      "ref": ""
+    },
+    "browser": {
+      "session": "",
+      "identity": "",
+      "profile": {
+        "size": 0,
+        "digest": ""
+      }
+    },
+    "home_probe": {
+      "efs": {
+        "file_system": "",
+        "region": "",
+        "access_point": "",
+        "access_point_arn": "",
+        "mount_targets": [
+          ""
+        ],
+        "uid": 0,
+        "access_key_id": "",
+        "secret_access_key": "",
+        "session_token": "",
+        "expires_at": "0001-01-01T00:00:00Z"
+      }
+    }
+  }
+}

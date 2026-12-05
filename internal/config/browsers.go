@@ -4,8 +4,11 @@ import (
 	"errors"
 	"fmt"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
+
+	"gopkg.in/yaml.v3"
 )
 
 // BrowsersConfig is `server.browsers`: application browser sessions (#1022), each a
@@ -42,6 +45,11 @@ type BrowsersConfig struct {
 	// Contexts keeps an application's saved browser state between its sessions (#1023).
 	// Absent, a session that names a context is refused.
 	Contexts *BrowserContextsConfig `yaml:"contexts,omitempty"`
+	// Sites are the only sites a session runs on, each one of `sites:` (#1469's follow-up for a
+	// deployment whose end users' sessions must stay off a home node): a session is placed only
+	// on a node registered at one of them, delivered only to a process at one, and one placed
+	// on another and not yet started is released. Absent, every site; listed empty, refused.
+	Sites []string `yaml:"sites,omitempty"`
 	// ViewBandwidth is each live view's budget a second (#1026): the screencast frames
 	// the edge carries to one viewer, held between frames, the engine dropping what it
 	// holds back. Absent, DefaultViewBandwidth; from MinViewBandwidth to MaxViewBandwidth,
@@ -56,6 +64,70 @@ const (
 	MinViewBandwidth     = 256 * KiB
 	MaxViewBandwidth     = 64 * MiB
 )
+
+// OffersSite says whether a session may run at site: every site when b names none, and
+// otherwise only those it lists, never a host that names no site.
+func (b *BrowsersConfig) OffersSite(site string) bool {
+	if b == nil || b.Sites == nil {
+		return true
+	}
+
+	return site != "" && slices.Contains(b.Sites, site)
+}
+
+// checkBrowserSitesWritten refuses a server.browsers.sites key written with no list after it:
+// `sites:` alone, `sites: ~`, or a list whose every entry was commented out or rendered empty by
+// a template. yaml.v3 decodes each to the same nil slice as an absent key, which offers every
+// site, so only the document itself tells them apart (measured 2026-12-05: neither a type's own
+// UnmarshalYAML nor a *yaml.Node field sees a null value). A document that does not parse is
+// left to the strict decode, which reports it.
+func checkBrowserSitesWritten(data []byte) error {
+	var doc yaml.Node
+	if err := yaml.Unmarshal(data, &doc); err != nil {
+		return nil //nolint:nilerr // the strict decode reports a document that does not parse
+	}
+
+	node := &doc
+	if node.Kind == yaml.DocumentNode && len(node.Content) == 1 {
+		node = node.Content[0]
+	}
+
+	for _, key := range []string{"server", "browsers", "sites"} {
+		if node = mappingValue(node, key); node == nil {
+			return nil
+		}
+	}
+
+	if node.Kind != yaml.SequenceNode {
+		return fmt.Errorf("line %d: server.browsers.sites must be a list of declared sites; leave the key out for "+
+			"sessions on every site", node.Line)
+	}
+
+	// AND EVERY ENTRY A NAME: a stray `-` is a null entry, which may decode to nothing at all.
+	for i, entry := range node.Content {
+		if entry.Kind != yaml.ScalarNode || entry.Tag == "!!null" {
+			return fmt.Errorf("line %d: server.browsers.sites[%d] names no site", entry.Line, i)
+		}
+	}
+
+	return nil
+}
+
+// mappingValue is the value key names in mapping node, nil when node is no mapping or names
+// no such key.
+func mappingValue(node *yaml.Node, key string) *yaml.Node {
+	if node == nil || node.Kind != yaml.MappingNode {
+		return nil
+	}
+
+	for i := 0; i+1 < len(node.Content); i += 2 {
+		if node.Content[i].Value == key {
+			return node.Content[i+1]
+		}
+	}
+
+	return nil
+}
 
 // EffectiveViewBandwidth is each live view's budget in force, in bytes a second.
 func (b *BrowsersConfig) EffectiveViewBandwidth() ByteSize {

@@ -12,9 +12,3 @@ BrowserStart.launch tag omitempty
 BrowserStart.launch string
 BrowserStart.save_within_ms tag omitempty
 BrowserStart.save_within_ms int64
-BrowserStart.probe tag omitempty
-BrowserStart.probe pointer
-BrowserStart.probe.url string
-BrowserStart.probe.signed_in string
-BrowserStart.probe.signed_out string
-BrowserStart.probe.within_ms int64

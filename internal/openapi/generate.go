@@ -38,8 +38,10 @@ type Route struct {
 	// Status is the success's status, 200 when zero; a request the control plane
 	// records and carries out later is 202.
 	Status int
-	// Request, when set, is a value of the type the route's JSON body is.
-	Request any
+	// Request, when set, is a value of the type the route's JSON body is, and RequestOptional
+	// says the route also takes none at all.
+	Request         any
+	RequestOptional bool
 	// Parameters are the query parameters; PathParameter the one {name}.
 	Parameters    []Parameter
 	PathParameter string
@@ -140,7 +142,7 @@ func Generate(d Document) ([]byte, error) {
 			op["security"] = []any{map[string]any{"applicationKey": []any{}}}
 		}
 		if r.Request != nil {
-			op["requestBody"] = map[string]any{"required": true,
+			op["requestBody"] = map[string]any{"required": !r.RequestOptional,
 				"content": map[string]any{"application/json": map[string]any{"schema": g.ref(reflect.TypeOf(r.Request))}}}
 		}
 
