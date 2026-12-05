@@ -323,7 +323,10 @@ func TestAHomeBilletCannotMergeIntoIsNeverOverwritten(t *testing.T) {
 		"a project twice":                    `{"projects":{"/work/x/y":{},"/work/x/y":{"k":1}}}`,
 		"an entry's member twice":            `{"projects":{"/work/acme/test":{"k":1,"k":2}}}`,
 		"a lone surrogate's name":            `{"\ud800":1}`,
-		"a replacement character's name":     `{"\ufffd":1}`,
+		"a low surrogate alone":              `{"\udc00":1}`,
+		"a low surrogate before a low one":   `{"\udc00\udc00":1}`,
+		"a high surrogate before a letter":   `{"\ud800\u0041":1}`,
+		"a high surrogate before a high one": `{"\ud800\ud800":1}`,
 		"a lone surrogate's project":         `{"projects":{"/work/\ud800":{}}}`,
 		"a name of bytes that are not UTF-8": "{\"\xff\":1}",
 	} {
@@ -1116,7 +1119,7 @@ func TestLettingGoRemovesOnlyTheLockItTook(t *testing.T) {
 		})
 	}
 
-	// D. TAKEN BY ANOTHER WHILE ITS SET WAS UNDER WAY: a set through the descriptor of a directory
+	// TAKEN BY ANOTHER WHILE ITS SET WAS UNDER WAY: a set through the descriptor of a directory
 	// another removed and retook succeeds, so held asks whose it is after the set, and neither held
 	// nor letting go answers for, or removes, the other's.
 	t.Run("broken and taken during the set", func(t *testing.T) {
@@ -1130,11 +1133,17 @@ func TestLettingGoRemovesOnlyTheLockItTook(t *testing.T) {
 			t.Fatal(err)
 		}
 
-		// HELD'S SECOND READING IS THE SET'S TIME: the other takes the name just before it.
+		// HELD'S SECOND READING IS THE SET'S TIME: the other takes the name just before it, and the
+		// set, a second on, lands on the directory it removed.
+		f.at = f.at.Add(time.Second)
 		f.reads, f.onRead = 0, map[int]func(){2: func() { brokenAndTaken(t, f, filepath.Dir(lock), filepath.Base(lock)) }}
 
 		if held.held() {
 			t.Error("a lock another broke and took during its set was taken as held")
+		}
+
+		if st, err := held.dir.Stat(); err != nil || !st.ModTime().Equal(f.at) {
+			t.Errorf("the set did not land on the removed directory before whose it was was asked: %v, %v", st, err)
 		}
 
 		// WHOSE IT IS IS ASKED BEFORE ITS FRESHNESS: the set's time is the second reading, and a lock
@@ -1151,7 +1160,7 @@ func TestLettingGoRemovesOnlyTheLockItTook(t *testing.T) {
 		}
 	})
 
-	// E. LETTING GO IS HELD'S JUDGEMENT: a release whose own set lands past the margin removes
+	// LETTING GO IS HELD'S JUDGEMENT: a release whose own set lands past the margin removes
 	// nothing.
 	t.Run("a release whose set stalled", func(t *testing.T) {
 		t.Parallel()
@@ -1177,7 +1186,7 @@ func TestLettingGoRemovesOnlyTheLockItTook(t *testing.T) {
 		}
 	})
 
-	// G. A LOCK'S FIRST SET IS FROM BEFORE ITS MKDIR: a pause after it is counted.
+	// A LOCK'S FIRST SET IS FROM BEFORE ITS MKDIR: a pause after it is counted.
 	t.Run("a pause after the mkdir", func(t *testing.T) {
 		t.Parallel()
 
@@ -1194,6 +1203,10 @@ func TestLettingGoRemovesOnlyTheLockItTook(t *testing.T) {
 
 		if held.fresh() {
 			t.Error("a lock taken across a pause past the margin is fresh: its time is counted from after its mkdir")
+		}
+
+		if f.reads != 3 {
+			t.Errorf("the take and the look read the clock %d times, not the three the script counts", f.reads)
 		}
 
 		held.release()
@@ -1222,14 +1235,20 @@ func TestAnAttemptRecordsTheTrustBeforeItBegins(t *testing.T) {
 		{name: "attended, without a home, recorded", c: agentStartConfig{}, wantAsked: true},
 		{name: "attended, not recorded", c: agentStartConfig{home: true}, trustErr: failed, wantAsked: true,
 			wantSaid: failed.Error()},
-		{name: "attended, no time left for it", c: agentStartConfig{home: true}, left: trustLaunchReserve / 2,
-			wantSaid: "no time was left"},
+		{name: "attended, within its reserve, trusted already", c: agentStartConfig{home: true},
+			left: trustLaunchReserve / 2, wantAsked: true},
+		{name: "attended, within its reserve, not trusted", c: agentStartConfig{home: true},
+			left: trustLaunchReserve / 2, trustErr: errTrustNoTime, wantAsked: true, wantSaid: errTrustNoTime.Error()},
 		{name: "attended, time left", c: agentStartConfig{home: true}, left: trustLaunchReserve + time.Minute,
 			wantAsked: true},
 		{name: "a scheduled begin, not recorded", c: agentStartConfig{home: true, prompt: "p"}, trustErr: failed,
 			wantAsked: true, wantErr: failed},
-		{name: "a scheduled begin with no time left", c: agentStartConfig{prompt: "p"}, left: trustLaunchReserve / 2,
-			wantErr: errTrustNoTime},
+		{name: "a scheduled begin within its reserve, trusted already", c: agentStartConfig{prompt: "p"},
+			left: trustLaunchReserve / 2, wantAsked: true},
+		{name: "a scheduled begin within its reserve, not trusted", c: agentStartConfig{prompt: "p"},
+			left: trustLaunchReserve / 2, trustErr: errTrustNoTime, wantAsked: true, wantErr: errTrustNoTime},
+		{name: "a scheduled begin with less than its read left", c: agentStartConfig{prompt: "p"},
+			left: trustReadBound / 2, wantAsked: true},
 		{name: "a scheduled begin, time left", c: agentStartConfig{prompt: "p"}, left: trustLaunchReserve + time.Minute,
 			wantAsked: true},
 		{name: "a scheduled restart in Claude Code's default mode, not recorded",
@@ -1260,9 +1279,13 @@ func TestAnAttemptRecordsTheTrustBeforeItBegins(t *testing.T) {
 			c.checkout = trustedCheckout
 			account := agentUser{name: "runner", uid: 1001, gid: 1001}
 
+			before := time.Now()
+
+			var at time.Time
+
 			err := trustBefore(ctx, c, account, &said,
 				func(ctx context.Context, got agentStartConfig, gotAccount agentUser) error {
-					asked = true
+					asked, at = true, time.Now()
 
 					if got.checkout != c.checkout || got.home != c.home || got.unattended() != c.unattended() ||
 						gotAccount.uid != account.uid || gotAccount.name != account.name {
@@ -1283,11 +1306,38 @@ func TestAnAttemptRecordsTheTrustBeforeItBegins(t *testing.T) {
 				t.Errorf("trustBefore said %q, want %q", said.String(), tc.wantSaid)
 			}
 
-			// THE TRUST LEAVES ITS START ITS RESERVE, to the nanosecond.
-			if parent, ok := ctx.Deadline(); tc.left > 0 && asked && (!ok || !hasBound ||
-				!handed.Equal(parent.Add(-trustLaunchReserve))) {
-				t.Errorf("a trust was handed a deadline of %s, want its start's %s less %s", handed, parent,
-					trustLaunchReserve)
+			parent, ok := ctx.Deadline()
+			if tc.left == 0 || !asked {
+				return
+			}
+
+			if !ok || !hasBound {
+				t.Fatalf("a trust within a start's deadline was handed none (%t, %t)", ok, hasBound)
+			}
+
+			// THE TRUST LEAVES ITS START ITS RESERVE, to the nanosecond; within it, it reads for
+			// trustReadBound from when it is asked, never past its start's deadline.
+			if tc.left > trustLaunchReserve {
+				if !handed.Equal(parent.Add(-trustLaunchReserve)) {
+					t.Errorf("a trust was handed a deadline of %s, want its start's %s less %s", handed, parent,
+						trustLaunchReserve)
+				}
+
+				return
+			}
+
+			earliest, latest := before.Add(trustReadBound), at.Add(trustReadBound)
+			if parent.Before(earliest) {
+				earliest = parent
+			}
+
+			if parent.Before(latest) {
+				latest = parent
+			}
+
+			if handed.Before(earliest) || handed.After(latest) {
+				t.Errorf("a trust within its start's reserve was handed %s, want its read's %s from when it was "+
+					"asked: between %s and %s", handed, trustReadBound, earliest, latest)
 			}
 		})
 	}
@@ -1356,7 +1406,7 @@ func TestTheTrustCommandIsRunAndItsFailureSaid(t *testing.T) {
 	}
 
 	err = trustWith(t.Context(), c, account, command("exit 4"))
-	if err == nil || strings.HasSuffix(err.Error(), ": ") {
+	if err == nil || strings.HasSuffix(err.Error(), ": ") || !strings.Contains(err.Error(), "exit status 4") {
 		t.Errorf("a trust that failed saying nothing answered %q", err)
 	}
 }
@@ -1458,9 +1508,14 @@ func TestTheStartKeepsTimeForItsAttempts(t *testing.T) {
 			trustLaunchReserve, need)
 	}
 
-	if trustLaunchReserve+trustWithinMargin >= agentStartBound {
-		t.Errorf("a start's %s leaves no time for a trust once it keeps %s and the trust its %s", agentStartBound,
-			trustLaunchReserve, trustWithinMargin)
+	if left := agentStartBound - trustLaunchReserve - trustWithinMargin; left < trustLockStale {
+		t.Errorf("a start's %s leaves a trust %s once it keeps %s and the trust its %s, too little to break a lock "+
+			"its holder died holding (%s)", agentStartBound, left, trustLaunchReserve, trustWithinMargin, trustLockStale)
+	}
+
+	if trustReadBound >= trustWithinMargin {
+		t.Errorf("a start within its reserve gives its trust %s to read, which must leave it no time for the "+
+			"lock (%s)", trustReadBound, trustWithinMargin)
 	}
 }
 
@@ -1554,7 +1609,8 @@ func TestTheTrustsCommandRecordsTheTrust(t *testing.T) {
 
 	env := cli.Env{Stdout: &out, Stderr: &bytes.Buffer{}, Stdin: strings.NewReader("")}
 
-	if err := agent(t.Context(), env, []string{"trust", "--config", dir, "--checkout", trustedCheckout}); err != nil {
+	if err := agent(t.Context(), env, []string{"trust", "--config", dir, "--checkout", trustedCheckout, "--within",
+		"1m"}); err != nil {
 		t.Fatalf("billet guest agent trust: %v", err)
 	}
 
@@ -1573,8 +1629,8 @@ func TestTheTrustsCommandRecordsTheTrust(t *testing.T) {
 		}
 	}
 
-	// THE TIME IT IS GIVEN BOUNDS ITS WAIT: behind a lock held by another, given 6s it gives up
-	// after the 1s its margin leaves, in its own words, never waiting out a stale span to write.
+	// THE TIME IT IS GIVEN BOUNDS ITS WAIT: behind a lock held by another, given 8s it gives up
+	// after the 3s its margin leaves, in its own words, never waiting out a stale span to write.
 	// The bounds are a floor no load can break and a ceiling far past it; the exact wait is
 	// TestATrustWaitsNoLongerThanItIsGiven's, on its own clock.
 	held := t.TempDir()
@@ -1585,12 +1641,12 @@ func TestTheTrustsCommandRecordsTheTrust(t *testing.T) {
 	asked := time.Now()
 
 	if err := agent(t.Context(), env, []string{"trust", "--config", held, "--checkout", trustedCheckout, "--within",
-		(trustWithinMargin + time.Second).String()}); !errors.Is(err, errTrustLockHeld) {
+		(trustWithinMargin + 3*time.Second).String()}); !errors.Is(err, errTrustLockHeld) {
 		t.Errorf("billet guest agent trust behind a held lock = %v, want errTrustLockHeld", err)
 	}
 
-	if took := time.Since(asked); took < 900*time.Millisecond || took > trustLockWait {
-		t.Errorf("given %s behind a held lock the trust took %s, want about 1s", trustWithinMargin+time.Second, took)
+	if took := time.Since(asked); took < 2900*time.Millisecond || took > trustLockWait {
+		t.Errorf("given %s behind a held lock the trust took %s, want about 3s", trustWithinMargin+3*time.Second, took)
 	}
 
 	if _, err := os.Stat(filepath.Join(held, claudeConfigName)); !errors.Is(err, os.ErrNotExist) {
@@ -1627,9 +1683,10 @@ func TestTheTrustsCommandRecordsTheTrust(t *testing.T) {
 	}
 }
 
-// A START RECORDS THE TRUST ONCE, BEFORE ITS ATTEMPTS, as the account (#1520); the start takes whether it is scheduled from its request; the account's trust is
-// this binary's own command; a lock's hold is timed from before its mkdir; and a trust's verdict
-// is its read back, unless it published nothing.
+// A START RECORDS THE TRUST ONCE, BEFORE ITS ATTEMPTS, as the account (#1520); the start takes
+// whether it is scheduled from its request; the account's trust is this binary's own command; a
+// lock's hold is timed from before its mkdir; a publish's lock is set again before its staged
+// write; and a trust's verdict is its read back, unless it published nothing.
 func TestAStartRecordsTheTrustBeforeItsFirstAttempt(t *testing.T) {
 	t.Parallel()
 
@@ -1673,6 +1730,12 @@ func TestAStartRecordsTheTrustBeforeItsFirstAttempt(t *testing.T) {
 			"trustedBy:\n%s", body)
 	}
 
+	if body := bodyOf(t, "agenttrust.go", "func trustCheckout("); !strings.Contains(body,
+		"if !lock.held() {\n\t\t\treturn false, trustedBy(path, checkout, errTrustLockLost, o.maxSize)\n\t\t}\n\n"+
+			"\t\tpub := publisher(lock, path, read, o.syncDir, o.lockBy)") {
+		t.Errorf("trustCheckout does not set its lock again before its staged write:\n%s", body)
+	}
+
 	dispatch := bodyOf(t, "agent.go", "func agent(")
 	if !strings.Contains(dispatch, "case \"trust\":\n\t\t\treturn agentTrust(env, args[1:])") {
 		t.Errorf("billet guest agent has no trust subcommand:\n%s", dispatch)
@@ -1711,6 +1774,11 @@ func TestACheckoutTrustedAlreadyAsksForNoLock(t *testing.T) {
 	if wrote, err := trustCheckout(dir, trustedCheckout, o); err != nil || wrote {
 		t.Errorf("trustCheckout of a checkout trusted already, its time spent = %t, %v; want nothing, no error", wrote,
 			err)
+	}
+
+	if f.reads != 0 {
+		t.Errorf("a trust with nothing to write, its time spent, read the clock %d times: its time was asked before "+
+			"its file", f.reads)
 	}
 
 	if st, err := os.Stat(lock); err != nil || !st.IsDir() {
@@ -1755,6 +1823,20 @@ func TestATrustWaitsNoLongerThanItIsGiven(t *testing.T) {
 
 	if waited := g.at.Sub(start); waited != trustLockWait {
 		t.Errorf("a trust given an hour waited %s, want no longer than %s", waited, trustLockWait)
+	}
+
+	// AN HOUR OF ITS CALLER'S IS CAPPED THE SAME.
+	h := newFakeTrustClock(t)
+	h.onSleep = refreshing(t, lock)
+	start = h.at
+
+	if _, err := trustCheckout(dir, trustedCheckout, trustOptions{clock: h.clock(),
+		lockBy: h.at.Add(time.Hour)}); !errors.Is(err, errTrustLockHeld) {
+		t.Fatalf("trustCheckout with an hour of its caller's behind a held lock = %v; want errTrustLockHeld", err)
+	}
+
+	if waited := h.at.Sub(start); waited != trustLockWait {
+		t.Errorf("a trust whose caller gave it an hour waited %s, want no longer than %s", waited, trustLockWait)
 	}
 }
 
@@ -2001,7 +2083,7 @@ func TestAnotherInodeIsAnotherFile(t *testing.T) {
 	}
 }
 
-// F. A PUBLISH SETS ITS LOCK'S TIME: a merge whose checks come 5s after its lock was taken, and
+// A PUBLISH SETS ITS LOCK'S TIME: a merge whose checks come 5s after its lock was taken, and
 // whose publish 5s after that, publishes, its lock set at its checks, so 10s after the take no other
 // judged it stale.
 func TestAPublishSetsItsLocksTime(t *testing.T) {
@@ -2033,7 +2115,7 @@ func TestAPublishSetsItsLocksTime(t *testing.T) {
 	}
 }
 
-// H. THE CALLER'S TIME BOUNDS THE WAIT EXACTLY: none left at all is could-not-tell with the lock
+// THE CALLER'S TIME BOUNDS THE WAIT EXACTLY: none left at all is could-not-tell with the lock
 // free and nothing written, and 3s left waits 3s behind a held lock.
 func TestTheCallersTimeBoundsTheWait(t *testing.T) {
 	t.Parallel()
@@ -2079,7 +2161,7 @@ func TestTheCallersTimeBoundsTheWait(t *testing.T) {
 	})
 }
 
-// N. A PUBLISH NEVER RUNS PAST ITS CALLER'S TIME: a merge that reaches its publish past it, less
+// A PUBLISH NEVER RUNS PAST ITS CALLER'S TIME: a merge that reaches its publish past it, less
 // half its margin, gives up as could-not-tell and writes nothing.
 func TestAPublishNeverRunsPastItsCallersTime(t *testing.T) {
 	t.Parallel()
@@ -2105,7 +2187,100 @@ func TestAPublishNeverRunsPastItsCallersTime(t *testing.T) {
 	}
 }
 
-// M. A FILE PAST THE BOUND IS REFUSED AS ONE, never read as one that is not JSON.
+// A PUBLISH AT ITS CALLER'S TIME, LESS HALF ITS MARGIN, STILL WRITES; ONE THAT GAVE UP WITH THE
+// FILE TRUSTED BY THEN ANSWERS IT TRUSTED; AND THE TIME IS ASKED AGAIN BEFORE THE RENAME.
+func TestAPublishsBoundIsItsCallersTime(t *testing.T) {
+	t.Parallel()
+
+	t.Run("at the bound", func(t *testing.T) {
+		t.Parallel()
+
+		dir := t.TempDir()
+		writeMode(t, filepath.Join(dir, claudeConfigName), `{"mine":1}`, 0o600)
+
+		f := newFakeTrustClock(t)
+		by := f.at.Add(time.Second)
+		o := trustOptions{clock: f.clock(), lockBy: by,
+			beforePublish: func(int) { f.at = by.Add(trustWithinMargin / 2) }}
+
+		if wrote, err := trustCheckout(dir, trustedCheckout, o); err != nil || !wrote {
+			t.Fatalf("trustCheckout at its bound = %t, %v; want a write", wrote, err)
+		}
+	})
+
+	t.Run("past it, the file trusted by then", func(t *testing.T) {
+		t.Parallel()
+
+		dir := t.TempDir()
+		path := filepath.Join(dir, claudeConfigName)
+		writeMode(t, path, `{"mine":1}`, 0o600)
+
+		f := newFakeTrustClock(t)
+		o := trustOptions{clock: f.clock(), lockBy: f.at.Add(time.Second), beforePublish: func(int) {
+			replaceFile(t, path, `{"projects":{"/work/acme/test":{"hasTrustDialogAccepted":true}}}`)
+			f.at = f.at.Add(time.Second + trustWithinMargin)
+		}}
+
+		if wrote, err := trustCheckout(dir, trustedCheckout, o); err != nil || wrote {
+			t.Fatalf("trustCheckout past its time with the file trusted = %t, %v; want nothing, no error", wrote, err)
+		}
+	})
+
+	t.Run("no time to wait, the file trusted by then", func(t *testing.T) {
+		t.Parallel()
+
+		dir := t.TempDir()
+		path := filepath.Join(dir, claudeConfigName)
+		writeMode(t, path, `{"mine":1}`, 0o600)
+
+		// ITS FIRST READING IS THE WAIT'S, after the read without the lock.
+		f := newFakeTrustClock(t)
+		f.onRead = map[int]func(){1: func() {
+			replaceFile(t, path, `{"projects":{"/work/acme/test":{"hasTrustDialogAccepted":true}}}`)
+		}}
+
+		if wrote, err := trustCheckout(dir, trustedCheckout, trustOptions{clock: f.clock(), lockBy: f.at}); err != nil ||
+			wrote || f.reads != 1 {
+			t.Fatalf("trustCheckout with no time, the file trusted meanwhile = %t, %v after %d readings; want "+
+				"nothing, no error, one reading", wrote, err, f.reads)
+		}
+	})
+
+	t.Run("past it before the rename", func(t *testing.T) {
+		t.Parallel()
+
+		dir := t.TempDir()
+		path := filepath.Join(dir, claudeConfigName)
+		writeMode(t, path, `{"mine":1}`, 0o600)
+
+		// READINGS: the wait (1), the take's deadline and asked (2, 3), the publish's bound (4), its
+		// lock set again (5 to 7), the bound before the rename (8), which comes past it, and the
+		// release's held (9 to 11).
+		f := newFakeTrustClock(t)
+		f.jumpOn = map[int]time.Duration{8: time.Second + trustWithinMargin/2 + time.Millisecond}
+		o := trustOptions{clock: f.clock(), lockBy: f.at.Add(time.Second)}
+
+		if wrote, err := trustCheckout(dir, trustedCheckout, o); !errors.Is(err, errTrustNoTime) || wrote {
+			t.Fatalf("trustCheckout past its time before the rename = %t, %v; want errTrustNoTime", wrote, err)
+		}
+
+		if f.reads != 11 {
+			t.Errorf("the trust read the clock %d times, not the eleven the script counts", f.reads)
+		}
+
+		if _, err := os.Stat(path + ".lock"); !errors.Is(err, os.ErrNotExist) {
+			t.Errorf("a trust that gave up before its rename kept its lock: %v", err)
+		}
+
+		if raw, err := os.ReadFile(path); err != nil || string(raw) != `{"mine":1}` {
+			t.Errorf("a trust past its time before the rename wrote %q, %v", raw, err)
+		}
+
+		noStaging(t, dir)
+	})
+}
+
+// A FILE PAST THE BOUND IS REFUSED AS ONE, never read as one that is not JSON.
 func TestAFilePastTheBoundIsRefusedAsOne(t *testing.T) {
 	t.Parallel()
 
@@ -2127,7 +2302,7 @@ func TestAFilePastTheBoundIsRefusedAsOne(t *testing.T) {
 	}
 }
 
-// O. A FILE THAT TRUSTS THE CHECKOUT IS READ AS CLAUDE CODE READS IT: a name elsewhere that a merge
+// A FILE THAT TRUSTS THE CHECKOUT IS READ AS CLAUDE CODE READS IT: a name elsewhere that a merge
 // could not keep whole, or another member named twice, decides nothing, and asks for no lock; but
 // the path it reads named twice is refused.
 func TestAFileThatTrustsTheCheckoutIsReadOnItsOwnPath(t *testing.T) {
@@ -2150,6 +2325,9 @@ func TestAFileThatTrustsTheCheckoutIsReadOnItsOwnPath(t *testing.T) {
 			`"hasTrustDialogAccepted":true}}}`, refused: true},
 		"its trust an escaped spelling": {body: `{"\u0070rojects":{"/work/acme/test":` +
 			`{"hasTrustDialogAccepted":true}}}`, trusted: true},
+		"a value after it": {body: `{"projects":{"/work/acme/test":{"hasTrustDialogAccepted":true}}} {}`,
+			refused: true},
+		"its end missing": {body: `{"projects":{"/work/acme/test":{"hasTrustDialogAccepted":true}}`, refused: true},
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
@@ -2160,6 +2338,15 @@ func TestAFileThatTrustsTheCheckoutIsReadOnItsOwnPath(t *testing.T) {
 			}
 
 			if !tc.trusted {
+				// AND THE WHOLE TRUST ANSWERS IT AS ONE IT CANNOT READ, writing nothing.
+				dir := t.TempDir()
+				writeMode(t, filepath.Join(dir, claudeConfigName), tc.body, 0o600)
+
+				if wrote, err := trustCheckout(dir, trustedCheckout, still(t)); wrote || !errors.Is(err,
+					errTrustUnreadable) {
+					t.Errorf("trustCheckout of it = %t, %v; want errTrustUnreadable", wrote, err)
+				}
+
 				return
 			}
 
@@ -2184,32 +2371,173 @@ func TestAFileThatTrustsTheCheckoutIsReadOnItsOwnPath(t *testing.T) {
 	}
 }
 
-// P. A BREAKING LOOK THAT STALLED BREAKS NOTHING: the lock nobody set is broken on the next look,
-// which did not stall, and never on one that might have seen another take it meanwhile.
+// A BREAKING LOOK THAT STALLED BREAKS NOTHING: the lock nobody set is broken on the next look,
+// which did not stall, and never on one that might have seen another take it meanwhile; and a
+// look that stalled under the margin counts its span to its start, never its end.
 func TestABreakingLookThatStalledBreaksNothing(t *testing.T) {
 	t.Parallel()
 
-	lock := filepath.Join(t.TempDir(), "x.lock")
-	if err := os.Mkdir(lock, 0o700); err != nil {
-		t.Fatal(err)
-	}
-
 	// READINGS: the deadline, then four a pass (asked, the deadline's check, before, after); the
-	// first look's after (5) starts the span, and pass 101's before (404) is the first 10s past it,
-	// whose after (405) stalls 3s.
+	// first look's after (5) starts the span, pass 100's before (400) is 9.9s past it and pass
+	// 101's before (404) the first 10s past it.
+	for _, tc := range []struct {
+		name   string
+		jumpOn map[int]time.Duration
+		want   time.Duration
+	}{
+		{name: "the breaking look stalled the margin", jumpOn: map[int]time.Duration{405: trustLockMargin},
+			want: trustLockStale + trustLockMargin + trustLockPoll},
+		{name: "a look before it stalled under the margin, ending past the span",
+			jumpOn: map[int]time.Duration{401: trustLockMargin * 3 / 4},
+			want:   trustLockStale - trustLockPoll + trustLockMargin*3/4 + trustLockPoll},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			lock := filepath.Join(t.TempDir(), "x.lock")
+			if err := os.Mkdir(lock, 0o700); err != nil {
+				t.Fatal(err)
+			}
+
+			f := newFakeTrustClock(t)
+			f.jumpOn = tc.jumpOn
+			start := f.at
+
+			held, err := takeClaudeLock(lock, f.clock(), trustLockWait)
+			if err != nil {
+				t.Fatalf("a lock nobody set was not broken and taken: %v", err)
+			}
+
+			if waited := f.at.Sub(start); waited != tc.want {
+				t.Errorf("a stale lock was broken %s into the wait, want %s", waited, tc.want)
+			}
+
+			held.release()
+		})
+	}
+}
+
+// A NAME THAT READS AS IT IS WRITTEN IS KEPT, a U+FFFD among them, written or escaped, and an
+// escaped pair: only a name a rewrite would change is refused.
+func TestANameThatReadsAsItIsWrittenIsKept(t *testing.T) {
+	t.Parallel()
+
+	for name, tc := range map[string]struct{ body, key string }{
+		"a replacement character escaped": {body: `{"\ufffd":1}`, key: "\ufffd"},
+		"a replacement character written": {body: "{\"\ufffd\":1}", key: "\ufffd"},
+		"an escaped pair":                 {body: `{"\ud83d\ude00":1}`, key: "\U0001f600"},
+		"an escaped quote and backslash":  {body: `{"a\"b\\c":1}`, key: "a\"b\\c"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			dir := t.TempDir()
+			writeMode(t, filepath.Join(dir, claudeConfigName), tc.body, 0o600)
+
+			if wrote, err := trustCheckout(dir, trustedCheckout, still(t)); err != nil || !wrote {
+				t.Fatalf("trustCheckout = %t, %v; want the trust written", wrote, err)
+			}
+
+			top := configOf(t, dir)
+			if v, ok := top[tc.key]; !ok || v != float64(1) {
+				t.Errorf("the merge kept %q as %v (%t), want 1", tc.key, v, ok)
+			}
+
+			if got := trustedIn(t, top); !slices.Equal(got, []string{trustedCheckout}) {
+				t.Errorf("the merge trusted %q", got)
+			}
+		})
+	}
+}
+
+// A FILE ANOTHER TRUSTED WHILE THIS TRUST TOOK ITS LOCK IS TRUSTED, though a merge could not keep it
+// whole: the read under the lock is judged as the first read is, and nothing is written.
+func TestAFileTrustedWhileTheLockWasTakenIsTrusted(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	path := filepath.Join(dir, claudeConfigName)
+	writeMode(t, path, `{"mine":1}`, 0o600)
+
+	trusted := `{"x":1,"x":2,"projects":{"/work/acme/test":{"hasTrustDialogAccepted":true}}}`
+
+	// THE TAKE'S FIRST READING IS ITS DEADLINE, after the read without the lock.
 	f := newFakeTrustClock(t)
-	f.jumpOn = map[int]time.Duration{405: 3 * time.Second}
-	start := f.at
+	f.onRead = map[int]func(){1: func() { replaceFile(t, path, trusted) }}
 
-	held, err := takeClaudeLock(lock, f.clock(), trustLockWait)
-	if err != nil {
-		t.Fatalf("a lock nobody set was not broken and taken: %v", err)
+	if wrote, err := trustCheckout(dir, trustedCheckout, trustOptions{clock: f.clock()}); err != nil || wrote {
+		t.Fatalf("trustCheckout of a file trusted as it took its lock = %t, %v; want nothing, no error", wrote, err)
 	}
 
-	if waited := f.at.Sub(start); waited != trustLockStale+3*time.Second+trustLockPoll {
-		t.Errorf("a stale lock was broken %s into the wait, want on the look after the stalled one, %s", waited,
-			trustLockStale+3*time.Second+trustLockPoll)
+	if f.reads < 1 {
+		t.Fatal("the trust read no clock: the script never ran")
 	}
 
-	held.release()
+	if raw, err := os.ReadFile(path); err != nil || string(raw) != trusted {
+		t.Errorf("the file is %q, %v; want it as another left it", raw, err)
+	}
+
+	if _, err := os.Stat(path + ".lock"); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("the lock was kept: %v", err)
+	}
+}
+
+// A STAMP'S SIZE AND TIME EACH TELL A CHANGE ON THEIR OWN, the inode and its change time the same.
+func TestAStampsSizeAndTimeEachTellAChange(t *testing.T) {
+	t.Parallel()
+
+	for name, change := range map[string]func(t *testing.T, path string, was os.FileInfo){
+		"its size alone": func(t *testing.T, path string, was os.FileInfo) {
+			t.Helper()
+
+			if err := os.WriteFile(path, []byte("xy"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+
+			if err := os.Chtimes(path, was.ModTime(), was.ModTime()); err != nil {
+				t.Fatal(err)
+			}
+		},
+		"its time alone": func(t *testing.T, path string, was os.FileInfo) {
+			t.Helper()
+
+			if err := os.Chtimes(path, was.ModTime().Add(time.Second), was.ModTime().Add(time.Second)); err != nil {
+				t.Fatal(err)
+			}
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			path := filepath.Join(t.TempDir(), "f")
+			writeMode(t, path, "x", 0o600)
+
+			same := time.Now().Add(-time.Hour).Truncate(time.Second)
+			if err := os.Chtimes(path, same, same); err != nil {
+				t.Fatal(err)
+			}
+
+			a, err := os.Lstat(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			change(t, path, a)
+
+			b, err := os.Lstat(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			copyChanged(t, b, a)
+
+			if !os.SameFile(a, b) {
+				t.Fatal("the change replaced the file")
+			}
+
+			if sameStamp(a, b) {
+				t.Errorf("a file whose %s changed is taken as unchanged", name)
+			}
+		})
+	}
 }

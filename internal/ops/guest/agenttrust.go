@@ -13,6 +13,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -87,6 +88,9 @@ const (
 	trustSaidBound     = 4 << 10
 	trustLaunchReserve = 2*agentWatch + agentEndWait + 5*time.Second
 	trustWithinMargin  = 5 * time.Second
+	// trustReadBound is what a start already within its reserve still gives its trust: time to
+	// read, without the lock, whether the checkout is trusted already.
+	trustReadBound = 2 * time.Second
 )
 
 // checkoutPathRe is a checkout's path as workspace.CheckoutDir makes one: /work/<owner>/<repo>,
@@ -201,6 +205,11 @@ func trustCheckout(dir, checkout string, o trustOptions) (bool, error) {
 			return false, err
 		}
 
+		// TRUSTED MEANWHILE, read as the first read reads, though a merge could not keep it whole.
+		if trusted, err := trusts(raw, read != nil, checkout); err == nil && trusted {
+			return false, nil
+		}
+
 		merged, changed, err := withTrust(raw, read != nil, checkout)
 		if err != nil || !changed {
 			return false, err
@@ -223,7 +232,13 @@ func trustCheckout(dir, checkout string, o trustOptions) (bool, error) {
 			return false, trustedBy(path, checkout, errTrustNoTime, o.maxSize)
 		}
 
-		pub := publisher(lock, path, read, o.syncDir)
+		// ITS LOCK SET AGAIN BEFORE THE STAGED WRITE, so the read and the merge are not counted
+		// against the publish.
+		if !lock.held() {
+			return false, trustedBy(path, checkout, errTrustLockLost, o.maxSize)
+		}
+
+		pub := publisher(lock, path, read, o.syncDir, o.lockBy)
 		if o.afterChecks != nil {
 			pub.afterChecks = func() { o.afterChecks(try) }
 		}
@@ -383,11 +398,14 @@ type trustPublisher struct {
 	read        iofs.FileInfo
 	attempted   *bool
 	syncDir     func(dir string) error
+	by          time.Time
 	afterChecks func()
 }
 
-func publisher(lock *claudeLock, path string, read iofs.FileInfo, syncDir func(string) error) trustPublisher {
-	return trustPublisher{lock: lock, path: path, read: read, attempted: new(bool), syncDir: syncDir}
+func publisher(lock *claudeLock, path string, read iofs.FileInfo, syncDir func(string) error,
+	by time.Time,
+) trustPublisher {
+	return trustPublisher{lock: lock, path: path, read: read, attempted: new(bool), syncDir: syncDir, by: by}
 }
 
 // install is durablefile's install, its publish (the rename over a file that was read, or the
@@ -403,12 +421,16 @@ func (p trustPublisher) install(present bool) func(dir, name string, mode iofs.F
 	return installer.InstallNew
 }
 
-// checked is op, done only once the lock is proved still the trust's and the file still the one
-// it read, and the lock still freshly set once both are proved, since a check on a network
-// filesystem can itself stall. An op that succeeded is the one publish attempted: one that failed
-// published nothing of this trust's.
+// checked is op, done only within its caller's time (less half the margin), once the lock is
+// proved still the trust's and the file still the one it read, and the lock still freshly set once
+// both are proved, since a check on a network filesystem can itself stall. An op that succeeded is
+// the one publish attempted: one that failed published nothing of this trust's.
 func (p trustPublisher) checked(op func(from, to string) error) func(from, to string) error {
 	return func(from, to string) error {
+		if !p.by.IsZero() && p.lock.clock.now().After(p.by.Add(trustWithinMargin/2)) {
+			return errTrustNoTime
+		}
+
 		if !p.lock.held() {
 			return errTrustLockLost
 		}
@@ -712,7 +734,8 @@ func withTrust(raw []byte, present bool, checkout string) ([]byte, bool, error) 
 // objectOf is raw as one JSON object, each member's value as its bytes, refused as
 // errTrustUnreadable when it is anything else: another type, a second value after it, a member
 // named twice, or a name Go reads as other than it is written (a lone surrogate or bytes that
-// are not UTF-8, which it reads as U+FFFD, and which a rewrite would change or collapse).
+// are not UTF-8, which it reads as U+FFFD, and which a rewrite would change or collapse); a
+// U+FFFD written as one is kept.
 func objectOf(raw []byte) (map[string]json.RawMessage, error) {
 	dec := json.NewDecoder(bytes.NewReader(raw))
 
@@ -723,13 +746,15 @@ func objectOf(raw []byte) (map[string]json.RawMessage, error) {
 	members := map[string]json.RawMessage{}
 
 	for dec.More() {
+		from := dec.InputOffset()
+
 		key, err := dec.Token()
 		if err != nil {
 			return nil, errTrustUnreadable
 		}
 
 		name, ok := key.(string)
-		if _, twice := members[name]; !ok || twice || strings.ContainsRune(name, utf8.RuneError) {
+		if _, twice := members[name]; !ok || twice || !readsAsWritten(raw[from:dec.InputOffset()]) {
 			return nil, errTrustUnreadable
 		}
 
@@ -750,6 +775,64 @@ func objectOf(raw []byte) (map[string]json.RawMessage, error) {
 	}
 
 	return members, nil
+}
+
+// readsAsWritten says the name whose literal ends lit (the bytes the decoder read for it, from the
+// end of what came before) is read as it is written: UTF-8, with every escaped surrogate one half
+// of a pair.
+func readsAsWritten(lit []byte) bool {
+	start, end := bytes.IndexByte(lit, '"'), bytes.LastIndexByte(lit, '"')
+	if start < 0 || end <= start {
+		return false
+	}
+
+	s := lit[start+1 : end]
+	if !utf8.Valid(s) {
+		return false
+	}
+
+	for i := 0; i < len(s); {
+		switch {
+		case s[i] != '\\':
+			i++
+
+			continue
+		case i+1 < len(s) && s[i+1] != 'u':
+			i += 2
+
+			continue
+		}
+
+		r, ok := escapedRune(s, i)
+		if !ok {
+			return false
+		}
+
+		i += 6
+
+		if r < 0xd800 || r > 0xdfff {
+			continue
+		}
+
+		if low, ok := escapedRune(s, i); r > 0xdbff || !ok || low < 0xdc00 || low > 0xdfff {
+			return false
+		}
+
+		i += 6
+	}
+
+	return true
+}
+
+// escapedRune is the \uXXXX escape at s[i:], and whether one is there.
+func escapedRune(s []byte, i int) (rune, bool) {
+	if i+6 > len(s) || s[i] != '\\' || s[i+1] != 'u' {
+		return 0, false
+	}
+
+	v, err := strconv.ParseUint(string(s[i+2:i+6]), 16, 16)
+
+	return rune(v), err == nil
 }
 
 // encodeNoEscape is v as compact JSON with no HTML escaping, so each member keeps its
@@ -836,26 +919,22 @@ func trustConfigDir(c agentStartConfig, account agentUser) string {
 	return filepath.Clean(account.home)
 }
 
-// trustBefore is what a start's first attempt does about the checkout's trust before it begins: it
+// trustBefore is what a start does about the checkout's trust before its attempts begin: it
 // records it through trust, never spending on it the time the start's attempts need
-// (trustLaunchReserve). An unattended attempt that could not record it, or has no time left to,
-// answers an error and starts no agent; an attended one skips it when no time is left, says why
-// one it could not record failed, and goes on, its owner there to answer.
+// (trustLaunchReserve), and a start already within that reserve still asks, for trustReadBound
+// and never past its own deadline, whether the checkout is trusted already, which needs no lock.
+// An unattended start that could not record it answers an error and starts no agent; an attended
+// one says why and goes on, its owner there to answer.
 func trustBefore(ctx context.Context, c agentStartConfig, account agentUser, warn io.Writer,
 	trust func(context.Context, agentStartConfig, agentUser) error,
 ) error {
 	if deadline, ok := ctx.Deadline(); ok {
 		until := deadline.Add(-trustLaunchReserve)
 
-		if !time.Now().Before(until) {
-			if c.unattended() {
-				return errTrustNoTime
-			}
-
-			_, _ = fmt.Fprintln(warn, "no time was left to record the checkout's trust; the agent may ask its owner "+
-				"to trust the checkout")
-
-			return nil
+		// WITHIN IT, A READ'S TIME, which never runs past the start's own deadline: a context's
+		// deadline is never later than its parent's.
+		if now := time.Now(); !now.Before(until) {
+			until = now.Add(trustReadBound)
 		}
 
 		var cancel context.CancelFunc
