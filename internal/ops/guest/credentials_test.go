@@ -730,7 +730,7 @@ func TestAnAgentThatEndsIsResumedOnlyFromABegin(t *testing.T) {
 				resume: c.resume, beganHere: c.beganHere, permissionMode: "acceptEdits"}
 
 			err := startAndWatch(want,
-				func(cfg agentStartConfig) (string, error) {
+				func(cfg agentStartConfig) (agentStartConfig, string, error) {
 					asked = append(asked, cfg.resume)
 
 					// THE SAME START, ITS MODE ALONE CHANGED: never another conversation, and its
@@ -745,7 +745,7 @@ func TestAnAgentThatEndsIsResumedOnlyFromABegin(t *testing.T) {
 						t.Errorf("a begin still says it is a resume of a conversation begun here: %+v", cfg)
 					}
 
-					return strconv.Itoa(len(asked) - 1), nil
+					return cfg, strconv.Itoa(len(asked) - 1), nil
 				}, func(agentStartConfig) (bool, error) {
 					up := c.up[watches]
 					watches++
@@ -803,10 +803,12 @@ func TestAnAgentStartsFailureIsItsAnswer(t *testing.T) {
 
 			starts := 0
 
-			err := startAndWatch(agentStartConfig{conversation: id}, func(agentStartConfig) (string, error) {
+			err := startAndWatch(agentStartConfig{conversation: id}, func(cfg agentStartConfig) (agentStartConfig,
+				string, error,
+			) {
 				starts++
 
-				return "", c.startErr
+				return cfg, "", c.startErr
 			}, func(agentStartConfig) (bool, error) {
 				return false, c.watchErr
 			}, func(string) (agentExit, error) {
@@ -834,10 +836,17 @@ func TestAScheduledRunsFallbacksGoOnWithItsTask(t *testing.T) {
 
 	for name, c := range map[string]struct {
 		start agentStartConfig
-		// continued, resume and prompt are the second attempt's start.
+		// finds is a finish the first attempt's begin found; continued, resume and prompt are the
+		// second attempt's start.
+		finds             bool
 		continued, resume bool
 		prompt            string
 	}{
+		// A FINISH THE FIRST BEGIN FOUND HOLDS FOR EVERY FALLBACK AFTER IT.
+		"a scheduled run's begin refused, its first begin finding a finish": {start: agentStartConfig{
+			conversation: id, task: task, prompt: task}, finds: true, resume: true},
+		"a scheduled run's resume never kept, its first begin finding a finish": {start: agentStartConfig{
+			conversation: id, task: task, resume: true, beganHere: true, continued: true}, finds: true},
 		"a scheduled run's begin refused": {start: agentStartConfig{conversation: id, task: task, prompt: task},
 			resume: true, continued: true},
 		"an owner's begin refused": {start: agentStartConfig{conversation: id, task: task, owner: true},
@@ -861,10 +870,13 @@ func TestAScheduledRunsFallbacksGoOnWithItsTask(t *testing.T) {
 			up := []bool{false, true}
 			watches := 0
 
-			err := startAndWatch(c.start, func(cfg agentStartConfig) (string, error) {
+			err := startAndWatch(c.start, func(cfg agentStartConfig) (agentStartConfig, string, error) {
 				asked = append(asked, cfg)
 
-				return strconv.Itoa(len(asked) - 1), nil
+				began := cfg
+				began.finishedRun = began.finishedRun || c.finds && len(asked) == 1
+
+				return began, strconv.Itoa(len(asked) - 1), nil
 			}, func(agentStartConfig) (bool, error) {
 				watches++
 

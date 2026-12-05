@@ -781,13 +781,13 @@ func startAdmitted(ctx context.Context, env cli.Env, c agentStartConfig, ticket 
 	// EVERY ATTEMPT AN IDENTITY OF ITS OWN, the resume startAndWatch makes of a begin that
 	// ended as well as the first: its hooks record only under it, and the state service
 	// answers only a record of the attempt that runs now.
-	if err := startAndWatch(c, func(c agentStartConfig) (string, error) {
+	if err := startAndWatch(c, func(c agentStartConfig) (agentStartConfig, string, error) {
 		c, attempt, err := beginAttemptAs(ctx, c, env.Stderr)
 		if err != nil {
-			return "", err
+			return c, "", err
 		}
 
-		return attempt.id, startAgentSession(ctx, c, account, environment, attempt)
+		return c, attempt.id, startAgentSession(ctx, c, account, environment, attempt)
 	}, func(c agentStartConfig) (bool, error) {
 		return agentStaysUp(ctx, c, account, environment)
 	}, func(attempt string) (agentExit, error) {
@@ -934,7 +934,16 @@ func beginAttemptAs(ctx context.Context, c agentStartConfig, warn io.Writer) (ag
 		case err != nil:
 			return c, agentAttempt{}, fmt.Errorf("read the attempt this one replaces, whose finish is latched "+
 				"first: %w", err)
-		case finishedBefore(c.state, prev):
+		}
+
+		// THE REPLACED ATTEMPT'S RECORD READ ONCE, for all that is decided of it: none where there is no
+		// attempt, and a record that cannot be read, or of another attempt, may say anything.
+		rec := guestagentstate.Record{State: guestagentstate.StateNone}
+		if prev != "" {
+			rec = guestagentstate.ReadRecord(filepath.Join(c.state, recordName(prev)))
+		}
+
+		if rec.State == guestagentstate.StateFinished && rec.Attempt == prev {
 			if err := latchFinish(c.finished, prev, latchRoots, time.Now()); err != nil {
 				return c, agentAttempt{}, fmt.Errorf("latch the scheduled run's finish before its agent is "+
 					"started again: %w", err)
@@ -944,18 +953,18 @@ func beginAttemptAs(ctx context.Context, c agentStartConfig, warn io.Writer) (ag
 		// JUDGED AGAIN NOW, after whatever waited since the start decided: a run whose finish is latched,
 		// or may be, is told neither to go on nor its prompt; and a begin whose agent its prompt was to be
 		// asked again, never asked as its start judged, is never asked it once a hook of that agent's
-		// recorded anything.
-		if c.finishedRun = c.finishedRun || runFinished(c.finished, latchRoots) || mayHaveFinished(c.state, prev); c.finishedRun {
+		// recorded anything. A resume of a conversation Claude Code never kept fires no hook at all, so
+		// its record is never there (2.1.331, measured 2026-12-05).
+		mayHave := rec.State == guestagentstate.StateUnknown || rec.State == guestagentstate.StateFinished
+		if c.finishedRun = c.finishedRun || mayHave || runFinished(c.finished, latchRoots); c.finishedRun {
 			c.continued = false
 			if !c.resume {
 				c.prompt = ""
 			}
 		}
 
-		if prev != "" && c.prompt != "" && !c.resume {
-			if _, err := os.Lstat(filepath.Join(c.state, recordName(prev))); !errors.Is(err, iofs.ErrNotExist) {
-				c.prompt = ""
-			}
+		if rec.State != guestagentstate.StateNone && !c.resume {
+			c.prompt = ""
 		}
 	}
 
@@ -1215,10 +1224,14 @@ func restartOf(c agentStartConfig, path string, roots func(iofs.FileInfo) bool) 
 // not started again. A resume its owner asked for that ends is said, never turned into a new,
 // empty conversation under the id they asked to go on with; and a session that ends again is
 // said, not reported started.
-func startAndWatch(c agentStartConfig, start func(agentStartConfig) (string, error),
+func startAndWatch(c agentStartConfig, start func(agentStartConfig) (agentStartConfig, string, error),
 	staysUp func(agentStartConfig) (bool, error), endOf func(attempt string) (agentExit, error), stderr io.Writer,
 ) error {
-	attempt, err := start(c)
+	// WHAT THE FIRST ATTEMPT BEGAN AS IS KEPT (#1464): a run its begin found finished, or may be, is
+	// told neither to go on nor its prompt by the fallback after it.
+	began, attempt, err := start(c)
+	c.finishedRun = c.finishedRun || began.finishedRun
+
 	if err != nil {
 		return err
 	}
@@ -1241,8 +1254,9 @@ func startAndWatch(c agentStartConfig, start func(agentStartConfig) (string, err
 	// sign in) ends it every time, and is said, never answered started.
 	signalled := func() bool { return crashed && e.Signal != 0 }
 
+	// THE ONE ATTEMPT AFTER A FALLBACK, which no fallback follows.
 	again := func() {
-		if attempt, err = start(c); err == nil {
+		if _, attempt, err = start(c); err == nil {
 			alive, err = staysUp(c)
 		}
 
@@ -1649,13 +1663,15 @@ func agentAnswer(c agentServeConfig) func(context.Context) guestagentstate.Answe
 		// A FINISH LATCHED BEFORE ITS AGENT WAS STARTED AGAIN (#1464), whatever attempt runs now. ONE THAT
 		// CANNOT BE READ MAY SAY THE RUN FINISHED: nothing is told of the session or the record then, but a
 		// finished the attempt that runs recorded itself.
-		if _, err := latchedFinish(c.finished, c.rootOnly); c.finished != "" && err != nil &&
-			a.State != guestagentstate.StateFinished {
-			a.Session, a.State, a.Event, a.At, a.Exit, a.Replaced = guestagentstate.SessionUnknown,
-				guestagentstate.StateUnknown, "", "", "", false
+		if c.finished != "" {
+			switch attempt, at, err := latchedFinishAt(c.finished, c.rootOnly); {
+			case err != nil && a.State != guestagentstate.StateFinished:
+				a.Session, a.State, a.Event, a.At, a.Exit, a.Replaced = guestagentstate.SessionUnknown,
+					guestagentstate.StateUnknown, "", "", "", false
+			case err == nil:
+				a.FinishedAttempt, a.FinishedAt = attempt, at
+			}
 		}
-
-		a.FinishedAttempt, a.FinishedAt = finishedOf(c.finished, c.rootOnly)
 
 		return a
 	}

@@ -384,7 +384,7 @@ func TestEveryAttemptOfAStartBeginsItsOwnAttemptFirst(t *testing.T) {
 
 	body, _, _ = strings.Cut(body, "\n}\n")
 
-	_, attempt, found := strings.Cut(body, "startAndWatch(c, func(c agentStartConfig) (string, error) {")
+	_, attempt, found := strings.Cut(body, "startAndWatch(c, func(c agentStartConfig) (agentStartConfig, string, error) {")
 	if !found {
 		t.Fatal("agentStart passes startAndWatch no start function")
 	}
@@ -395,7 +395,7 @@ func TestEveryAttemptOfAStartBeginsItsOwnAttemptFirst(t *testing.T) {
 	begun, started := strings.Index(attempt, "c, attempt, err := beginAttemptAs(ctx, c, env.Stderr)"),
 		strings.Index(attempt, "startAgentSession(ctx, c, account, environment, attempt)")
 	// THE ATTEMPT ITS SESSION RAN UNDER IS THE ONE WHOSE END IS READ (#1391).
-	if !strings.Contains(attempt, "return attempt.id, startAgentSession(") {
+	if !strings.Contains(attempt, "return c, attempt.id, startAgentSession(") {
 		t.Errorf("the start function does not answer the attempt it began:\n%s", attempt)
 	}
 

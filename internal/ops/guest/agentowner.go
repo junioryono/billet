@@ -82,18 +82,25 @@ var finishMembers = map[string]bool{"attempt": true, "at": true}
 // latchedFinish is the attempt whose finish is latched at path: "" where none is, and an error
 // where one may be and cannot be read.
 func latchedFinish(path string, roots func(iofs.FileInfo) bool) (string, error) {
+	attempt, _, err := latchedFinishAt(path, roots)
+
+	return attempt, err
+}
+
+// latchedFinishAt is latchedFinish and when it was latched, RFC 3339 in UTC to the second.
+func latchedFinishAt(path string, roots func(iofs.FileInfo) bool) (string, string, error) {
 	var f agentFinish
 
 	switch err := readRootRecord(path, roots, finishMembers, &f); {
 	case errors.Is(err, os.ErrNotExist):
-		return "", nil
+		return "", "", nil
 	case err != nil:
-		return "", err
+		return "", "", err
 	case !attemptRe.MatchString(f.Attempt) || f.At.IsZero():
-		return "", errors.New("the scheduled run's latched finish is not one")
+		return "", "", errors.New("the scheduled run's latched finish is not one")
 	}
 
-	return f.Attempt, nil
+	return f.Attempt, f.At.UTC().Truncate(time.Second).Format(time.RFC3339), nil
 }
 
 // runFinished says a scheduled run's finish is latched at path, or may be: one that cannot be read
@@ -133,10 +140,14 @@ func finishedBefore(state, attempt string) bool {
 	return rec.State == guestagentstate.StateFinished && rec.Attempt == attempt
 }
 
-// latchFinish latches attempt's finish at path, root's, at now, where no finish is latched already.
+// latchFinish latches attempt's finish at path, root's, at now, where no finish is latched already;
+// a latch there that cannot be read may be one, and is never written over.
 func latchFinish(path, attempt string, roots func(iofs.FileInfo) bool, now time.Time) error {
 	// THE FIRST FINISH STANDS: the run finished then, whatever finished after.
-	if a, _ := finishedOf(path, roots); a != "" {
+	switch a, err := latchedFinish(path, roots); {
+	case err != nil:
+		return fmt.Errorf("a finish latched before cannot be read: %w", err)
+	case a != "":
 		return nil
 	}
 
