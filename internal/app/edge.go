@@ -309,9 +309,14 @@ func edgeOptions(cfg *config.Config, a *alloc.Allocator, steering Steering, gete
 
 		apiOpts = append(apiOpts, api.WithBrowsers(browsers, e.Origin()))
 
-		// AND ITS BROWSER CONTEXTS where server.browsers.contexts keeps them (#1023).
+		// AND ITS BROWSER CONTEXTS where server.browsers.contexts keeps them (#1023), and
+		// their keep-alives where those are configured (#1032).
 		if cfg.Server.Browsers.Contexts != nil {
 			apiOpts = append(apiOpts, api.WithContexts(&edgeContexts{a: a}))
+
+			if cfg.Server.Browsers.Contexts.KeepAlive != nil {
+				apiOpts = append(apiOpts, api.WithKeepAlives(&edgeKeepAlives{requests: browsers.requests}))
+			}
 		}
 	}
 

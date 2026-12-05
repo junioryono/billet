@@ -20,8 +20,14 @@ import (
 	"github.com/junioryono/billet/internal/wirecert"
 )
 
-// logReadsAtOnce bounds the log reads a node serves beside its loop.
-const logReadsAtOnce = 4
+// logReadsAtOnce bounds the log reads a node serves beside its loop, and probesAtOnce the
+// browser sessions' signed-in probes (#1032), which take slots of their own: one holds its
+// slot for its whole bound on a page that never decides, and should leave a terminal or a
+// log read its own.
+const (
+	logReadsAtOnce = 4
+	probesAtOnce   = 4
+)
 
 // LogReader is a Compute that keeps its jobs' logs.
 type LogReader interface {
@@ -1594,6 +1600,9 @@ func serve(ctx context.Context, c *Client, compute Compute, log *slog.Logger, op
 	reads := newLaunchSet(logReadsAtOnce)
 	defer reads.wait()
 
+	probes := newLaunchSet(probesAtOnce)
+	defer probes.wait()
+
 	defer func() {
 		launches.wait()
 		destroys.wait()
@@ -1801,12 +1810,26 @@ func serve(ctx context.Context, c *Client, compute Compute, log *slog.Logger, op
 		// FOR A READ: with every slot taken it is answered busy at once, since a destroy
 		// behind it matters more, and a reader can ask again.
 		// A PROBE OF THE EFS HOMES THE SAME (#1184): it makes a tunnel of its own and
-		// touches no compute, and the plane's answer is bounded by its own wait.
-		if cmd.Kind == nodeapi.CommandReadLog || cmd.Kind == nodeapi.CommandHomesProbe {
-			if !reads.tryStart(run) {
+		// touches no compute, and the plane's answer is bounded by its own wait. AND A
+		// BROWSER SESSION'S SIGNED-IN PROBE (#1032): it reads a page in a browser already
+		// running, changes no compute or custody (the engine orders it against a stop
+		// itself), and runs to its whole bound on a page that never decides, which no launch,
+		// stop or save on this node should wait out.
+		if cmd.Kind == nodeapi.CommandReadLog || cmd.Kind == nodeapi.CommandHomesProbe ||
+			cmd.Kind == nodeapi.CommandBrowserProbe {
+			slots := reads
+			if cmd.Kind == nodeapi.CommandBrowserProbe {
+				slots = probes
+			}
+
+			if !slots.tryStart(run) {
 				busy := "this node is reading as many logs as it may; ask again"
-				if cmd.Kind == nodeapi.CommandHomesProbe {
+
+				switch cmd.Kind {
+				case nodeapi.CommandHomesProbe:
 					busy = "this node is reading as many logs and probes as it may; ask again"
+				case nodeapi.CommandBrowserProbe:
+					busy = "this node is running as many browser probes as it may; ask again"
 				}
 
 				err := reportOutcome(ctx, launchCtx, c, compute, log, &custody, cmd, nodeapi.CommandResult{
@@ -2275,6 +2298,11 @@ func execute(
 			// a save or a profile, and the answer would carry what that plane cannot read.
 			res.Error = fmt.Sprintf("command %q carries a browser context, which needs protocol %d, and this "+
 				"registration negotiated %d", cmd.Kind, nodeapi.VersionBrowserContexts, negotiated)
+		case cmd.Kind == nodeapi.CommandBrowserProbe && negotiated < nodeapi.VersionBrowserProbe:
+			// A PROBE ONLY ON THE WIRE THAT CARRIES IT (#1032): a plane below it never sends one,
+			// and its answer would carry what that plane cannot read.
+			res.Error = fmt.Sprintf("command %q needs protocol %d, and this registration negotiated %d",
+				cmd.Kind, nodeapi.VersionBrowserProbe, negotiated)
 		default:
 			out := runner.WorkspaceCommand(ctx, cmd.Kind, *cmd.Workspace, draining)
 			out.ID = cmd.ID

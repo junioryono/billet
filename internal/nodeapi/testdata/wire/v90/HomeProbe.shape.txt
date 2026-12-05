@@ -1,0 +1,14 @@
+HomeProbe.efs pointer
+HomeProbe.efs.file_system string
+HomeProbe.efs.region string
+HomeProbe.efs.access_point string
+HomeProbe.efs.access_point_arn string
+HomeProbe.efs.mount_targets slice
+HomeProbe.efs.mount_targets[] string
+HomeProbe.efs.uid int64
+HomeProbe.efs.access_key_id string
+HomeProbe.efs.secret_access_key pointer
+HomeProbe.efs.secret_access_key string
+HomeProbe.efs.session_token pointer
+HomeProbe.efs.session_token string
+HomeProbe.efs.expires_at time

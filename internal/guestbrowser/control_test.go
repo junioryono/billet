@@ -38,6 +38,26 @@ type fakeBrowsers struct {
 	guest  Identity
 	// answer, when set, is the identity a learning start answers whatever it was asked.
 	answer *Identity
+	// probes are the probes asked, with their launches; probed is what a probe answers, and
+	// probeErr its refusal.
+	probes   []Probe
+	probedOf []string
+	probed   ProbeAnswer
+	probeErr error
+}
+
+func (f *fakeBrowsers) Probe(_ context.Context, launch string, p Probe) (ProbeAnswer, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+
+	f.probes = append(f.probes, p)
+	f.probedOf = append(f.probedOf, launch)
+
+	if f.probeErr != nil {
+		return ProbeAnswer{}, f.probeErr
+	}
+
+	return f.probed, nil
 }
 
 func (f *fakeBrowsers) Start(_ context.Context, id Identity, learn bool, pack io.Reader) (Started, error) {

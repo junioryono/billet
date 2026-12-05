@@ -9,6 +9,7 @@ import (
 	"io"
 	"log/slog"
 	"net"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"slices"
@@ -178,6 +179,26 @@ type fakeEngine struct {
 	// sent to as a stop reaches it.
 	stopHold    chan struct{}
 	stopEntered chan struct{}
+	// probes are the probes asked and of which launches; probed is what a probe answers,
+	// and probeErr its refusal.
+	probes   []guestbrowser.Probe
+	probedOf []string
+	probed   guestbrowser.ProbeAnswer
+	probeErr error
+}
+
+func (e *fakeEngine) Probe(_ context.Context, launch string, p guestbrowser.Probe) (guestbrowser.ProbeAnswer, error) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+
+	e.probes = append(e.probes, p)
+	e.probedOf = append(e.probedOf, launch)
+
+	if e.probeErr != nil {
+		return guestbrowser.ProbeAnswer{}, e.probeErr
+	}
+
+	return e.probed, nil
 }
 
 func (e *fakeEngine) Start(_ context.Context, id guestbrowser.Identity, learn bool, pack io.Reader) (
@@ -388,7 +409,8 @@ func aWholeIdentity() guestbrowser.Identity {
 	}
 }
 
-// aBrowserLaunch is a browser session's launch that learns, its egress said open.
+// aBrowserLaunch is a browser session's launch that learns, its egress a full workspace's
+// refusing a deny list (#1469).
 func aBrowserLaunch(t *testing.T) nodeapi.WorkspaceCommand {
 	t.Helper()
 
@@ -401,7 +423,8 @@ func aBrowserLaunch(t *testing.T) nodeapi.WorkspaceCommand {
 		Compute: strings.Repeat("b", workspace.IDLength), Provider: config.ProviderFirecracker,
 		Image: "golden", VCPU: 2, Memory: config.GiB, Snapshot: "gold-1", Golden: &nodeapi.SnapshotEvidence{},
 		Browser: &nodeapi.BrowserStart{Session: strings.Repeat("c", workspace.IDLength), Identity: string(chosen),
-			Learn: true, Open: true},
+			Learn: true},
+		Network: &nodeapi.WorkspaceNetwork{Public: true, Deny: []string{"198.51.100.0/24"}},
 	}
 }
 
@@ -440,8 +463,9 @@ func TestABrowserSessionIsARestoreWithItsEngineStarted(t *testing.T) {
 	case spec.Workspace == nil || spec.Workspace.WorkspaceID != session || spec.Workspace.Volume != "" ||
 		len(spec.Workspace.PreviewPorts) != 0:
 		t.Errorf("the session's namespace is %+v, want its own with no volume and no port", spec.Workspace)
-	case spec.Egress == nil || spec.Egress.Listed():
-		t.Errorf("an open session's egress is not watched: %+v", spec.Egress)
+	case !spec.Egress.IsPublic() ||
+		!slices.Equal(spec.Egress.Deny(), []netip.Prefix{netip.MustParsePrefix("198.51.100.0/24")}):
+		t.Errorf("the session's egress is %+v, want a full workspace's refusing its deny list", spec.Egress)
 	case spec.Trust != provider.TrustTrusted:
 		t.Errorf("the session runs %s, want trusted", spec.Trust)
 	}
@@ -594,10 +618,52 @@ func TestABrowserWhoseEngineWillNeverStartEndsItsFork(t *testing.T) {
 	}
 }
 
+// A START AN OLDER PLANE SAID OPEN RUNS AS A FULL WORKSPACE'S EGRESS (#1469), never open: its
+// own chain refuses what a workspace's does, with no deny list, which that plane never sent.
+func TestAnOlderPlanesOpenStartIsRefusedWhatAWorkspaceIs(t *testing.T) {
+	t.Parallel()
+
+	host := newBrowsingHost(t, &fakeEngine{})
+	r := browsingRunner(t, host)
+
+	cmd := aBrowserLaunch(t)
+	cmd.Network, cmd.Browser.Open = nil, true
+
+	res := r.WorkspaceCommand(t.Context(), nodeapi.CommandBrowserLaunch, cmd, false)
+	if !res.OK || len(host.launched) != 1 {
+		t.Fatalf("the launch answered %+v (%s) after %d launches", res.Workspace, res.Error, len(host.launched))
+	}
+
+	if egress := host.launched[0].Egress; !egress.IsPublic() || len(egress.Deny()) != 0 {
+		t.Errorf("an open start's egress is %+v, want a full workspace's with no deny list", egress)
+	}
+}
+
+// A START WHOSE NETWORK NAMES NO DENY LIST RUNS AS A FULL WORKSPACE'S EGRESS REFUSING NONE
+// (#1469): the configuration's default, which is no reason to start nothing.
+func TestAStartNamingNoDenyListIsAFullWorkspaceRefusingNone(t *testing.T) {
+	t.Parallel()
+
+	host := newBrowsingHost(t, &fakeEngine{})
+	r := browsingRunner(t, host)
+
+	cmd := aBrowserLaunch(t)
+	cmd.Network.Deny = nil
+
+	res := r.WorkspaceCommand(t.Context(), nodeapi.CommandBrowserLaunch, cmd, false)
+	if !res.OK || len(host.launched) != 1 {
+		t.Fatalf("the launch answered %+v (%s) after %d launches", res.Workspace, res.Error, len(host.launched))
+	}
+
+	if egress := host.launched[0].Egress; !egress.IsPublic() || len(egress.Deny()) != 0 {
+		t.Errorf("the start's egress is %+v, want a full workspace's with no deny list", egress)
+	}
+}
+
 // A BROWSER LAUNCH THAT CANNOT BE WHAT IT SAYS STARTS NOTHING: no session, an identity the
-// engine would refuse, egress neither a list nor said open, a list with a preview port, or
-// no golden; each refused before the backend is asked, and answered nothing started only
-// where nothing is there.
+// engine would refuse, egress said open beside a network or neither, a network that is a
+// list or names a preview port, a deny list that does not read, or no golden; each refused
+// before the backend is asked, and answered nothing started only where nothing is there.
 func TestABrowserLaunchThatIsNotOneStartsNothing(t *testing.T) {
 	t.Parallel()
 
@@ -605,16 +671,23 @@ func TestABrowserLaunchThatIsNotOneStartsNothing(t *testing.T) {
 		"no session":               func(c *nodeapi.WorkspaceCommand) { c.Browser.Session = "../x" },
 		"an identity of no shape":  func(c *nodeapi.WorkspaceCommand) { c.Browser.Identity = "{}" },
 		"a pinned identity learns": func(c *nodeapi.WorkspaceCommand) { c.Browser.Learn = false },
-		"egress neither": func(c *nodeapi.WorkspaceCommand) {
-			c.Browser.Open = false
-		},
-		"egress both": func(c *nodeapi.WorkspaceCommand) {
-			c.Network = &nodeapi.WorkspaceNetwork{Allow: []string{"example.com"}}
-		},
+		"egress neither":           func(c *nodeapi.WorkspaceCommand) { c.Network = nil },
+		"egress both":              func(c *nodeapi.WorkspaceCommand) { c.Browser.Open = true },
 		// A LIST IS NOT OFFERED: the one a workspace takes adds GitHub's runner endpoints.
 		"a list": func(c *nodeapi.WorkspaceCommand) {
-			c.Browser.Open = false
 			c.Network = &nodeapi.WorkspaceNetwork{Allow: []string{"example.com"}}
+		},
+		"a list beside every public destination": func(c *nodeapi.WorkspaceCommand) {
+			c.Network.Allow = []string{"example.com"}
+		},
+		"not every public destination": func(c *nodeapi.WorkspaceCommand) { c.Network.Public = false },
+		"a preview port":               func(c *nodeapi.WorkspaceCommand) { c.Network.PreviewPorts = []uint16{3000} },
+		"a preview's address": func(c *nodeapi.WorkspaceCommand) {
+			c.Network.Previews = []nodeapi.PreviewURL{{Port: 3000, URL: "https://p.example"}}
+		},
+		"a deny list that is no network": func(c *nodeapi.WorkspaceCommand) { c.Network.Deny = []string{"nowhere"} },
+		"a deny list naming a host's bits": func(c *nodeapi.WorkspaceCommand) {
+			c.Network.Deny = []string{"198.51.100.7/24"}
 		},
 		"no golden": func(c *nodeapi.WorkspaceCommand) { c.Golden = nil },
 	} {

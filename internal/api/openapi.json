@@ -366,6 +366,10 @@
           "interactive": {
             "type": "boolean"
           },
+          "keep_alive": {
+            "description": "KeepAlive is a session the control plane started to keep its context signed in (#1032): billet's own, with no CDP endpoint, no live view and no release but its own.",
+            "type": "boolean"
+          },
           "persist": {
             "type": "boolean"
           },
@@ -374,7 +378,7 @@
             "type": "string"
           },
           "release_reason": {
-            "description": "ReleaseReason is why its release was asked: explicit, idle_timeout, absolute_timeout, application_removed, failed_start, operator, context_deleted (its context was deleted before its start restored it), context_unavailable (its context's version is kept where this control plane cannot read it) or site_not_offered (its start was not yet recorded when its site left server.browsers.sites).",
+            "description": "ReleaseReason is why its release was asked: explicit, idle_timeout, absolute_timeout, application_removed, failed_start, operator, context_deleted (its context was deleted before its start restored it), context_unavailable (its context's version is kept where this control plane cannot read it), site_not_offered (its start was not yet recorded when its site left server.browsers.sites) or keep_alive (a keep-alive's session whose probe answered, or could not).",
             "type": "string"
           },
           "restore_ms": {
@@ -808,6 +812,108 @@
         ],
         "type": "object"
       },
+      "api.KeepAliveProbeBody": {
+        "additionalProperties": false,
+        "description": "KeepAliveProbeBody is a signed-in probe: a page and two CSS selectors, each of which only one of the two states shows. An answer needs one of them present and the other absent; anything else is unknown, which is tried again and never told.",
+        "properties": {
+          "signed_in": {
+            "description": "SignedIn and SignedOut are CSS selectors of 1 to 1024 printable characters, different from each other.",
+            "type": "string"
+          },
+          "signed_out": {
+            "type": "string"
+          },
+          "url": {
+            "description": "URL is an https page of the site, opened with the context's profile: at most 2048 bytes, with no user information.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "signed_in",
+          "signed_out",
+          "url"
+        ],
+        "type": "object"
+      },
+      "api.KeepAliveResponse": {
+        "additionalProperties": false,
+        "description": "KeepAliveResponse is a context's keep-alive.",
+        "properties": {
+          "context_id": {
+            "type": "string"
+          },
+          "every_s": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "last_run": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/api.KeepAliveRunResponse"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "LastRun is its newest run."
+          },
+          "needs_sign_in": {
+            "type": "boolean"
+          },
+          "next_run_at": {
+            "description": "NextRunAt is the slot its next session starts at, RFC 3339.",
+            "type": "string"
+          },
+          "paused": {
+            "description": "Paused is a reason no slot fires until the keep-alive is set again: not_offered (the context's browser golden's engine does not probe; an operator retires that golden and the context moves to the newest on its next persisting session) or invalid_selector (the browser refused a selector).",
+            "type": "string"
+          },
+          "probe": {
+            "$ref": "#/components/schemas/api.KeepAliveProbeBody"
+          },
+          "probed_at": {
+            "type": "string"
+          },
+          "sign_in": {
+            "description": "SignIn is what its newest definite probe found, signed_in or signed_out, and ProbedAt when; NeedsSignIn is a sign-out no probe has since proved signed in, which context.needs_sign_in told once for its version.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "context_id",
+          "every_s",
+          "needs_sign_in",
+          "next_run_at",
+          "probe"
+        ],
+        "type": "object"
+      },
+      "api.KeepAliveRunResponse": {
+        "additionalProperties": false,
+        "description": "KeepAliveRunResponse is one slot of a keep-alive: the session it started, or why none was.",
+        "properties": {
+          "answer": {
+            "description": "Answer is signed_in, signed_out or unknown once its probe answered or its session ended; Reason is why an unknown, or why its slot was skipped (locked, empty, quota, no_capacity, awaiting_sign_in).",
+            "type": "string"
+          },
+          "ended_at": {
+            "type": "string"
+          },
+          "reason": {
+            "type": "string"
+          },
+          "session_id": {
+            "type": "string"
+          },
+          "slot": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "slot"
+        ],
+        "type": "object"
+      },
       "api.MintedLiveViewResponse": {
         "additionalProperties": false,
         "description": "MintedLiveViewResponse is a token minted: its record, and the token itself, answered this once; billet keeps only its hash.",
@@ -1146,6 +1252,30 @@
           "scope",
           "session_id",
           "subject"
+        ],
+        "type": "object"
+      },
+      "api.SetKeepAliveRequest": {
+        "additionalProperties": false,
+        "description": "SetKeepAliveRequest sets a context's keep-alive.",
+        "properties": {
+          "every_s": {
+            "description": "EverySeconds is how often a session of the context is started, within the control plane's server.browsers.contexts.keep_alive min_every and max_every.",
+            "format": "int64",
+            "type": "integer"
+          },
+          "probe": {
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/api.KeepAliveProbeBody"
+              }
+            ],
+            "description": "Probe is how the application's site says whether the context is signed in."
+          }
+        },
+        "required": [
+          "every_s",
+          "probe"
         ],
         "type": "object"
       },
@@ -4922,6 +5052,291 @@
         "summary": "One of the application's browser contexts"
       }
     },
+    "/api/v1/browser/contexts/{id}/keep-alive": {
+      "delete": {
+        "operationId": "clearKeepAlive",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/api.KeepAliveResponse"
+                }
+              }
+            },
+            "description": "Stop keeping a browser context signed in; a session already started finishes"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/api.ErrorResponse"
+                }
+              }
+            },
+            "description": "the request is not one this route understands"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/api.ErrorResponse"
+                }
+              }
+            },
+            "description": "the request carries no authentication the control plane accepts"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/api.ErrorResponse"
+                }
+              }
+            },
+            "description": "the request is not allowed"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/api.ErrorResponse"
+                }
+              }
+            },
+            "description": "nothing the caller may see is there"
+          },
+          "501": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/api.ErrorResponse"
+                }
+              }
+            },
+            "description": "this control plane does not offer what was asked"
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/api.ErrorResponse"
+                }
+              }
+            },
+            "description": "who the caller is, what they may see, or what they asked for could not be read just now"
+          }
+        },
+        "security": [
+          {
+            "applicationKey": []
+          }
+        ],
+        "summary": "Stop keeping a browser context signed in; a session already started finishes"
+      },
+      "get": {
+        "operationId": "getKeepAlive",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/api.KeepAliveResponse"
+                }
+              }
+            },
+            "description": "A browser context's keep-alive and its newest run"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/api.ErrorResponse"
+                }
+              }
+            },
+            "description": "the request is not one this route understands"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/api.ErrorResponse"
+                }
+              }
+            },
+            "description": "the request carries no authentication the control plane accepts"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/api.ErrorResponse"
+                }
+              }
+            },
+            "description": "the request is not allowed"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/api.ErrorResponse"
+                }
+              }
+            },
+            "description": "nothing the caller may see is there"
+          },
+          "501": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/api.ErrorResponse"
+                }
+              }
+            },
+            "description": "this control plane does not offer what was asked"
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/api.ErrorResponse"
+                }
+              }
+            },
+            "description": "who the caller is, what they may see, or what they asked for could not be read just now"
+          }
+        },
+        "security": [
+          {
+            "applicationKey": []
+          }
+        ],
+        "summary": "A browser context's keep-alive and its newest run"
+      },
+      "put": {
+        "operationId": "setKeepAlive",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/api.SetKeepAliveRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/api.KeepAliveResponse"
+                }
+              }
+            },
+            "description": "Keep one of the application's browser contexts signed in, on a schedule"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/api.ErrorResponse"
+                }
+              }
+            },
+            "description": "the request is not one this route understands"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/api.ErrorResponse"
+                }
+              }
+            },
+            "description": "the request carries no authentication the control plane accepts"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/api.ErrorResponse"
+                }
+              }
+            },
+            "description": "the request is not allowed"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/api.ErrorResponse"
+                }
+              }
+            },
+            "description": "nothing the caller may see is there"
+          },
+          "501": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/api.ErrorResponse"
+                }
+              }
+            },
+            "description": "this control plane does not offer what was asked"
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/api.ErrorResponse"
+                }
+              }
+            },
+            "description": "who the caller is, what they may see, or what they asked for could not be read just now"
+          }
+        },
+        "security": [
+          {
+            "applicationKey": []
+          }
+        ],
+        "summary": "Keep one of the application's browser contexts signed in, on a schedule"
+      }
+    },
     "/api/v1/browser/live-views/{id}": {
       "delete": {
         "operationId": "revokeLiveView",
@@ -5479,6 +5894,16 @@
               }
             },
             "description": "nothing the caller may see is there"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/api.ErrorResponse"
+                }
+              }
+            },
+            "description": "what was asked conflicts with where the thing it names is, or with what the control plane holds"
           },
           "501": {
             "content": {

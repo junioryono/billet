@@ -69,6 +69,7 @@ type options struct {
 	findEvery, grace time.Duration
 	kick             chan struct{}
 	profiles         Profiles
+	deny             []string
 }
 
 // WithClock replaces the clock.
@@ -87,6 +88,10 @@ func WithAbsence(every, grace time.Duration) Option {
 // Controller one control plane builds, so a start recorded through the edge's wakes
 // the loop.
 func WithKick(kick chan struct{}) Option { return func(o *options) { o.kick = kick } }
+
+// WithDeny is the operator's deny list (server.workspaces.network.egress.deny), which every
+// session's start carries and its node refuses it, as it does every workspace (#1469).
+func WithDeny(deny []string) Option { return func(o *options) { o.deny = slices.Clone(deny) } }
 
 func resolve(opts []Option) options {
 	o := options{now: time.Now, every: 2 * time.Second, findEvery: 30 * time.Second, grace: 2 * time.Minute}
@@ -368,6 +373,8 @@ type Controller struct {
 	wire  workspacectl.Wire
 	log   *slog.Logger
 	every time.Duration
+	// deny is the operator's deny list every session's start carries (#1469).
+	deny []string
 
 	// mu guards busy and failures. busy is the hosts whose worker is still carrying
 	// what a pass gave it, which a later pass leaves to it rather than waiting on it;
@@ -407,7 +414,7 @@ func New(a *alloc.Allocator, wire workspacectl.Wire, cfg *config.BrowsersConfig,
 
 	return &Controller{
 		Requests: &Requests{alloc: a, cfg: cfg, now: o.now, kick: o.kick, profiles: o.profiles},
-		computes: computes, wire: wire, log: log, every: o.every, busy: map[string]bool{},
+		computes: computes, wire: wire, log: log, every: o.every, deny: o.deny, busy: map[string]bool{},
 		busySessions: map[string]bool{},
 	}, nil
 }
@@ -506,6 +513,12 @@ func (c *Controller) Pass(ctx context.Context) error {
 	}
 
 	c.startSweep(ctx)
+
+	// KEEP-ALIVES FIRE AFTER THE OPEN SESSIONS ARE HANDED OUT (#1032): a slot's session is
+	// carried from the next pass, on a worker of its own as any context's session is.
+	if err := c.fireKeepAlives(ctx); err != nil && ctx.Err() == nil {
+		c.log.Warn("a browser context keep-alive pass did not finish; the next one carries on", "error", err)
+	}
 
 	return errors.Join(errs...)
 }
@@ -688,6 +701,11 @@ func (c *Controller) session(ctx context.Context, s browser.Session, cmp workspa
 		if s.State == browser.StateStarting {
 			return c.answeredAgain(ctx, s, cmp)
 		}
+
+		// A KEEP-ALIVE'S SESSION IS PROBED, THEN RELEASED (#1032), by nobody but billet.
+		if s.KeepAliveRun != "" {
+			return c.keepAliveStep(ctx, s, cmp)
+		}
 	case workspace.PhaseStopping:
 		return c.computes.Stop(ctx, cmp)
 	}
@@ -743,6 +761,14 @@ func (c *Controller) askForRelease(ctx context.Context, s browser.Session, cmp w
 // start asks the session's host to restore its golden and start its browser, and
 // records what the answer proves.
 func (c *Controller) start(ctx context.Context, s browser.Session, cmp workspace.Compute) error {
+	// A HOST WHOSE PROCESS COULD NOT TAKE THE START IS ASKED NOTHING FOR IT (launchWire): no golden
+	// fetched and no profile pushed to a node that would never be handed the start, which waits
+	// for its start_timeout (#1469). A host not reached now is the start's own to find out.
+	if target, ok := c.wire.WorkspaceTargetOf(cmp.Node); ok && target.Wire < launchWireOf(s) {
+		return fmt.Errorf("session %s's host %s runs node wire %d, and its start needs %d", s.ID, cmp.Node,
+			target.Wire, launchWireOf(s))
+	}
+
 	g, err := c.alloc.Golden(ctx, s.GoldenID)
 	if err != nil {
 		return err
@@ -764,7 +790,7 @@ func (c *Controller) start(ctx context.Context, s browser.Session, cmp workspace
 	}
 
 	res, started, err := c.computes.StartAt(ctx, cmp, nodeapi.CommandBrowserLaunch, c.launchBody(s, g, profile),
-		launchWire(s))
+		launchWireOf(s))
 	if err != nil || !started {
 		return err
 	}
@@ -776,19 +802,30 @@ func (c *Controller) start(ctx context.Context, s browser.Session, cmp workspace
 const startRecordTries = 4
 
 // launchBody is a session's start: the same bytes every time it is asked, its profile
-// the READY version it started from.
+// the READY version it started from; but for the deny list, which is the configuration's
+// now. A start asked again after the list changed ends its fork, never recorded running,
+// and restores it under the list configured now (#1469).
 func (c *Controller) launchBody(s browser.Session, g workspace.Golden, profile *nodeapi.BrowserProfile,
 ) nodeapi.WorkspaceCommand {
 	return nodeapi.WorkspaceCommand{
 		Image: g.Image, VCPU: g.VCPU, Memory: g.Memory, Snapshot: g.Snapshot, Golden: workspacectl.GoldenEvidence(g),
-		Browser: &nodeapi.BrowserStart{Session: s.ID, Identity: s.Asked, Learn: s.Learn, Open: true,
-			Profile: profile},
+		Browser: &nodeapi.BrowserStart{Session: s.ID, Identity: s.Asked, Learn: s.Learn, Profile: profile},
+		// A FULL WORKSPACE'S EGRESS AND THE OPERATOR'S DENY LIST (#1469), which only a process at
+		// VersionBrowserPublic applies, so none is sent below it (launchWire).
+		Network: &nodeapi.WorkspaceNetwork{Public: true, Deny: slices.Clone(c.deny)},
 	}
 }
 
 // answeredAgain asks a running compute's node for the start it already took, which it
 // answers with its first answer, and records it.
 func (c *Controller) answeredAgain(ctx context.Context, s browser.Session, cmp workspace.Compute) error {
+	// ASKED OF A PROCESS THAT COULD TAKE IT ALONE, as a start is: no profile pushed to one that
+	// would never be handed it (#1469).
+	if target, ok := c.wire.WorkspaceTargetOf(cmp.Node); ok && target.Wire < launchWireOf(s) {
+		return fmt.Errorf("session %s's host %s runs node wire %d, and its start needs %d", s.ID, cmp.Node,
+			target.Wire, launchWireOf(s))
+	}
+
 	g, err := c.alloc.Golden(ctx, s.GoldenID)
 	if err != nil {
 		return err
@@ -807,7 +844,7 @@ func (c *Controller) answeredAgain(ctx context.Context, s browser.Session, cmp w
 	// answers a start it took with its first answer, and one a replaced process took by
 	// what its engine runs (#1022).
 	res, _, err := c.computes.Ask(ctx, cmp.Node, nodeapi.CommandBrowserLaunch, body,
-		nodeplane.WorkspaceDispatch{Provider: cmp.Provider, MinWire: launchWire(s)})
+		nodeplane.WorkspaceDispatch{Provider: cmp.Provider, MinWire: launchWireOf(s)})
 	if err != nil || !res.OK {
 		return workspacectl.ResultErr(res, err)
 	}

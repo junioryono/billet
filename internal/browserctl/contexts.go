@@ -127,7 +127,7 @@ func (r *Requests) contextStart(ctx context.Context, req StartRequest, idle, lif
 
 		// A CONTEXT MOVED, OR A GOLDEN RETIRED, SINCE IT WAS READ: chosen again, from what
 		// stands now, its pin's rules applied again.
-		s, err := r.contextStartOnce(ctx, req, view.Context, idle, lifetime, startWithin)
+		s, err := r.contextStartOnce(ctx, req, view.Context, idle, lifetime, startWithin, r.createSession)
 		if !errors.Is(err, alloc.ErrFenced) && !errors.Is(err, alloc.ErrGoldenRetired) {
 			return s, err
 		}
@@ -144,8 +144,18 @@ func (r *Requests) contextStart(ctx context.Context, req StartRequest, idle, lif
 		req.ContextID)
 }
 
+// createSession records a session as an application's request asks it.
+func (r *Requests) createSession(ctx context.Context, req alloc.BrowserSessionRequest) (browser.Session, error) {
+	s, _, err := r.alloc.CreateBrowserSession(ctx, req)
+
+	return s, err
+}
+
+// contextStartOnce chooses a context's session (its golden and the identity it asks) from
+// what stands now and records it through create: an application's request, or a
+// keep-alive's firing (#1032), which choose alike.
 func (r *Requests) contextStartOnce(ctx context.Context, req StartRequest, c browser.Context, idle, lifetime,
-	startWithin time.Duration,
+	startWithin time.Duration, create func(context.Context, alloc.BrowserSessionRequest) (browser.Session, error),
 ) (browser.Session, error) {
 	goldens, err := r.browserGoldens(ctx)
 	if err != nil {
@@ -162,7 +172,7 @@ func (r *Requests) contextStartOnce(ctx context.Context, req StartRequest, c bro
 	if c.Pinned != "" && slices.Contains(goldens, c.PinnedGoldenID) {
 		base.GoldenID, base.Asked, base.Learn = c.PinnedGoldenID, c.Pinned, false
 
-		s, _, err := r.alloc.CreateBrowserSession(ctx, base)
+		s, err := create(ctx, base)
 		if err == nil {
 			r.wake()
 		}
@@ -188,7 +198,7 @@ func (r *Requests) contextStartOnce(ctx context.Context, req StartRequest, c bro
 	for _, golden := range goldens {
 		base.GoldenID = golden
 
-		s, _, err := r.alloc.CreateBrowserSession(ctx, base)
+		s, err := create(ctx, base)
 		if err == nil {
 			r.wake()
 
@@ -274,15 +284,20 @@ func (r *Requests) notBefore(ctx context.Context, goldens []string, pinned strin
 	return out, nil
 }
 
-// launchWire is the oldest wire a session's launch goes to: a context's only to a process
-// that carries contexts (VersionBrowserContexts), its first one included, which restores no
-// profile and whose release still saves one; any other's to whatever the launch's body asks.
-func launchWire(s browser.Session) int {
-	if s.ContextID != "" {
-		return nodeapi.VersionBrowserContexts
+// launchWire is the oldest wire any session's launch goes to: a process that refuses it what a
+// workspace is (VersionBrowserPublic, #1469), which also carries contexts (VersionBrowserContexts),
+// so a context's first start, which restores no profile and whose release still saves one, goes
+// only where it can be saved.
+const launchWire = max(nodeapi.VersionBrowserPublic, nodeapi.VersionBrowserContexts)
+
+// launchWireOf is the oldest wire session s's launch goes to: launchWire, and for a
+// keep-alive's session (#1032) only a process that probes.
+func launchWireOf(s browser.Session) int {
+	if s.KeepAliveRun != "" {
+		return max(launchWire, nodeapi.VersionBrowserProbe)
 	}
 
-	return 0
+	return launchWire
 }
 
 // profileOf is the profile a session's start restores, pushed to its node first: none for
@@ -377,6 +392,19 @@ func (c *Controller) saved(ctx context.Context, s browser.Session, cmp workspace
 
 	switch {
 	case errors.Is(err, alloc.ErrBrowserContextNotFound):
+		// A KEEP-ALIVE SAVES ONLY A PROVED SIGN-IN (#1032): a profile its probe found signed
+		// out, or could not tell, would replace the READY version its end user signed in to.
+		if s.KeepAliveRun != "" {
+			saves, err := c.keepAliveSaves(ctx, s)
+			if err != nil {
+				return false, err
+			}
+
+			if !saves {
+				return true, c.alloc.DeclineKeepAliveSave(ctx, s.ID)
+			}
+		}
+
 		var why string
 
 		if v, why, err = c.beginSave(ctx, s, bound); why != "" {

@@ -95,6 +95,11 @@ const (
 	// at its hold, and hands an application build's guest its token (VersionApplicationGolden,
 	// #518). It captures nothing.
 	CommandGoldenHeld CommandKind = "golden_held"
+	// CommandBrowserProbe asks a running browser session's engine whether its profile is
+	// signed in to a site (VersionBrowserProbe, #1032): it opens the probe's URL in a page
+	// of its own and reads which selector matches. It changes nothing but that page, which
+	// it closes, and never stops the browser.
+	CommandBrowserProbe CommandKind = "browser_probe"
 )
 
 // IsWorkspaceCommand reports whether a kind is one of the workspace or golden
@@ -106,7 +111,7 @@ func IsWorkspaceCommand(k CommandKind) bool {
 		CommandGoldenBuild, CommandGoldenCapture, CommandGoldenShare, CommandGoldenFetch,
 		CommandGoldenRemove, CommandGoldenDisks, CommandGoldenReclaim, CommandNodeFingerprint,
 		CommandWorkspaceFind, CommandWorkspaceDeliver, CommandBrowserLaunch, CommandBrowserSave,
-		CommandWorkspaceDestroySaved, CommandWorkspaceClone, CommandHomesProbe, CommandGoldenHeld:
+		CommandWorkspaceDestroySaved, CommandWorkspaceClone, CommandHomesProbe, CommandGoldenHeld, CommandBrowserProbe:
 		return true
 	default:
 		return false
@@ -408,10 +413,12 @@ type BrowserStart struct {
 	// INFERRED from fields left empty, so a pinned start (#1023's contexts) never becomes
 	// one that learns.
 	Learn bool `json:"learn,omitempty"`
-	// Open is a session whose egress is watched rather than listed, said on purpose and
-	// required: a list is not offered for a session yet, since the one a workspace takes
-	// adds GitHub's runner endpoints, and a launch naming a Network is refused. Its
-	// namespace refuses every internal range either way.
+	// Open is a session whose egress was said open before VersionBrowserPublic, which a
+	// plane at it never sends: from it a session's start names its network instead
+	// (WorkspaceCommand.Network, Public, with the operator's deny list), and an older node
+	// refuses a start that does. A node at it runs a start said Open as a full workspace's
+	// egress with no deny list, never open, and refuses one that says both or neither. A
+	// list is not offered: the one a workspace takes adds GitHub's runner endpoints.
 	Open bool `json:"open,omitempty"`
 	// Profile is a saved profile the start restores (#1023, VersionBrowserContexts),
 	// which the plane pushed to the node first over a StreamBrowserProfile stream and the
@@ -429,7 +436,34 @@ type BrowserStart struct {
 	// it, so a save the plane will have given up on never holds the node's command loop. Only
 	// a save carries it; zero is no bound of the plane's.
 	SaveWithin int64 `json:"save_within_ms,omitempty"`
+	// Probe is a signed-in probe (CommandBrowserProbe, from VersionBrowserProbe, #1032), of
+	// the launch Launch names; only a probe carries it.
+	Probe *BrowserProbe `json:"probe,omitempty"`
 }
+
+// BrowserProbe is a signed-in probe on the wire (#1032): the page the engine opens, the
+// two selectors it reads, and how long it may take, in milliseconds. The node holds it to
+// the engine's grammar (guestbrowser.CheckProbe) before anything is asked.
+type BrowserProbe struct {
+	URL       string `json:"url"`
+	SignedIn  string `json:"signed_in"`
+	SignedOut string `json:"signed_out"`
+	Within    int64  `json:"within_ms"`
+}
+
+// BrowserProbed is what a signed-in probe answered (CommandBrowserProbe): signed_in,
+// signed_out, or unknown with a reason, each from a closed set (guestbrowser.ProbeResult
+// and ProbeReason). not_offered is a reason of the node's own: an engine older than the
+// probe, which no asking again changes. It is the guest's word, and decides nothing but
+// the keep-alive it is for.
+type BrowserProbed struct {
+	Answer string `json:"answer"`
+	Reason string `json:"reason,omitempty"`
+}
+
+// ProbeNotOffered is BrowserProbed.Reason for a session whose engine does not know the
+// probe.
+const ProbeNotOffered = "not_offered"
 
 // BrowserProfile is a saved browser profile on the wire: a pack's size and its SHA-256,
 // never its bytes, which travel over a StreamBrowserProfile stream.
@@ -1143,6 +1177,8 @@ type WorkspaceNetwork struct {
 	// Public, from VersionWorkspacePublic, is a workspace whose egress is full (#1320):
 	// every public destination, with Allow empty. Deny is the operator's deny list, IPv4
 	// networks no workspace reaches whatever its level or list. Neither is sent below it.
+	// A browser session's start carries both from VersionBrowserPublic (#1469), always
+	// Public, with no list and no preview port.
 	Public bool     `json:"public,omitempty"`
 	Deny   []string `json:"deny,omitempty"`
 }
@@ -1223,6 +1259,9 @@ type WorkspaceResult struct {
 	Browser *BrowserStarted `json:"browser,omitempty"`
 	// Saved is a browser session's save (CommandBrowserSave), from VersionBrowserContexts.
 	Saved *BrowserSaved `json:"saved,omitempty"`
+	// Probed is a browser session's signed-in probe (CommandBrowserProbe), from
+	// VersionBrowserProbe (#1032).
+	Probed *BrowserProbed `json:"probed,omitempty"`
 	// ProfileAbsent, from VersionBrowserContexts, is a browser start whose profile the
 	// node holds no verified pack of: nothing was asked of the backend, and the plane
 	// pushes the profile again.
