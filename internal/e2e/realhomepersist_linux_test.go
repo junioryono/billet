@@ -96,12 +96,11 @@ func signInThroughTheHome(t *testing.T, name string, sh *homeShell, marker strin
 
 	in := persistedSignIn{marker: marker, cached: map[string]string{}}
 
+	// THE ISSUE'S FIRST CASE IS THE CLI'S OWN CACHE, which an image without it cannot prove.
 	version, status := sh.run(t, "command -v aws && aws --version")
 	if status != "0" {
-		t.Logf("%s's guest carries no AWS CLI (%s), so only the test's own file is signed in through the home", name,
-			version)
-
-		return in
+		t.Fatalf("%s's guest carries no AWS CLI (%s), so the CLI's own sign-in cannot be proved through the home",
+			name, version)
 	}
 
 	t.Logf("%s's guest carries %s", name, version)

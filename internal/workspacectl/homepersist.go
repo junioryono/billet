@@ -76,8 +76,10 @@ func homePersistReason(kind nodeapi.CommandKind, home, carried bool, wire int, f
 }
 
 // homePersistStarted records why ws's home persists none of its directories, or that it
-// names them, once a start was answered OK with res (homePersistReason). A record that
-// could not be written is said, and decides nothing.
+// names them, once a start was answered OK with res (homePersistReason). RECORDED THOUGH THE
+// PASS ENDS, as the clone's and the conversation's observations are: the start is proved,
+// and no later pass asks it again. A record that could not be written is said, and decides
+// nothing.
 func (c *Controller) homePersistStarted(ctx context.Context, ws workspace.Workspace, kind nodeapi.CommandKind,
 	home, carried bool, wire int, first bool, res *nodeapi.WorkspaceResult,
 ) {
@@ -91,8 +93,13 @@ func (c *Controller) homePersistStarted(ctx context.Context, ws workspace.Worksp
 			"workspace", ws.ID, "golden", ws.GoldenID, "reason", string(why))
 	}
 
-	if err := c.alloc.SetWorkspaceHomePersistRefusal(ctx, ws.ID, why); err != nil {
-		c.log.Warn("could not record why a workspace's home persists none of its directories; it is written again "+
-			"at its next start", "workspace", ws.ID, "error", err)
+	recordCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), unattemptedRecordBudget)
+	err := c.alloc.SetWorkspaceHomePersistRefusal(recordCtx, ws.ID, why)
+
+	cancel()
+
+	if err != nil {
+		c.log.Warn("could not record why a workspace's home persists none of its directories; it shows no refusal",
+			"workspace", ws.ID, "reason", string(why), "error", err)
 	}
 }

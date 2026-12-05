@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 
 	"golang.org/x/sys/unix"
@@ -57,7 +58,10 @@ const beneath = unix.RESOLVE_BENEATH | unix.RESOLVE_NO_SYMLINKS | unix.RESOLVE_N
 // directory, is refused. Nothing at ~/<entry> is ever replaced. It acts as the account
 // alone, so what it races (a directory renamed under it, say) is the account's own doing,
 // which could already write anywhere this does.
-func PersistHome(home, accountHome string, entries []string) ([]PersistOutcome, error) {
+//
+// EACH OUTCOME IS HANDED TO report AS IT IS HAD, before the next entry is begun, so a caller
+// ended part way (a home that stopped answering) has said every link it made.
+func PersistHome(home, accountHome string, entries []string, report func(PersistOutcome)) ([]PersistOutcome, error) {
 	if persistEUID() == 0 {
 		return nil, errors.New("agentguest: a home's persisted directories are linked as the workspace's account, " +
 			"never root")
@@ -95,7 +99,12 @@ func PersistHome(home, accountHome string, entries []string) ([]PersistOutcome, 
 	out := make([]PersistOutcome, 0, len(entries))
 
 	for _, e := range entries {
-		out = append(out, PersistOutcome{Entry: e, Reason: persistOne(root, own, home, e)})
+		o := PersistOutcome{Entry: e, Reason: persistOne(root, own, home, e)}
+		out = append(out, o)
+
+		if report != nil {
+			report(o)
+		}
 	}
 
 	return out, nil
@@ -148,7 +157,9 @@ func persistOne(root, own int, home, entry string) string {
 }
 
 // makeBeneath makes each component of rel beneath dir that is not there, 0700, and opens
-// the last, answering it and "" or a closed reason.
+// the last, answering it and "" or a closed reason. Each is opened O_PATH, a handle that
+// reads nothing, so a component the account may search and not read (0300, its own) is
+// passed, and its last held to its mode by holdPrivate.
 func makeBeneath(dir int, rel string) (int, string) {
 	cur, err := unix.Dup(dir)
 	if err != nil {
@@ -163,7 +174,7 @@ func makeBeneath(dir int, rel string) (int, string) {
 		}
 
 		next, err := unix.Openat2(cur, part, &unix.OpenHow{
-			Flags:   unix.O_RDONLY | unix.O_DIRECTORY | unix.O_NOFOLLOW | unix.O_CLOEXEC,
+			Flags:   unix.O_PATH | unix.O_DIRECTORY | unix.O_NOFOLLOW | unix.O_CLOEXEC,
 			Resolve: beneath,
 		})
 
@@ -197,7 +208,13 @@ func holdPrivate(dir int) string {
 		return ""
 	}
 
-	if err := unix.Fchmod(dir, 0o700); err != nil {
+	// THROUGH THE HANDLE'S OWN MAGIC LINK, which names the inode it holds and no path: fchmod
+	// refuses an O_PATH handle.
+	if err := unix.Chmod("/proc/self/fd/"+strconv.Itoa(dir), 0o700); err != nil {
+		return PersistFailed
+	}
+
+	if err := unix.Fstat(dir, &st); err != nil || st.Mode&0o7777 != 0o700 {
 		return PersistFailed
 	}
 
@@ -225,13 +242,21 @@ func linkAt(dir int, name, target string) string {
 		return PersistFailed
 	}
 
-	if st.Mode&unix.S_IFMT == unix.S_IFLNK {
-		if got, err := readlinkat(dir, name); err == nil && got == target {
-			return PersistLinked
-		}
+	if st.Mode&unix.S_IFMT != unix.S_IFLNK {
+		return PersistExists
 	}
 
-	return PersistExists
+	// A LINK WHOSE TARGET CANNOT BE READ IS NOT KNOWN TO BE ANOTHER'S: failed, never exists.
+	got, err := readlinkat(dir, name)
+
+	switch {
+	case err != nil:
+		return PersistFailed
+	case got == target:
+		return PersistLinked
+	default:
+		return PersistExists
+	}
 }
 
 // persistTarget is the absolute path ~/<entry> is linked to: the entry's directory beneath

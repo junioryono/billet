@@ -61,7 +61,7 @@ func TestEachPersistedDirectoryIsLinkedIntoTheHome(t *testing.T) {
 	entries := []string{".aws/sso", ".config/gcloud", ".netrc.d"}
 
 	for range 2 {
-		out, err := PersistHome(f.home, f.own, entries)
+		out, err := PersistHome(f.home, f.own, entries, nil)
 		if err != nil {
 			t.Fatalf("PersistHome: %v", err)
 		}
@@ -116,7 +116,7 @@ func TestWhatTheAccountMadeAtAnEntryIsKept(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	out, err := PersistHome(f.home, f.own, []string{".aws/sso", ".kube", ".docker"})
+	out, err := PersistHome(f.home, f.own, []string{".aws/sso", ".kube", ".docker"}, nil)
 	if err != nil {
 		t.Fatalf("PersistHome: %v", err)
 	}
@@ -145,7 +145,7 @@ func TestALinkElsewhereIsKept(t *testing.T) {
 		}
 	}
 
-	out, err := PersistHome(f.home, f.own, []string{".docker", ".kube"})
+	out, err := PersistHome(f.home, f.own, []string{".docker", ".kube"}, nil)
 	if err != nil || reasons(out) != ".docker=exists .kube=exists" {
 		t.Fatalf("PersistHome = %s, %v", reasons(out), err)
 	}
@@ -167,7 +167,9 @@ func TestALinkElsewhereIsKept(t *testing.T) {
 func TestTheHomesDirectoryIsHeldPrivate(t *testing.T) {
 	f := newPersistFixture(t)
 
-	for dir, mode := range map[string]os.FileMode{".aws/sso": 0o755, ".kube": 0o500} {
+	modes := map[string]os.FileMode{".aws/sso": 0o755, ".kube": 0o500, ".docker": 0o300, ".npm": 0o000}
+
+	for dir, mode := range modes {
 		path := filepath.Join(f.home, "persist", dir)
 		if err := os.MkdirAll(path, 0o700); err != nil {
 			t.Fatal(err)
@@ -178,12 +180,14 @@ func TestTheHomesDirectoryIsHeldPrivate(t *testing.T) {
 		}
 	}
 
-	out, err := PersistHome(f.home, f.own, []string{".aws/sso", ".kube"})
-	if err != nil || reasons(out) != ".aws/sso=linked .kube=linked" {
+	// A COMPONENT THE ACCOUNT MAY SEARCH AND NOT READ (0300) OR NEITHER (0000) IS ITS OWN,
+	// passed by a handle that reads nothing and put back to 0700.
+	out, err := PersistHome(f.home, f.own, []string{".aws/sso", ".kube", ".docker", ".npm"}, nil)
+	if err != nil || reasons(out) != ".aws/sso=linked .kube=linked .docker=linked .npm=linked" {
 		t.Fatalf("PersistHome = %s, %v", reasons(out), err)
 	}
 
-	for _, dir := range []string{".aws/sso", ".kube"} {
+	for dir := range modes {
 		if st, err := os.Stat(filepath.Join(f.home, "persist", dir)); err != nil || st.Mode().Perm() != 0o700 {
 			t.Errorf("the home's %s is %v (%v), want it held to 0700", dir, st, err)
 		}
@@ -213,7 +217,7 @@ func TestALinkInThePathIsNeverFollowed(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	out, err := PersistHome(f.home, f.own, []string{".aws/sso", ".config/gcloud", ".local/share/x"})
+	out, err := PersistHome(f.home, f.own, []string{".aws/sso", ".config/gcloud", ".local/share/x"}, nil)
 	if err != nil {
 		t.Fatalf("PersistHome: %v", err)
 	}
@@ -227,6 +231,47 @@ func TestALinkInThePathIsNeverFollowed(t *testing.T) {
 	}
 }
 
+// EACH OUTCOME IS REPORTED AS IT IS HAD, before the next entry is begun, in the list's order,
+// and the same as the answer: a caller ended part way has said every link it made.
+func TestEachOutcomeIsReportedAsItIsHad(t *testing.T) {
+	f := newPersistFixture(t)
+
+	if err := os.WriteFile(filepath.Join(f.own, ".kube"), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	var reported []PersistOutcome
+
+	out, err := PersistHome(f.home, f.own, []string{".aws/sso", ".kube", ".docker"}, func(o PersistOutcome) {
+		// WHEN .docker IS REPORTED, .aws/sso'S LINK IS ALREADY MADE, and .docker's is too.
+		if _, err := os.Lstat(filepath.Join(f.own, o.Entry)); err != nil {
+			t.Errorf("%s is reported before anything is at it: %v", o.Entry, err)
+		}
+
+		reported = append(reported, o)
+	})
+	if err != nil {
+		t.Fatalf("PersistHome: %v", err)
+	}
+
+	if got := reasons(reported); got != ".aws/sso=linked .kube=exists .docker=linked" || got != reasons(out) {
+		t.Errorf("reported %s, answered %s", got, reasons(out))
+	}
+}
+
+// ROOT IS REFUSED BEFORE ANYTHING IS OPENED, whoever runs the test.
+func TestPersistRefusesRoot(t *testing.T) {
+	euid := persistEUID
+	t.Cleanup(func() { persistEUID = euid })
+
+	persistEUID = func() int { return 0 }
+
+	if _, err := PersistHome("/nonexistent/home", "/nonexistent/runner", []string{".aws/sso"}, nil); err == nil ||
+		!strings.Contains(err.Error(), "never root") {
+		t.Errorf("as root: %v, want refused before anything is opened", err)
+	}
+}
+
 // IT RUNS AS THE ACCOUNT, ON ITS OWN ~, OVER A HOME, AND ONLY FOR A LIST THE RULE TAKES: root,
 // another account's directory, a directory that is no home and a refused list each link
 // nothing.
@@ -235,26 +280,26 @@ func TestPersistRefusesWhatItIsNotFor(t *testing.T) {
 
 	persistEUID = func() int { return 0 }
 
-	if _, err := PersistHome(f.home, f.own, []string{".aws/sso"}); err == nil || !strings.Contains(err.Error(), "never root") {
+	if _, err := PersistHome(f.home, f.own, []string{".aws/sso"}, nil); err == nil || !strings.Contains(err.Error(), "never root") {
 		t.Errorf("as root: %v, want refused", err)
 	}
 
 	persistEUID = func() int { return os.Geteuid() + 1 }
 
-	if _, err := PersistHome(f.home, f.own, []string{".aws/sso"}); err == nil ||
+	if _, err := PersistHome(f.home, f.own, []string{".aws/sso"}, nil); err == nil ||
 		!strings.Contains(err.Error(), "not this account's own directory") {
 		t.Errorf("on another account's directory: %v, want refused", err)
 	}
 
 	persistEUID = os.Geteuid
 
-	if _, err := PersistHome(f.home, f.own, []string{".ssh"}); err == nil || !strings.Contains(err.Error(), "billet sets itself") {
+	if _, err := PersistHome(f.home, f.own, []string{".ssh"}, nil); err == nil || !strings.Contains(err.Error(), "billet sets itself") {
 		t.Errorf("a refused list: %v, want refused", err)
 	}
 
 	persistHomeMounted = func(int, string) error { return errors.New("agentguest: no home") }
 
-	if _, err := PersistHome(f.home, f.own, []string{".aws/sso"}); err == nil || !strings.Contains(err.Error(), "no home") {
+	if _, err := PersistHome(f.home, f.own, []string{".aws/sso"}, nil); err == nil || !strings.Contains(err.Error(), "no home") {
 		t.Errorf("over no home: %v, want refused", err)
 	}
 
@@ -279,7 +324,7 @@ func TestADirectoryThatIsNoHomeIsRefused(t *testing.T) {
 		}
 	}
 
-	if _, err := PersistHome(home, own, []string{".aws/sso"}); err == nil || !strings.Contains(err.Error(), "holds no home") {
+	if _, err := PersistHome(home, own, []string{".aws/sso"}, nil); err == nil || !strings.Contains(err.Error(), "holds no home") {
 		t.Errorf("a temporary directory taken for a home: %v, want refused", err)
 	}
 }

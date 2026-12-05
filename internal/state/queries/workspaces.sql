@@ -108,7 +108,7 @@ UPDATE workspaces SET secrets_refusal = @secrets_refusal
 
 -- name: SetWorkspaceHomePersistRefusal :execrows
 -- Why a workspace's home persists none of its directories (#1339), a closed reason code,
--- or empty once a start's guest links them. An observation, as the secrets' refusal is:
+-- or empty, no refusal recorded, never a link. An observation, as the secrets' refusal is:
 -- it moves no epoch, and it is written only when it changes.
 UPDATE workspaces SET home_persist_refusal = @home_persist_refusal
  WHERE id = @id AND home_persist_refusal <> @home_persist_refusal;

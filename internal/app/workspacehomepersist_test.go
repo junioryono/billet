@@ -67,6 +67,16 @@ func TestAStartCarriesItsHomesPersistedDirectoriesAndSaysWhyNot(t *testing.T) {
 				t.Errorf("the launch's home persists %q, want %q", home.Persist, tc.carried)
 			}
 
+			// A LIST RIDES ONLY A DISPATCH FENCED TO THE WIRE THAT CARRIES IT, so a process
+			// registered older since is sent nothing; one carrying none is not held to it.
+			wire.mu.Lock()
+			floor := wire.floors[nodeapi.CommandWorkspaceLaunch]
+			wire.mu.Unlock()
+
+			if carried := len(tc.carried) > 0; carried != (floor >= nodeapi.VersionHomePersist) {
+				t.Errorf("the launch carrying %q was dispatched at a floor of %d", tc.carried, floor)
+			}
+
 			got := workspaceRow(t, a, ws.ID)
 			if got.HomePersistRefusal != tc.want {
 				t.Fatalf("the workspace records %q, want %q", got.HomePersistRefusal, tc.want)

@@ -1754,7 +1754,7 @@ type SetWorkspaceHomePersistRefusalParams struct {
 }
 
 // Why a workspace's home persists none of its directories (#1339), a closed reason code,
-// or empty once a start's guest links them. An observation, as the secrets' refusal is:
+// or empty, no refusal recorded, never a link. An observation, as the secrets' refusal is:
 // it moves no epoch, and it is written only when it changes.
 func (q *Queries) SetWorkspaceHomePersistRefusal(ctx context.Context, arg SetWorkspaceHomePersistRefusalParams) (int64, error) {
 	result, err := q.db.ExecContext(ctx, setWorkspaceHomePersistRefusal, arg.HomePersistRefusal, arg.ID)

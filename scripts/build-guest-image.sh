@@ -2054,7 +2054,7 @@ persist_home() {
 		[ -z "$persist_line" ] || log "$persist_line"
 	done <<<"$persisted"
 	if [ "$persist_status" -eq 124 ] || [ "$persist_status" -eq 137 ]; then
-		log "the directories the owner's home persists were not linked within the bound; its home did not answer"
+		log "the directories the owner's home persists were not all linked within the bound; its home did not answer, and only those said above are linked"
 	elif [ "$persist_status" -ne 0 ]; then
 		log "the directories the owner's home persists were not linked"
 	fi

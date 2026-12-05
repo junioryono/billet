@@ -48,17 +48,15 @@ func homePersist(env cli.Env, args []string) error {
 		*accountHome = u.HomeDir
 	}
 
-	outcomes, err := agentguest.PersistHome(*home, *accountHome, list)
-	if err != nil {
-		return fmt.Errorf("billet guest home persist: %w", err)
-	}
-
-	for _, o := range outcomes {
+	// EACH LINE AS IT IS HAD, so a run its start ends at the bound has said every link it made.
+	if _, err := agentguest.PersistHome(*home, *accountHome, list, func(o agentguest.PersistOutcome) {
 		if o.Persisted() {
 			fmt.Fprintf(env.Stdout, "persisted %s\n", o.Entry)
 		} else {
 			fmt.Fprintf(env.Stdout, "not persisted %s: %s\n", o.Entry, o.Reason)
 		}
+	}); err != nil {
+		return fmt.Errorf("billet guest home persist: %w", err)
 	}
 
 	return nil

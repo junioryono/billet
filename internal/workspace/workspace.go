@@ -316,9 +316,9 @@ type Workspace struct {
 	// then could-not-tell, and a resume of that conversation says so.
 	HomeUnsettled string
 	// HomePersistRefusal is why its first start's guest was named none of the directories its
-	// owner's home persists (server.workspaces.homes.persist), or could link none (migration
-	// 121, #1339). Empty is no refusal recorded, never evidence each was linked: its guest
-	// says that in its own log.
+	// owner's home persists (server.workspaces.homes.persist), or reads none (migration 121,
+	// #1339). Empty is no refusal recorded, never evidence each was linked: its guest says
+	// that in its own log.
 	HomePersistRefusal HomePersistRefusal
 }
 
@@ -327,8 +327,8 @@ type Workspace struct {
 type HomePersistRefusal string
 
 const (
-	// HomePersistNodePredates is a start sent to a node below the wire that carries the
-	// list (nodeapi.VersionHomePersist), which named none to its guest.
+	// HomePersistNodePredates is a start that carried no list, its node below the wire
+	// that carries one (nodeapi.VersionHomePersist) when it was composed.
 	HomePersistNodePredates HomePersistRefusal = "node_predates"
 	// HomePersistGoldenPredates is a start whose guest's golden was built from an image
 	// that predates the links, which reads no list.
@@ -345,8 +345,9 @@ func (r HomePersistRefusal) Valid() bool {
 func (r HomePersistRefusal) Describe(golden string) string {
 	switch r {
 	case HomePersistNodePredates:
-		return "home persists nothing: its node is older than the persisted directories; a tool's sign-in here " +
-			"stays in this workspace until the node is upgraded and the workspace is created again"
+		return "home persists nothing: its start carried no list, its node older than the persisted directories " +
+			"when it was sent; a tool's sign-in here stays in this workspace until it is created again on an " +
+			"upgraded node"
 	case HomePersistGoldenPredates:
 		return "home persists nothing: the golden " + golden + " predates the persisted directories; rebuild it " +
 			"from a newer image and start the workspace from the new golden"

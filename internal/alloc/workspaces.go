@@ -2030,8 +2030,8 @@ func (a *Allocator) SetWorkspaceSecretsRefusal(ctx context.Context, id string, w
 }
 
 // SetWorkspaceHomePersistRefusal records why a workspace's home persists none of its
-// directories (#1339), or clears it with the zero refusal once a start's guest links
-// them: an observation, as the secrets' refusal is, which moves no epoch and writes
+// directories (#1339), or clears it with the zero refusal, which records no refusal and
+// never a link: an observation, as the secrets' refusal is, which moves no epoch and writes
 // nothing the ledger already holds. A reason outside the closed set is refused.
 func (a *Allocator) SetWorkspaceHomePersistRefusal(ctx context.Context, id string,
 	why workspace.HomePersistRefusal,
