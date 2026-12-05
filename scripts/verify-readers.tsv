@@ -114,7 +114,9 @@ terraform/modules/billet/	internal/tfclass
 terraform/modules/billet/.terraform.lock.hcl	scripts
 terraform/modules/billet/classification.json	internal/tfclass
 terraform/modules/billet/modules/control-plane-ec2-sqlite/policy/	internal/tfpolicy
+terraform/modules/billet/modules/control-plane-ec2-sqlite/variables.tf	internal/ops/setup
 terraform/modules/billet/modules/control-plane-postgres/policy/	internal/tfpolicy
+terraform/modules/billet/modules/control-plane-postgres/variables.tf	internal/ops/setup
 terraform/modules/billet/modules/fleet-codebuild/iam.tf	scripts
 terraform/modules/billet/modules/fleet-codebuild/main.tf	scripts
 terraform/modules/billet/modules/fleet-codebuild/policy/	internal/tfpolicy
@@ -125,6 +127,7 @@ terraform/modules/billet/modules/fleet-ec2/policy/	internal/tfpolicy
 terraform/modules/billet/modules/fleet-ec2/policy/spot-actions.json	internal/tfpolicy
 terraform/modules/billet/modules/homes-efs/main.tf	internal/tfpolicy
 terraform/modules/billet/modules/homes-efs/policy/	internal/tfpolicy
+terraform/modules/billet/variables.tf	internal/ops/setup
 terraform/modules/converge-aws-ssm/.terraform.lock.hcl	scripts
 terraform/modules/converge-cloudflare-warp/.terraform.lock.hcl	scripts
 terraform/modules/converge-cloudflare/.terraform.lock.hcl	scripts

@@ -1174,6 +1174,36 @@ func TestCheckTellsAWrongKeyAndALostRetiredOne(t *testing.T) {
 		t.Errorf("check does not name a key file holding another key, and how to put it back:\n%s", out)
 	}
 
+	// ANOTHER DEPLOYMENT'S FILE UNDER ITS NAME, and found among the retired: the file named
+	// is the one there.
+	body, err = sealing.Encode(strings.Repeat("9", 32), keyID, other)
+	if err != nil {
+		t.Fatalf("encode: %v", err)
+	}
+
+	if err := os.Remove(keyPath); err != nil {
+		t.Fatalf("remove: %v", err)
+	}
+
+	retiredPath := filepath.Join(sealing.Dir(f.stateDir), sealing.RetiredName, sealing.FileName(keyID))
+
+	if err := os.MkdirAll(filepath.Dir(retiredPath), 0o700); err != nil {
+		t.Fatalf("mkdir: %v", err)
+	}
+
+	if err := os.WriteFile(retiredPath, body, 0o600); err != nil {
+		t.Fatalf("write: %v", err)
+	}
+
+	if out := check(); !strings.Contains(out, "is another deployment's (its file holds another's key)") ||
+		!strings.Contains(out, "move "+retiredPath+" aside") || strings.Contains(out, "move "+keyPath) {
+		t.Errorf("check does not name another deployment's file where it is:\n%s", out)
+	}
+
+	if err := os.Remove(retiredPath); err != nil {
+		t.Fatalf("remove: %v", err)
+	}
+
 	if err := os.WriteFile(keyPath, original, 0o600); err != nil {
 		t.Fatalf("write: %v", err)
 	}
@@ -1210,7 +1240,8 @@ func TestCheckTellsAWrongKeyAndALostRetiredOne(t *testing.T) {
 	}
 
 	if out := check(); !strings.Contains(out, "WARN key "+keyID+" (previous) is absent here: it wraps nothing now") ||
-		!strings.Contains(out, "`billet sealing key import --from <archive>` puts it back") {
+		!strings.Contains(out, "`billet sealing key import --from <archive>` puts it back") ||
+		strings.Contains(out, "aside, since an import never replaces a file") {
 		t.Errorf("check does not say a lost previous key wraps nothing now and how to put it back:\n%s", out)
 	}
 
@@ -1235,6 +1266,25 @@ func TestCheckTellsAWrongKeyAndALostRetiredOne(t *testing.T) {
 		sealing.FileName(keyID))); err != nil {
 		t.Fatalf("remove: %v", err)
 	}
+
+	stageKeys(t, cfg, `INSERT INTO sealing_keys (id, provider, ref, fingerprint, state, created_by, created_at)
+		VALUES ('dddddddddddddddddddddddddddddddd', 'hsm', 'slot-1', '', 'previous', 'test', '2026-12-01T00:00:00Z')`)
+
+	unknown := ""
+
+	for line := range strings.Lines(check()) {
+		if strings.Contains(line, "key dddddddddddddddddddddddddddddddd") {
+			unknown += line
+		}
+	}
+
+	if !strings.Contains(unknown, "held by a provider this billet does not know") ||
+		!strings.Contains(unknown, "a billet that knows its provider opens it, and no import does") ||
+		strings.Contains(unknown, "import --from") {
+		t.Errorf("check of a key of an unknown provider said:\n%s", unknown)
+	}
+
+	stageKeys(t, cfg, `DELETE FROM sealing_keys WHERE id = 'dddddddddddddddddddddddddddddddd'`)
 
 	out := check()
 	if !strings.Contains(out, "retired key "+keyID+" is absent here; it wraps nothing") {
@@ -2044,8 +2094,11 @@ func TestCheckSaysWhatItDidNotAskAndWhatItCouldNotRead(t *testing.T) {
 		('eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee', 'workspace-secrets', 'repository:8', 'cccccccccccccccccccccccccccccccc',
 		'x', '2026-12-01T00:00:00Z')`)
 
-	if said := checkSays(t, cfg, true); strings.Contains(said, "holds every one") {
-		t.Errorf("check with a waited-on key in KMS unasked claimed every key:\n%s", said)
+	if said := checkSays(t, cfg, true); strings.Contains(said, "holds every one") ||
+		!strings.Contains(said, idle+", not asked: network probes are skipped") ||
+		strings.Contains(said, "wraps nothing and is not asked") {
+		t.Errorf("check with a waited-on key in KMS unasked claimed every key, or not why it was unasked:\n%s",
+			said)
 	}
 
 	stageKeys(t, cfg, `DELETE FROM sealing_data_keys WHERE id = 'eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee'`)

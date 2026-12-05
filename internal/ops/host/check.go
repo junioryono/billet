@@ -1286,7 +1286,7 @@ func reportSealingKeys(ctx context.Context, env cli.Env, cfg *config.Config, a *
 
 			remedy = fmt.Sprintf("move %s aside, since an import never replaces a file, and then "+
 				"`billet sealing key import --from <archive>` puts it back",
-				filepath.Join(sealing.Dir(cfg.Server.IdentityDir), k.Key.ID+".key"))
+				strings.Join(keyFilesOf(cfg.Server.IdentityDir, k.Key.ID), " and "))
 		case errors.Is(k.Held, app.ErrUnknownProvider):
 			why = "held by a provider this billet does not know"
 			remedy = "a billet that knows its provider opens it, and no import does"
@@ -1311,6 +1311,30 @@ func reportSealingKeys(ctx context.Context, env cli.Env, cfg *config.Config, a *
 		fmt.Fprintf(env.Stdout, "secrets  WARN key %s (%s) is %s here: no value sealed under it opens on this "+
 			"host; %s\n", k.Key.ID, k.Key.State, why, remedy)
 	}
+}
+
+// keyFilesOf is where key id's file is, of the two places a key file is read from (beside
+// the others, and among the retired): each that holds something, or the first when neither
+// does.
+func keyFilesOf(identityDir, id string) []string {
+	places := []string{
+		filepath.Join(sealing.Dir(identityDir), sealing.FileName(id)),
+		filepath.Join(sealing.Dir(identityDir), sealing.RetiredName, sealing.FileName(id)),
+	}
+
+	var there []string
+
+	for _, p := range places {
+		if _, err := os.Lstat(p); err == nil {
+			there = append(there, p)
+		}
+	}
+
+	if len(there) == 0 {
+		return places[:1]
+	}
+
+	return there
 }
 
 // localBackupDir is where the packaged backup unit writes, one directory per

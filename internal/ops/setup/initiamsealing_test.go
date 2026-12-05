@@ -6,7 +6,9 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -432,5 +434,27 @@ func TestInitIAMSaysWhenTheSealingGrantOutgrowsTheModule(t *testing.T) {
 		!strings.Contains(said, "17 sealing keys in KMS are granted, and the Terraform module's sealing_kms_key_arns "+
 			"takes at most 16") {
 		t.Fatalf("a grant of 17 keys said %q (%v):\n%s", said, err, out)
+	}
+}
+
+// THE BOUND THE COMMAND WARNS AT IS THE MODULES' OWN: each variables.tf that takes
+// sealing_kms_key_arns refuses more than maxModuleSealingKeys, and says so.
+func TestTheSealingGrantsBoundIsTheTerraformModules(t *testing.T) {
+	bound := regexp.MustCompile(`length\(var\.sealing_kms_key_arns\) <= ([0-9]+)`)
+
+	for _, module := range []string{"", "modules/control-plane-ec2-sqlite/", "modules/control-plane-postgres/"} {
+		path := filepath.Join("..", "..", "..", "terraform", "modules", "billet", module+"variables.tf")
+
+		body, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatalf("read %s: %v", path, err)
+		}
+
+		found := bound.FindAllSubmatch(body, -1)
+		if len(found) != 1 || string(found[0][1]) != strconv.Itoa(maxModuleSealingKeys) ||
+			!strings.Contains(string(body), fmt.Sprintf("names at most %d keys", maxModuleSealingKeys)) {
+			t.Errorf("%s bounds sealing_kms_key_arns as %q, not at the command's %d", path, found,
+				maxModuleSealingKeys)
+		}
 	}
 }
