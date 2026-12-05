@@ -47,14 +47,14 @@ func speaks(t *testing.T, report *Report) {
 }
 
 // joinsAtItsLeadTime fails the test when an order's host did not join exactly its lead
-// time after it was ordered: a join the harness held back would be measured as the
-// pool's.
-func joinsAtItsLeadTime(t *testing.T, pr *PoolReport, lead time.Duration) {
+// time, poolLead, after it was ordered: a join the harness held back would be measured
+// as the pool's.
+func joinsAtItsLeadTime(t *testing.T, pr *PoolReport) {
 	t.Helper()
 	for i := range pr.Ordered {
 		o := &pr.Ordered[i]
-		if got := o.Joined.Sub(o.Ordered); got < lead || got > lead+time.Millisecond {
-			t.Errorf("order %s joined %s after it was ordered; want its lead time, %s", o.Order, got, lead)
+		if got := o.Joined.Sub(o.Ordered); got < poolLead || got > poolLead+time.Millisecond {
+			t.Errorf("order %s joined %s after it was ordered; want its lead time, %s", o.Order, got, poolLead)
 		}
 	}
 }
@@ -114,7 +114,7 @@ func TestAPoolGrowsFromItsFloorForABurstAndAsksToShrink(t *testing.T) {
 		t.Fatalf("the pool placed %d orders and joined at most %d x64 hosts at once; a burst of 24 four-vcpu "+
 			"jobs on 16-vcpu hosts wants its maximum, 3, of each", len(pr.Ordered), got)
 	}
-	joinsAtItsLeadTime(t, pr, lead)
+	joinsAtItsLeadTime(t, pr)
 	// ONE HOST AT A TIME, AND NO LATER THAN THAT: each next order is placed at the step
 	// the one before joined at, so nothing of the harness's stands between them.
 	for i := 1; i < len(pr.Ordered); i++ {
@@ -146,7 +146,7 @@ func TestAPoolsFloorIsWhatABurstDoesNotWait(t *testing.T) {
 	for _, floor := range []int{0, 3} {
 		report := Run(t, poolOnlyFleet(floor, 3, 0), trace, Options{DirectAssignment: true})
 		speaks(t, report)
-		joinsAtItsLeadTime(t, report.Pool, lead)
+		joinsAtItsLeadTime(t, report.Pool)
 		p := report.QueueWaitBy(func(*Record) string { return "all" })["all"]
 		p99[floor] = p.P99
 		t.Logf("burst of 24 four-vcpu jobs, pool floor %d of 3 16-vcpu hosts, lead %s: queue wait p50 %s "+
@@ -157,6 +157,49 @@ func TestAPoolsFloorIsWhatABurstDoesNotWait(t *testing.T) {
 	if p99[0]-p99[3] < lead {
 		t.Errorf("queue wait p99 is %s from a floor of none and %s from a floor of three; the growth of "+
 			"three hosts one at a time should cost the first at least a lead time more", p99[0], p99[3])
+	}
+}
+
+// A SIZED POOL ORDERS A BURST AT ONCE (#1030). The same burst from a floor of none, with
+// the scaler told what each host offers, as a probed type's measurement tells it: every
+// host the burst needs is ordered in the step that read the shortage, so the burst waits
+// out one lead time, not one per host.
+func TestASizedPoolOrdersABurstAtOnce(t *testing.T) {
+	t.Parallel()
+	lead := poolLead
+	trace := Burst(7, Params{Jobs: 24, Tiers: []string{"billet-4vcpu"}})
+	p99 := map[bool]time.Duration{}
+	for _, sized := range []bool{false, true} {
+		// A MAXIMUM ABOVE THE NEED, so the six the work needs are counted, not capped.
+		fleet := poolOnlyFleet(0, 10, 0)
+		fleet.Pool.Sized = sized
+		report := Run(t, fleet, trace, Options{DirectAssignment: true})
+		speaks(t, report)
+		joinsAtItsLeadTime(t, report.Pool)
+		pr := report.Pool
+		p := report.QueueWaitBy(func(*Record) string { return "all" })["all"]
+		p99[sized] = p.P99
+		t.Logf("burst of 24 four-vcpu jobs, pool 0..10 of 16-vcpu hosts, lead %s, sized %v: %d orders; queue "+
+			"wait p50 %s p90 %s p99 %s", lead, sized, len(pr.Ordered), p.P50, p.P90, p.P99)
+		if !sized {
+			continue
+		}
+		// SIX HOSTS OF FOUR SLOTS FOR TWENTY-FOUR JOBS, every one ordered before the first
+		// joined: the steps that read the burst as it arrived ordered what it needed then,
+		// never one host per lead time.
+		if len(pr.Ordered) != 6 {
+			t.Fatalf("a sized pool placed %d orders for 24 four-vcpu jobs on 16-vcpu hosts; want 6", len(pr.Ordered))
+		}
+		for _, o := range pr.Ordered[1:] {
+			if !o.Ordered.Before(pr.Ordered[0].Joined) {
+				t.Errorf("order %s was placed at %s, once the first had joined at %s: a sized shortage does not "+
+					"wait for a host on its way", o.Order, o.Ordered, pr.Ordered[0].Joined)
+			}
+		}
+	}
+	if p99[false]-p99[true] < lead {
+		t.Errorf("queue wait p99 is %s growing one at a time and %s sized; ordering the burst at once should "+
+			"save at least a lead time", p99[false], p99[true])
 	}
 }
 
@@ -192,7 +235,7 @@ func TestAPoolCarriesAWideShapeMixFromItsFloor(t *testing.T) {
 	if got := pr.MostJoined[config.ArchX64]; got != 4 {
 		t.Errorf("the pool joined at most %d hosts at once; the mix offers the load of its maximum, 4", got)
 	}
-	joinsAtItsLeadTime(t, pr, lead)
+	joinsAtItsLeadTime(t, pr)
 	if len(pr.ReleasesAsked) != 3 {
 		t.Errorf("the pool asked to release %v once quiet; want the three beyond its floor of one, and no "+
 			"more", pr.ReleasesAsked)

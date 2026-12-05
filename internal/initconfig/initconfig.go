@@ -298,6 +298,11 @@ type Params struct {
 	// IS the ceiling (no headroom is withheld from a machine that does not exist).
 	VCPU   int
 	Memory config.ByteSize
+	// HostType is this machine's EC2 type when a dated probe measured what its host
+	// holds for itself (#1030), and the zero value otherwise. A Firecracker ceiling on
+	// such a host is what the type offers, the measurement in place of the nominal
+	// headroom.
+	HostType config.HostType
 
 	// RunnerGroup and Workflows are the trusted-pool policy. REQUIRED for Docker,
 	// which shares the host kernel and so refuses any workload that is not trusted
@@ -839,6 +844,21 @@ func CeilingMemory(detected config.ByteSize) config.ByteSize {
 	return roundDownGiB(detected - headroom)
 }
 
+// Ceiling is what a generated config lets billet spend on this machine. On a Firecracker
+// host of a probed type it is what the type offers (its size less its measured share,
+// never more than detected), the number the node's own detection and the pool's sizing
+// use too, so a host's three readers agree; anywhere else it is what was detected less
+// the nominal headroom.
+func (p Params) Ceiling() (int, config.ByteSize) {
+	if p.Provider == config.ProviderFirecracker && p.HostType.Name != "" && p.VCPU > 0 && p.Memory > 0 {
+		vcpu, memory := p.HostType.Offers()
+
+		return min(p.VCPU, vcpu), roundDownGiB(min(p.Memory, memory))
+	}
+
+	return CeilingVCPU(p.VCPU), CeilingMemory(p.Memory)
+}
+
 // roundDownGiB trims a ceiling to a whole GiB.
 //
 // IT IS A BUDGET, NOT A MEASUREMENT, and it is rendered into the file the
@@ -1054,7 +1074,7 @@ type HostInputs struct {
 	// or not at all.
 	CacheListen        string
 	CacheGuestEndpoint string
-	// Site is node.site, and EBSS3 node.ebs_s3: on AWS metal, the site's store, which
+	// Site is node.site, and EBSS3 node.ebs_s3: on an EC2 host, the site's store, which
 	// keeps this host's caches on volumes it attaches to its own instance while golden
 	// images and the guests' root disks stay on its Ceph (ADR-030). EBSS3 needs the site
 	// and the cache endpoint, since that store backs nothing else.
@@ -1273,8 +1293,7 @@ func renderConfig(p Params, trusted bool, appID, installationID int) string {
 
 	paths := p.paths()
 
-	ceilVCPU := CeilingVCPU(p.VCPU)
-	ceilMemory := CeilingMemory(p.Memory)
+	ceilVCPU, ceilMemory := p.Ceiling()
 
 	runIntro := "# One file, both roles: `billet server` is the control plane and\n" +
 		"# `billet node` is a compute host. On this machine you run both, as two\n" +

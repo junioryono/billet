@@ -8,7 +8,7 @@ import (
 	"strings"
 )
 
-// FirecrackerConfig configures the bare-metal microVM backend.
+// FirecrackerConfig configures the microVM backend, on a host with /dev/kvm.
 type FirecrackerConfig struct {
 	// BinaryPath and JailerPath locate the firecracker and jailer binaries.
 	//
@@ -448,18 +448,18 @@ func checkJailUIDs(minUID, count int) []error {
 	// inside a signed 32-bit range keeps every number here representable everywhere
 	// billet passes it — an argv value to the jailer, an argument to `ip tuntap`,
 	// and a Go int on a 32-bit host.
-	if end := minUID + count - 1; count > 0 && minUID >= MinJailUID && end > maxJailUID {
+	if end := minUID + count - 1; count > 0 && minUID >= MinJailUID && end > MaxJailUID {
 		errs = append(errs, fmt.Errorf("node.firecracker.jail_uid_min %d plus jail_uid_count %d "+
-			"ends at %d, past the highest uid billet will use (%d)", minUID, count, end, maxJailUID))
+			"ends at %d, past the highest uid billet will use (%d)", minUID, count, end, MaxJailUID))
 	}
 
 	return errs
 }
 
-// maxJailUID is the highest uid billet will hand a microVM. Well inside the
+// MaxJailUID is the highest uid billet will hand a microVM. Well inside the
 // kernel's own limit, and inside a signed 32-bit integer on every host billet
 // builds for.
-const maxJailUID = 2_000_000
+const MaxJailUID = 2_000_000
 
 // maxBridgeName is the kernel's IFNAMSIZ limit, less the terminator.
 const maxBridgeName = 15

@@ -209,6 +209,13 @@ const (
 	NameTagKey      = nameTag
 )
 
+// NodeOwnerTagKey is the tag an operator puts on a Firecracker node's own instance that
+// is no pool host, its value the deployment, so the node may attach its site's cache
+// volumes to itself (#1030). Nothing of billet's launches, lists or ends an instance by
+// it: a pool host carries PoolOwnerTagKey and a job instance OwnerTagKey, and an instance
+// carrying the pool's without an order would stop the pool's listing.
+const NodeOwnerTagKey = "sh.billet.node-owner"
+
 // The pool-host surface's permissions (Hosts in hosts.go), which the CONTROL PLANE
 // holds when server.pool names aws_metal: it launches, reads, reads the console of
 // and terminates the pool's hosts, and nothing else of EC2's. A bundled policy

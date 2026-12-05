@@ -9,6 +9,10 @@ import (
 	"encoding/pem"
 	"errors"
 	"fmt"
+	"go/ast"
+	"go/parser"
+	"go/token"
+	"go/types"
 	"os"
 	"path/filepath"
 	"strings"
@@ -43,7 +47,7 @@ func TestAHostWithNoRBDFailsTheCheck(t *testing.T) {
 		User:      config.DefaultCephUser,
 		ImagePool: "billet-images",
 		CachePool: "billet-cache",
-	})
+	}, 0)
 	if err == nil {
 		t.Fatal("checkCephCluster reported success on a host with no rbd command")
 	}
@@ -83,7 +87,7 @@ func TestTheCheckRefusesAnAdministratorBeforeItLooksForRBD(t *testing.T) {
 		User:      "admin",
 		ImagePool: "billet-images",
 		CachePool: "billet-cache",
-	})
+	}, 0)
 	if err == nil {
 		t.Fatal("checkCephCluster accepted an admin identity")
 	}
@@ -200,7 +204,7 @@ func TestAClusterThatRefusesFailsTheCheck(t *testing.T) {
 		User:      config.DefaultCephUser,
 		ImagePool: "billet-images",
 		CachePool: "billet-cache",
-	})
+	}, 0)
 	if err == nil {
 		t.Fatal("checkCephCluster reported success against a cluster that refused it")
 	}
@@ -261,7 +265,7 @@ func TestACloneV1ClusterFailsTheCheck(t *testing.T) {
 		User:      config.DefaultCephUser,
 		ImagePool: "billet-images",
 		CachePool: "billet-cache",
-	})
+	}, 0)
 	if err == nil {
 		t.Fatal("checkCephCluster accepted a cluster that would clone the old way")
 	}
@@ -284,26 +288,57 @@ func TestTheCheckSaysHowFullTheCachePoolIs(t *testing.T) {
 	var out bytes.Buffer
 
 	env := cli.Env{Stdout: &out, Stderr: &out, Getenv: func(string) string { return "" }}
-	if err := checkCephCluster(t.Context(), env, &config.CephConfig{
+	cfg := &config.CephConfig{
 		User:      config.DefaultCephUser,
 		ImagePool: "billet-images",
 		CachePool: "billet-cache",
-	}); err != nil {
+	}
+	if err := checkCephCluster(t.Context(), env, cfg, config.DefaultCachePoolFillPercent); err != nil {
 		t.Fatalf("an unreadable fill failed the check: %v\n%s", err, out.String())
 	}
 
 	if !strings.Contains(out.String(), "pool     UNCHECKED: could not read how full billet-cache is") {
 		t.Fatalf("the check did not say it could not read the cache pool's fill:\n%s", out.String())
 	}
+
+	// A NODE THAT KEEPS ITS CACHES IN NO CEPH CACHE POOL is not told about one.
+	out.Reset()
+	if err := checkCephCluster(t.Context(), env, cfg, 0); err != nil {
+		t.Fatalf("the check of a node with no cache pool failed: %v\n%s", err, out.String())
+	}
+	if strings.Contains(out.String(), "pool     ") {
+		t.Errorf("the check said a cache pool's fill to a node that keeps its caches in none:\n%s", out.String())
+	}
 }
 
-// fixedFill is a cache pool whose fill is known.
+// fixedFill is a cache pool whose fill, ceiling and target are known.
 type fixedFill struct {
-	fill float64
-	err  error
+	fill, ceiling, target float64
+	ceilingErr, err       error
+	// unread is a ceiling not read with no reason given, as a zero reading's.
+	unread bool
 }
 
-func (f fixedFill) CachePoolFill(context.Context) (float64, error) { return f.fill, f.err }
+func (f fixedFill) PoolFill(context.Context) (ceph.PoolReading, error) {
+	return ceph.PoolReading{Fill: f.fill, Ceiling: f.ceiling, CeilingRead: f.ceilingErr == nil && !f.unread,
+		CeilingUnread: f.ceilingErr}, f.err
+}
+
+func (f fixedFill) FillTarget() float64 {
+	if f.target == 0 {
+		return 0.75
+	}
+
+	return f.target
+}
+
+func (f fixedFill) Threshold(reading ceph.PoolReading) float64 {
+	if reading.CeilingRead && reading.Ceiling < f.FillTarget() {
+		return reading.Ceiling
+	}
+
+	return f.FillTarget()
+}
 
 // THE FILL IS SAID AGAINST WHERE EVICTION STARTS, and warned of at or past it.
 func TestTheCachePoolFillIsSaidAgainstWhereEvictionStarts(t *testing.T) {
@@ -314,8 +349,26 @@ func TestTheCachePoolFillIsSaidAgainstWhereEvictionStarts(t *testing.T) {
 		fill fixedFill
 		want string
 	}{
-		{"below", fixedFill{fill: 0.5}, "pool     billet-cache is 50% full (eviction under pressure starts at 75%)\n"},
-		{"at the threshold", fixedFill{fill: ceph.PressureFill}, "pool     WARNING: billet-cache is 75% full"},
+		{"below", fixedFill{fill: 0.5, ceiling: 0.87},
+			"ceiling  billet-cache would reach Ceph's nearfull at 87% full\n" +
+				"pool     billet-cache is 50% full (eviction under pressure starts at 75%)\n"},
+		{"at the threshold", fixedFill{fill: 0.75, ceiling: 0.87},
+			"ceiling  billet-cache would reach Ceph's nearfull at 87% full\npool     WARNING: billet-cache is 75% full, at or past the 75%"},
+		{"a configured target", fixedFill{fill: 0.5, ceiling: 0.87, target: 0.4},
+			"ceiling  billet-cache would reach Ceph's nearfull at 87% full\npool     WARNING: billet-cache is 50% full, at or past the 40%"},
+		{"a lower ceiling binds", fixedFill{fill: 0.6, ceiling: 0.55},
+			"ceiling  WARNING: billet-cache would reach Ceph's nearfull at 55% full, below the configured 75%, " +
+				"so the node evicts from 55%\npool     WARNING: billet-cache is 60% full, at or past the 55%"},
+		{"past nearfull already", fixedFill{fill: 0.3, ceiling: 0},
+			"ceiling  WARNING: the fullest OSD billet-cache maps to is past Ceph's nearfull already, so the node " +
+				"evicts at any fill\npool     WARNING: billet-cache is 30% full, at or past the 0%"},
+		{"a ceiling it cannot tell", fixedFill{fill: 0.5, ceilingErr: errors.New("two device classes")},
+			"ceiling  UNCHECKED: could not tell the fill at which billet-cache reaches Ceph's nearfull " +
+				"(two device classes); the node evicts at its configured 75% alone\n" +
+				"pool     billet-cache is 50% full (eviction under pressure starts at 75%)\n"},
+		{"a ceiling not read", fixedFill{fill: 0.5, unread: true},
+			"ceiling  UNCHECKED: could not tell the fill at which billet-cache reaches Ceph's nearfull (it was not " +
+				"read); the node evicts at its configured 75% alone\n"},
 		{"unreadable", fixedFill{err: errors.New("ceph df refused")}, "pool     UNCHECKED: "},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -342,7 +395,44 @@ func TestACloneV2ClusterPassesTheCheck(t *testing.T) {
 		User:      config.DefaultCephUser,
 		ImagePool: "billet-images",
 		CachePool: "billet-cache",
-	}); err != nil {
+	}, 0); err != nil {
 		t.Fatalf("checkCephCluster refused a cluster configured for clone v2: %v", err)
+	}
+}
+
+// THE CHECK READS THE POOL AGAINST THE FILL ITS CONFIG SETS (#1524): check.go hands
+// checkCephCluster the node's effective fill, and checkCephCluster builds its store with it.
+func TestTheCheckReadsThePoolAgainstTheConfiguredFill(t *testing.T) {
+	t.Parallel()
+
+	fset := token.NewFileSet()
+	handed, built := false, false
+
+	for _, file := range []string{"check.go", "preflight.go"} {
+		parsed, err := parser.ParseFile(fset, file, nil, 0)
+		if err != nil {
+			t.Fatalf("parse %s: %v", file, err)
+		}
+
+		ast.Inspect(parsed, func(n ast.Node) bool {
+			call, ok := n.(*ast.CallExpr)
+			if !ok {
+				return true
+			}
+
+			if fun, ok := call.Fun.(*ast.Ident); ok && fun.Name == "checkCephCluster" && len(call.Args) == 4 {
+				handed = handed || types.ExprString(call.Args[3]) == "cfg.Node.CachePoolFillPercent()"
+			}
+
+			if sel, ok := call.Fun.(*ast.SelectorExpr); ok && types.ExprString(sel) == "ceph.New" && len(call.Args) == 2 {
+				built = built || types.ExprString(call.Args[1]) == "ceph.WithPoolFillPercent(fillPercent)"
+			}
+
+			return true
+		})
+	}
+
+	if !handed || !built {
+		t.Errorf("the check is handed the configured fill %t, and builds its store with it %t; want both", handed, built)
 	}
 }

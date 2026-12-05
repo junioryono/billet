@@ -235,8 +235,8 @@ type NodeConfig struct {
 	// by nothing.
 	CodeBuild *CodeBuildConfig `yaml:"codebuild,omitempty"`
 	// EBSS3 is the cache store of an AWS site: an ec2 node's, whose volumes it attaches
-	// to its jobs' instances, or a firecracker node's on AWS metal, which attaches them to
-	// its own instance and hands them to its guests (ADR-030). EBS carries block
+	// to its jobs' instances, or a firecracker node's on EC2 (metal, or a nested-virtualisation type), which
+	// attaches them to its own instance and hands them to its guests (ADR-030). EBS carries block
 	// generations and S3 carries the fenced per-key state and the object caches.
 	EBSS3 *EBSS3Config `yaml:"ebs_s3,omitempty"`
 	// Ceph is the site's storage, required when Provider is ProviderFirecracker
@@ -323,6 +323,41 @@ type NodeCacheConfig struct {
 	// the VPC. Firecracker's isolated bridge uses HTTP and refuses these fields.
 	TLSCert string `yaml:"tls_cert,omitempty"`
 	TLSKey  string `yaml:"tls_key,omitempty"`
+	// PoolFillPercent is the site's Ceph cache pool's fill, as Ceph's percent_used
+	// gives it, past which each sweep evicts the generations unused longest ahead of
+	// their retention (#1524): 1 to MaxCachePoolFillPercent, zero meaning
+	// DefaultCachePoolFillPercent. Ceph's own nearfull may bind it lower.
+	PoolFillPercent int `yaml:"pool_fill_percent,omitempty"`
+}
+
+// DefaultCachePoolFillPercent is the cache pool's fill past which a node evicts when
+// node.cache.pool_fill_percent names none.
+const DefaultCachePoolFillPercent = 75
+
+// MaxCachePoolFillPercent is the most node.cache.pool_fill_percent may name: Ceph's
+// default nearfull ratio, which a pool's share of its OSDs' room approaches from below.
+const MaxCachePoolFillPercent = 85
+
+// EffectivePoolFillPercent is the cache pool's fill past which this node evicts.
+func (c *NodeCacheConfig) EffectivePoolFillPercent() int {
+	if c == nil || c.PoolFillPercent == 0 {
+		return DefaultCachePoolFillPercent
+	}
+
+	return c.PoolFillPercent
+}
+
+// CachePoolFillPercent is the fill of the site's Ceph cache pool past which this node
+// evicts, zero when it keeps its caches in no Ceph cache pool: one with no node.ceph, or a
+// Firecracker node on AWS metal, whose caches are in EBS and S3 beside its Ceph. A node
+// with node.ceph and no node.cache answers the default: the pool is its site's, which
+// another node of the site may cache in, and the check and the status describe it so.
+func (n *NodeConfig) CachePoolFillPercent() int {
+	if n == nil || n.Ceph == nil || n.EBSS3 != nil {
+		return 0
+	}
+
+	return n.Cache.EffectivePoolFillPercent()
 }
 
 // DefaultRegistryMirrorsCA is where the host role installs the authority of the
@@ -979,6 +1014,20 @@ func (c *Config) validateCacheNode() []error {
 
 	cache := c.Node.Cache
 	var errs []error
+
+	// A FILL ONLY THE CEPH STORE READS, so one written for any other store would be
+	// silently ignored.
+	if cache.PoolFillPercent != 0 {
+		switch {
+		case c.Node.Ceph == nil || c.Node.EBSS3 != nil:
+			errs = append(errs, errors.New("node.cache.pool_fill_percent is the Ceph cache pool's fill, "+
+				"and this node keeps its caches in no Ceph cache pool"))
+		case cache.PoolFillPercent < 1 || cache.PoolFillPercent > MaxCachePoolFillPercent:
+			errs = append(errs, fmt.Errorf("node.cache.pool_fill_percent is %d; it must be 1 to %d",
+				cache.PoolFillPercent, MaxCachePoolFillPercent))
+		}
+	}
+
 	if err := validateHostPort("node.cache.listen", cache.Listen); err != nil {
 		errs = append(errs, err)
 	} else {

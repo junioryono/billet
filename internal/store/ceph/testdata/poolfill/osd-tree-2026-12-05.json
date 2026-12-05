@@ -1,0 +1,32 @@
+{
+ "nodes": [
+  {
+   "id": -1,
+   "name": "default",
+   "type": "root"
+  },
+  {
+   "id": -3,
+   "name": "ubuntu-01",
+   "type": "host"
+  },
+  {
+   "id": 0,
+   "name": "osd.0",
+   "type": "osd",
+   "device_class": "ssd",
+   "crush_weight": 3.6386871337890625,
+   "status": "up",
+   "reweight": 1
+  },
+  {
+   "id": 1,
+   "name": "osd.1",
+   "type": "osd",
+   "device_class": "ssd",
+   "crush_weight": 3.6386871337890625,
+   "status": "up",
+   "reweight": 1
+  }
+ ]
+}

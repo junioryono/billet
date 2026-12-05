@@ -1,0 +1,12 @@
+[
+ {
+  "id": 0,
+  "bluestore_bdev_size": "4000783007744",
+  "osd_objectstore": "bluestore"
+ },
+ {
+  "id": 1,
+  "bluestore_bdev_size": "4000783007744",
+  "osd_objectstore": "bluestore"
+ }
+]

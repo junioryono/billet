@@ -1051,8 +1051,8 @@ func (noRootDisk) GenerationGone(error) bool { return false }
 // volume. A control plane is not affected: with no node section there is nothing
 // to check. Reporting it and exiting zero would make `billet check` say a host is
 // fine when nothing on it can launch.
-func checkCephCluster(ctx context.Context, env cli.Env, cfg *config.CephConfig) error {
-	client, err := ceph.New(*cfg)
+func checkCephCluster(ctx context.Context, env cli.Env, cfg *config.CephConfig, fillPercent int) error {
+	client, err := ceph.New(*cfg, ceph.WithPoolFillPercent(fillPercent))
 	if err != nil {
 		// WHAT THE CONFIG NAMES, and nothing the sentinel already says. Every
 		// wrapper renders the message beneath it, so repeating the remedy here put
@@ -1089,7 +1089,11 @@ func checkCephCluster(ctx context.Context, env cli.Env, cfg *config.CephConfig) 
 			"this host could launch anything: %w", err)
 	}
 
-	reportCachePoolFill(ctx, env, cfg, client)
+	// THE CACHE POOL ONLY WHERE THIS NODE KEEPS ITS CACHES: a node on AWS metal keeps them
+	// in EBS and S3, and its Ceph holds its guests' root disks alone.
+	if fillPercent > 0 {
+		reportCachePoolFill(ctx, env, cfg, client)
+	}
 
 	// A NODE'S HOMES ARE ITS REACH ALONE (#1157): what provisions them is proved on the
 	// control plane's host, and the guard's admission of the storage mark by the egress
@@ -1104,35 +1108,61 @@ func checkCephCluster(ctx context.Context, env cli.Env, cfg *config.CephConfig) 
 
 // cachePoolFiller is what reportCachePoolFill reads: the Ceph client, or a test's.
 type cachePoolFiller interface {
-	CachePoolFill(ctx context.Context) (float64, error)
+	PoolFill(ctx context.Context) (ceph.PoolReading, error)
+	FillTarget() float64
+	Threshold(reading ceph.PoolReading) float64
 }
 
 // reportCachePoolFill says how full the cache pool is against the fill at which
-// eviction stops waiting for retention, and warns at or past it. ADVISORY: a fill it
-// cannot read is said, and fails nothing.
+// eviction stops waiting for retention, which node.cache.pool_fill_percent sets and
+// Ceph's nearfull may bind lower (#1524), and warns at or past it. ADVISORY: a fill it
+// cannot read is said, a ceiling it cannot read is said, and neither fails anything.
 //
 // SAID BEFORE CEPH SAYS IT. On 2026-11-07 the reference cluster went HEALTH_ERR with
 // its cache pool full, and on 2026-11-12 its fuller OSD passed nearfull, each first
 // seen as Ceph's own warning (#798). Pressure eviction now acts on this same
 // reading; this puts it where an operator looks.
 func reportCachePoolFill(ctx context.Context, env cli.Env, cfg *config.CephConfig, client cachePoolFiller) {
-	fill, err := client.CachePoolFill(ctx)
+	reading, err := client.PoolFill(ctx)
 	if err != nil {
 		fmt.Fprintf(env.Stdout, "pool     UNCHECKED: could not read how full %s is: %v\n", cfg.CachePool, err)
 
 		return
 	}
 
-	if fill >= ceph.PressureFill {
+	target, threshold := client.FillTarget(), client.Threshold(reading)
+
+	switch {
+	case !reading.CeilingRead:
+		why := "it was not read"
+		if reading.CeilingUnread != nil {
+			why = reading.CeilingUnread.Error()
+		}
+
+		fmt.Fprintf(env.Stdout, "ceiling  UNCHECKED: could not tell the fill at which %s reaches Ceph's nearfull "+
+			"(%s); the node evicts at its configured %.0f%% alone\n", cfg.CachePool, why, target*100)
+	case reading.Ceiling == 0:
+		fmt.Fprintf(env.Stdout, "ceiling  WARNING: the fullest OSD %s maps to is past Ceph's nearfull already, so the "+
+			"node evicts at any fill\n", cfg.CachePool)
+	case threshold < target:
+		fmt.Fprintf(env.Stdout, "ceiling  WARNING: %s would reach Ceph's nearfull at %.0f%% full, below the "+
+			"configured %.0f%%, so the node evicts from %.0f%%\n", cfg.CachePool, reading.Ceiling*100, target*100,
+			threshold*100)
+	default:
+		fmt.Fprintf(env.Stdout, "ceiling  %s would reach Ceph's nearfull at %.0f%% full\n", cfg.CachePool,
+			reading.Ceiling*100)
+	}
+
+	if reading.Fill >= threshold {
 		fmt.Fprintf(env.Stdout, "pool     WARNING: %s is %.0f%% full, at or past the %.0f%% where the node evicts the "+
 			"least recently used cache generations whatever their retention; if it keeps rising, the cache "+
-			"outgrows this cluster\n", cfg.CachePool, fill*100, ceph.PressureFill*100)
+			"outgrows this cluster\n", cfg.CachePool, reading.Fill*100, threshold*100)
 
 		return
 	}
 
 	fmt.Fprintf(env.Stdout, "pool     %s is %.0f%% full (eviction under pressure starts at %.0f%%)\n",
-		cfg.CachePool, fill*100, ceph.PressureFill*100)
+		cfg.CachePool, reading.Fill*100, threshold*100)
 }
 
 // printCephReport puts what the cluster said on the operator's terminal.

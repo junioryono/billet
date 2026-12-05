@@ -403,3 +403,32 @@ func TestACustomImageClaimsNoRelease(t *testing.T) {
 // dockerAMD64 is the generation the catalogue tests measure: the default runner
 // container on an x64 host.
 var dockerAMD64 = Params{Provider: config.ProviderDocker, Image: DefaultRunnerImage, GOARCH: "amd64"}
+
+// A PROBED TYPE'S MEASURED SHARE IS A FIRECRACKER HOST'S CEILING, in place of the nominal
+// headroom, and never more than was detected; any other provider keeps the nominal.
+func TestAProbedTypesShareIsAFirecrackerHostsCeiling(t *testing.T) {
+	t.Parallel()
+	host, ok := config.ProbedNestedType("m8id.xlarge")
+	if !ok {
+		t.Fatal("m8id.xlarge is no probed type")
+	}
+	detected := 16078396 * config.KiB
+	for name, c := range map[string]struct {
+		provider config.ProviderKind
+		vcpu     int
+		memory   config.ByteSize
+	}{
+		"firecracker": {config.ProviderFirecracker, 3, 10 * config.GiB},
+		"docker":      {config.ProviderDocker, CeilingVCPU(4), CeilingMemory(detected)},
+	} {
+		vcpu, memory := Params{Provider: c.provider, HostType: host, VCPU: 4, Memory: detected}.Ceiling()
+		if vcpu != c.vcpu || memory != c.memory {
+			t.Errorf("%s on an m8id.xlarge: %d vCPU and %s, want %d and %s", name, vcpu, memory, c.vcpu, c.memory)
+		}
+	}
+	// LESS DETECTED THAN THE TYPE OFFERS is what was detected, rounded down to a GiB.
+	if vcpu, memory := (Params{Provider: config.ProviderFirecracker, HostType: host, VCPU: 2,
+		Memory: 9*config.GiB + 512*config.MiB}).Ceiling(); vcpu != 2 || memory != 9*config.GiB {
+		t.Errorf("less detected than offered: %d vCPU and %s, want 2 and 9GiB", vcpu, memory)
+	}
+}

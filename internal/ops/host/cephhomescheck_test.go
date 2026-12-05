@@ -146,7 +146,7 @@ func TestTheNodesClusterCheckSaysItsHomesReachAlone(t *testing.T) {
 
 	env := cli.Env{Stdout: &out, Stderr: &out, Getenv: func(string) string { return "" }}
 
-	if err := checkCephCluster(t.Context(), env, cfg); err != nil {
+	if err := checkCephCluster(t.Context(), env, cfg, 0); err != nil {
 		t.Fatalf("a node carrying homes failed its cluster check: %v\n%s", err, out.String())
 	}
 

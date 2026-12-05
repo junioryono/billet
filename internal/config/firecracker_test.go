@@ -101,7 +101,7 @@ func TestAJailUIDRangeThatReachesARealAccountIsRefused(t *testing.T) {
 		{"just under the floor", MinJailUID - 1, 16, "below"},
 		{"no uids at all", DefaultJailUIDMin, 0, "no microVM"},
 		{"a negative count", DefaultJailUIDMin, -5, "no microVM"},
-		{"past the top", maxJailUID - 4, 1000, "past the highest"},
+		{"past the top", MaxJailUID - 4, 1000, "past the highest"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
