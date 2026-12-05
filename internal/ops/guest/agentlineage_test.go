@@ -4,6 +4,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -182,4 +183,172 @@ func TestAnOwnersStartDuringARestartCountsFromNone(t *testing.T) {
 			t.Fatalf("the restart it replaced was still asked: %v", got)
 		}
 	})
+}
+
+// A SCHEDULED RUN'S RESTARTS ARE COUNTED OVER ITS WHOLE RUN (#1464): an attempt that stays up
+// ten minutes clears nothing, and neither does an attempt its owner's start began, so its agent
+// is started again at most MaxRestarts times in all; a request that cannot be read is taken for
+// a scheduled run's, so a count is never cleared on a guess.
+func TestAScheduledRunsRestartsAreCountedOverItsWholeRun(t *testing.T) {
+	t.Parallel()
+
+	for name, prepare := range map[string]func(t *testing.T, sv *supervised){
+		"a scheduled run": func(t *testing.T, sv *supervised) {
+			t.Helper()
+
+			sv.writeRequest(t, agentRequest{Checkout: "/work/acme/web", Name: "nightly", Conversation: conversation,
+				Prompt: "Fix the flaky test."})
+		},
+		"a request unread": func(t *testing.T, sv *supervised) {
+			t.Helper()
+
+			if err := os.Remove(sv.s.request); err != nil {
+				t.Fatal(err)
+			}
+
+			if err := os.Mkdir(sv.s.request, 0o755); err != nil {
+				t.Fatal(err)
+			}
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			synctest.Test(t, func(t *testing.T) {
+				sv := newSupervised(t)
+				sv.ended(t, &agentExit{Code: 1})
+				sv.ticks(t.Context(), 4)
+
+				if r, err := sv.record(t); err != nil || r.Restarts != 1 {
+					t.Fatalf("its first crash is recorded %+v (%v), want one restart", r, err)
+				}
+
+				prepare(t, sv)
+
+				sv.ticks(t.Context(), int((agentStable+time.Minute)/superviseEvery))
+
+				if r, err := sv.record(t); err != nil || r.Restarts != 1 {
+					t.Errorf("after the attempt stayed up the record is %+v (%v), want its one restart kept", r, err)
+				}
+
+				// AN OWNER'S START BEGINS NO NEW COUNT FOR IT.
+				sv.s.lineage = filepath.Join(filepath.Dir(sv.c.state), "agent-lineage")
+				a := beginAs(t, sv, true)
+				withEvents(t, sv.c, "populated 1\n")
+				sv.ticks(t.Context(), 2)
+
+				if r, err := sv.record(t); err != nil || r.Restarts != 1 || sv.s.restarts != 1 || sv.s.fresh == a.id {
+					t.Errorf("once its owner's attempt ran the record is %+v (%v), counting %d, want its one restart "+
+						"kept", r, err, sv.s.restarts)
+				}
+			})
+		})
+	}
+}
+
+// A SCHEDULED RUN'S FINISH IS LATCHED BEFORE ITS AGENT IS STARTED AGAIN (#1464), its attempt and
+// when, root's, and the state service answers it whatever attempt runs after; a person's
+// workspace latches nothing, and neither does an agent that did not finish.
+func TestAScheduledRunsFinishIsLatchedBeforeItsRestart(t *testing.T) {
+	t.Parallel()
+
+	for name, c := range map[string]struct {
+		scheduled, finished, latched bool
+	}{
+		"a scheduled run that finished":      {scheduled: true, finished: true, latched: true},
+		"a scheduled run that did not":       {scheduled: true},
+		"a person's workspace that finished": {finished: true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			synctest.Test(t, func(t *testing.T) {
+				sv := newSupervised(t)
+				sv.s.finished = filepath.Join(filepath.Dir(sv.c.state), "agent-finished")
+				sv.c.finished = sv.s.finished
+				sv.s.c.finished = sv.s.finished
+
+				if c.scheduled {
+					sv.writeRequest(t, agentRequest{Checkout: "/work/acme/web", Name: "nightly",
+						Conversation: conversation, Prompt: "Fix the flaky test."})
+				}
+
+				a := sv.ended(t, &agentExit{Signal: 11})
+				if c.finished {
+					if err := writeAgentState(sv.c.state, "finished", a, hook("Stop", conversation),
+						time.Now()); err != nil {
+						t.Fatal(err)
+					}
+				}
+
+				sv.ticks(t.Context(), 1)
+
+				attempt, at := finishedOf(sv.s.finished, sv.c.rootOnly)
+				if (attempt == a.id) != c.latched || c.latched && at == "" || !c.latched && attempt != "" {
+					t.Fatalf("the latch reads %q at %q, want latched %t", attempt, at, c.latched)
+				}
+
+				if r, err := sv.record(t); err != nil || r.Phase != phaseRestarting {
+					t.Fatalf("the crash is recorded %+v (%v), want its restart under way", r, err)
+				}
+
+				sv.ticks(t.Context(), 4)
+
+				if c.latched {
+					if got := agentAnswer(sv.c)(t.Context()); got.FinishedAttempt != a.id || got.FinishedAt != at {
+						t.Errorf("the state service answers %+v, want the finish latched of %s", got, a.id)
+					}
+				}
+			})
+		})
+	}
+}
+
+// AN ATTEMPT THAT REPLACED AN EARLIER ONE OF ITS START IS ANSWERED SO (#1464), as its lineage
+// says, so a scheduled run is never failed as one whose agent did not start; a lineage of another
+// attempt, or one that cannot be read, says nothing.
+func TestAReplacedAttemptIsAnsweredSo(t *testing.T) {
+	t.Parallel()
+
+	for name, c := range map[string]struct {
+		replaced, other, unread bool
+		want                    bool
+	}{
+		"replaced":             {replaced: true, want: true},
+		"not replaced":         {},
+		"another's lineage":    {replaced: true, other: true},
+		"a lineage unreadable": {replaced: true, unread: true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			sc := served(t)
+			sc.lineage = filepath.Join(filepath.Dir(sc.state), "agent-lineage")
+
+			cfg := agentStartConfig{state: sc.state, attempt: sc.attempt, conversation: conversation,
+				lineage: sc.lineage, replaced: c.replaced}
+
+			a, err := beginAttempt(t.Context(), cfg, io.Discard)
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			switch {
+			case c.other:
+				if err := writeRootRecord(sc.lineage, agentLineage{Attempt: strings.Repeat("cd", 16),
+					Replaced: true}); err != nil {
+					t.Fatal(err)
+				}
+			case c.unread:
+				if err := os.WriteFile(sc.lineage, []byte("{"), 0o644); err != nil {
+					t.Fatal(err)
+				}
+			}
+
+			got, held := sc.answerOnce()
+			if !held || got.Replaced != c.want {
+				t.Errorf("attempt %s was answered %+v (held %t), want replaced %t", a.id, got, held, c.want)
+			}
+		})
+	}
 }

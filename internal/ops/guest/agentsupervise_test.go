@@ -60,8 +60,8 @@ func newSupervised(t *testing.T) *supervised {
 			return start()
 		}}
 
-	sv.writeRequest(t, agentRequest{Checkout: "/work/acme/web", Name: "nightly", Conversation: conversation,
-		Prompt: "Fix the flaky test.", PermissionMode: "acceptEdits"})
+	// A WORKSPACE A PERSON OPENED: a scheduled run's request carries its prompt (#1464).
+	sv.writeRequest(t, agentRequest{Checkout: "/work/acme/web", Name: "nightly", Conversation: conversation})
 
 	// A RELOAD WHOSE START STARTS THE AGENT AGAIN, as the real start does: only of the attempt
 	// the supervisor's restart names, still the one recorded.
@@ -1656,6 +1656,57 @@ func TestTheServiceAnswersWhatTheSupervisorDecided(t *testing.T) {
 
 			if err := got.Check(); err != nil {
 				t.Errorf("the answer is one Check refuses: %v", err)
+			}
+		})
+	}
+}
+
+// A RESTART OF A SCHEDULED RUN'S AGENT GOES ON WITH ITS TASK (#1464): the supervisor's and a
+// settle's, whose resume carries billet's continuation; never an owner's, never a person's
+// workspace's, and never where the agent that ended recorded the run finished.
+func TestARestartOfAScheduledRunGoesOnUnlessItFinished(t *testing.T) {
+	t.Parallel()
+
+	task := "Fix the flaky test."
+
+	for name, c := range map[string]struct {
+		ticket   agentRestart
+		task     string
+		finished bool
+		want     bool
+	}{
+		"the supervisor's":           {task: task, want: true},
+		"a settle's":                 {ticket: agentRestart{Settle: true}, task: task, want: true},
+		"an owner's":                 {ticket: agentRestart{Owner: true}, task: task},
+		"a person's workspace's":     {},
+		"the supervisor's, finished": {task: task, finished: true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			sc := served(t)
+			a := started(t, sc)
+			path := filepath.Join(filepath.Dir(sc.state), "agent-restart")
+
+			if c.finished {
+				if err := writeAgentState(sc.state, "finished", a, hook("Stop", conversation), time.Now()); err != nil {
+					t.Fatal(err)
+				}
+			}
+
+			ticket := c.ticket
+			ticket.Attempt, ticket.Request = a.id, strings.Repeat("ab", 16)
+
+			if err := writeRootRecord(path, ticket); err != nil {
+				t.Fatal(err)
+			}
+
+			cfg := agentStartConfig{attempt: sc.attempt, state: sc.state, conversation: conversation, task: c.task,
+				resume: true}
+
+			got, _, err := restartOf(cfg, path, func(os.FileInfo) bool { return true })
+			if err != nil || got.continued != c.want || !got.resume {
+				t.Errorf("the restart is %+v (%v), want a resume, continued %t", got, err, c.want)
 			}
 		})
 	}

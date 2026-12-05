@@ -819,3 +819,63 @@ func TestAnAgentStartsFailureIsItsAnswer(t *testing.T) {
 		})
 	}
 }
+
+// A SCHEDULED RUN'S FALLBACKS GO ON WITH ITS TASK, OR ASK IT ITS FIRST TIME (#1464): a begin
+// refused, its conversation kept already (a guest's reboot), is resumed with billet's continuation,
+// an owner's never; a restart's resume of a conversation Claude Code never kept, which was never
+// asked its prompt, begins it with the run's prompt, an owner's without; and each attempt a
+// fallback begins says it replaced the one before.
+func TestAScheduledRunsFallbacksGoOnWithItsTask(t *testing.T) {
+	t.Parallel()
+
+	const id = "0f6c2b8e-3a4d-4c1e-9b7a-2d5e8f1a6c3b"
+
+	task := "Fix the flaky test."
+
+	for name, c := range map[string]struct {
+		start agentStartConfig
+		// continued, resume and prompt are the second attempt's start.
+		continued, resume bool
+		prompt            string
+	}{
+		"a scheduled run's begin refused": {start: agentStartConfig{conversation: id, task: task, prompt: task},
+			resume: true, continued: true},
+		"an owner's begin refused": {start: agentStartConfig{conversation: id, task: task, owner: true},
+			resume: true},
+		"a person's begin refused": {start: agentStartConfig{conversation: id}, resume: true},
+		"a scheduled run's restart's resume never kept": {start: agentStartConfig{conversation: id, task: task,
+			resume: true, beganHere: true, continued: true}, prompt: task},
+		"an owner's resume never kept": {start: agentStartConfig{conversation: id, task: task, resume: true,
+			beganHere: true, owner: true}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			var asked []agentStartConfig
+
+			up := []bool{false, true}
+			watches := 0
+
+			err := startAndWatch(c.start, func(cfg agentStartConfig) (string, error) {
+				asked = append(asked, cfg)
+
+				return strconv.Itoa(len(asked) - 1), nil
+			}, func(agentStartConfig) (bool, error) {
+				watches++
+
+				return up[watches-1], nil
+			}, func(string) (agentExit, error) {
+				return agentExit{Code: 1}, nil
+			}, io.Discard)
+			if err != nil || len(asked) != 2 {
+				t.Fatalf("the start answered %v after %d attempts, want two and done", err, len(asked))
+			}
+
+			if first, second := asked[0], asked[1]; first.replaced || !second.replaced ||
+				second.resume != c.resume || second.continued != c.continued || second.prompt != c.prompt {
+				t.Errorf("the second attempt was asked %+v, want replaced, resume %t, continued %t, prompt %q",
+					second, c.resume, c.continued, c.prompt)
+			}
+		})
+	}
+}

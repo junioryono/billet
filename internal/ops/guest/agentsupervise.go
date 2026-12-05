@@ -235,6 +235,9 @@ type agentSupervisor struct {
 	// supervisor asks of its reload, marker a settle's, settleNote the attempt a settle ended, and
 	// lineage the attempt an owner's start began (#1462).
 	request, restartFile, marker, settleNote, lineage string
+	// finished is where a scheduled run's finish is latched before its agent is started again
+	// (#1464), root's.
+	finished string
 	// unitState asks systemd what state the agent's unit is in, and reload reloads it: the
 	// one start every restart goes through.
 	unitState func(ctx context.Context) (string, error)
@@ -351,7 +354,7 @@ func (s *agentSupervisor) step(ctx context.Context) {
 	// AN ATTEMPT ITS OWNER'S START BEGAN IS A LINEAGE OF ITS OWN (#1462): its restarts are counted
 	// from none, which is recorded before it is believed, so a successor counts from none too. A
 	// start by hand, or the supervisor's own, counts on.
-	if s.fresh != attempt && ownersAttempt(s.lineage, attempt, s.c.rootOnly) {
+	if s.fresh != attempt && !s.scheduled() && ownersAttempt(s.lineage, attempt, s.c.rootOnly) {
 		if s.restarts > 0 {
 			kept := s.restarts
 
@@ -392,7 +395,9 @@ func (s *agentSupervisor) step(ctx context.Context) {
 
 		// UP LONG ENOUGH, its restarts no longer count against it: the count kept until that is
 		// recorded.
-		if s.restarts > 0 && time.Since(s.upSince) >= agentStable {
+		// A SCHEDULED RUN'S COUNT IS ITS WHOLE RUN'S (#1464): never cleared, so its agent is started
+		// again at most MaxRestarts times in all.
+		if s.restarts > 0 && time.Since(s.upSince) >= agentStable && !s.scheduled() {
 			kept := s.restarts
 
 			s.restarts = 0
@@ -495,6 +500,18 @@ func (s *agentSupervisor) judge(ctx context.Context, attempt string) {
 		return
 	}
 
+	// A SCHEDULED RUN'S FINISH IS LATCHED BEFORE ITS AGENT IS STARTED AGAIN (#1464), so a finish,
+	// a crash and a restart between two of its controller's reads is never lost; one that cannot
+	// be latched starts nothing, and is judged again.
+	if s.scheduled() && finishedBefore(s.c.state, attempt) {
+		if err := latchFinish(s.finished, attempt, s.c.rootOnly, time.Now()); err != nil {
+			s.say(fmt.Sprintf("the scheduled run's finish could not be latched before its agent is started again: "+
+				"%v", err))
+
+			return
+		}
+	}
+
 	// RECORDED BEFORE ANYTHING WAITS ON IT, or not decided at all: the state service answers
 	// restarting, with no record of the ended agent's but its finished, from the moment a restart
 	// is pending.
@@ -528,7 +545,7 @@ func (s *agentSupervisor) carry(ctx context.Context, attempt string) {
 		// ANOTHER ATTEMPT RUNS, under the count so far, or from none where its owner's start began it
 		// (#1462). One the reload began is up as far as its start said, so an end with nothing
 		// recorded (a start whose session never ran) is still judged.
-		kept, owners := s.restarts, ownersAttempt(s.lineage, attempt, s.c.rootOnly)
+		kept, owners := s.restarts, !s.scheduled() && ownersAttempt(s.lineage, attempt, s.c.rootOnly)
 		if owners {
 			s.restarts = 0
 		}
@@ -676,6 +693,14 @@ func (s *agentSupervisor) heldBack(p *pendingRestart) bool {
 	return r.Request == p.request && r.Attempt == p.attempt && r.Held && !r.Settle && !r.Owner
 }
 
+// scheduled says the agent's start is a scheduled run's (#1464), its request carrying a prompt: a
+// request that cannot be read may be one, so its count is never cleared on a guess.
+func (s *agentSupervisor) scheduled() bool {
+	req, err := readRequestFile(s.request, s.c.rootOnly)
+
+	return err != nil || req.Prompt != ""
+}
+
 // conversation is the conversation the agent's start names.
 func (s *agentSupervisor) conversation() (string, error) {
 	req, err := readRequestFile(s.request, s.c.rootOnly)
@@ -790,6 +815,8 @@ func agentSupervise(ctx context.Context, env cli.Env, args []string) error {
 	fs.StringVar(&s.marker, "marker", guestcheckout.SettledMarker, "a settle's marker")
 	fs.StringVar(&s.settleNote, "settle-ended", defaultAgentSettleEnded, "where a settle names the attempt it ended")
 	fs.StringVar(&s.lineage, "lineage", defaultAgentLineage, "where an owner's start names the attempt it began")
+	fs.StringVar(&s.finished, "finished", defaultAgentFinished,
+		"where a scheduled run's finish is latched before its agent is started again, root's")
 	fs.StringVar(&unit.unit, "unit", defaultAgentUnit, "the agent's unit")
 	fs.StringVar(&unit.systemctl, "systemctl", "/usr/bin/systemctl", "systemctl, by an absolute path")
 
@@ -798,7 +825,7 @@ func agentSupervise(ctx context.Context, env cli.Env, args []string) error {
 	}
 
 	for _, path := range []string{s.c.state, s.c.cgroup, s.c.attempt, s.c.supervision, s.request, s.restartFile,
-		s.marker, s.settleNote, s.lineage, unit.systemctl} {
+		s.marker, s.settleNote, s.lineage, s.finished, unit.systemctl} {
 		if !filepath.IsAbs(path) {
 			return fmt.Errorf("billet guest agent supervise: %q is not an absolute path", path)
 		}

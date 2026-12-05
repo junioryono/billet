@@ -58,9 +58,60 @@ type agentLineage struct {
 	Owner   bool   `json:"owner"`
 	Request string `json:"request"`
 	Prompt  bool   `json:"prompt"`
+	// Replaced is an attempt that replaced an earlier one of its start, which ended as it began
+	// (#1464).
+	Replaced bool `json:"replaced"`
 }
 
-var lineageMembers = map[string]bool{"attempt": true, "owner": true, "request": true, "prompt": true}
+var lineageMembers = map[string]bool{"attempt": true, "owner": true, "request": true, "prompt": true,
+	"replaced": true}
+
+// defaultAgentFinished is where a scheduled run's finish is latched before its agent is started
+// again (#1464), root's.
+const defaultAgentFinished = "/run/billet/agent-finished"
+
+// agentFinish is a scheduled run's attempt whose agent recorded it finished before it ended and
+// was started again, and when its supervisor saw so.
+type agentFinish struct {
+	Attempt string    `json:"attempt"`
+	At      time.Time `json:"at"`
+}
+
+var finishMembers = map[string]bool{"attempt": true, "at": true}
+
+// finishedBefore says the agent of attempt recorded it finished, as its hooks' record in state
+// says: a record that cannot be read, or of another attempt, is no finish.
+func finishedBefore(state, attempt string) bool {
+	if attempt == "" {
+		return false
+	}
+
+	rec := guestagentstate.ReadRecord(filepath.Join(state, recordName(attempt)))
+
+	return rec.State == guestagentstate.StateFinished && rec.Attempt == attempt
+}
+
+// latchFinish latches attempt's finish at path, root's, at now, where it is not latched already.
+func latchFinish(path, attempt string, roots func(iofs.FileInfo) bool, now time.Time) error {
+	if a, _ := finishedOf(path, roots); a == attempt {
+		return nil
+	}
+
+	return writeRootRecord(path, agentFinish{Attempt: attempt, At: now.UTC().Truncate(time.Second)})
+}
+
+// finishedOf is the finish latched at path, as the state service answers it: none where none is,
+// or it cannot be read.
+func finishedOf(path string, roots func(iofs.FileInfo) bool) (string, string) {
+	var f agentFinish
+
+	if path == "" || readRootRecord(path, roots, finishMembers, &f) != nil || !attemptRe.MatchString(f.Attempt) ||
+		f.At.IsZero() {
+		return "", ""
+	}
+
+	return f.Attempt, f.At.UTC().Truncate(time.Second).Format(time.RFC3339)
+}
 
 // lineageOf is attempt's lineage at path, and false where it names another attempt or cannot be
 // read: what it says of no other attempt is nothing.

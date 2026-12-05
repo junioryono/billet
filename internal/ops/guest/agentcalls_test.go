@@ -155,9 +155,10 @@ func TestAnOwnersStartUsesItsCheckedPieces(t *testing.T) {
 
 	for _, want := range []string{"agent_lineage=${BILLET_AGENT_LINEAGE_FILE:-" + defaultAgentLineage + "}",
 		"agent_owner_start=${BILLET_AGENT_OWNER_START_FILE:-" + defaultAgentOwnerStart + "}",
+		"agent_finished=${BILLET_AGENT_FINISHED_FILE:-" + defaultAgentFinished + "}",
 		// REMOVED WITH THE ATTEMPT, one rm whose failure starts no agent.
-		`! rm -f -- "$agent_supervision" "$agent_restart" "$agent_lineage" \` + "\n\t\t\t\"$agent_owner_start\" || " +
-			"! clear_agent_records; then"} {
+		`! rm -f -- "$agent_supervision" "$agent_restart" "$agent_lineage" \` +
+			"\n\t\t\t\"$agent_owner_start\" \"$agent_finished\" || ! clear_agent_records; then"} {
 		if !strings.Contains(string(image), want) {
 			t.Errorf("the image's workspace start does not remove %s", want)
 		}
