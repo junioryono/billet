@@ -12,6 +12,7 @@ import (
 	"net"
 	"os"
 	"os/exec"
+	"regexp"
 	"slices"
 	"strings"
 	"sync"
@@ -196,6 +197,12 @@ func (g *homeShell) runErr(command string) (string, string, error) {
 	begin, end := "BEGIN-"+hex.EncodeToString(nonce), "END-"+hex.EncodeToString(nonce)
 	line := "echo " + begin + "; ( " + command + " ) 2>&1; echo " + end + " $?\n"
 
+	// THE END MARKER AS THE COMMAND PRINTS IT: the marker, a space, its status in digits and the
+	// line's end. The terminal's echo of the typed line carries `$?` there instead, and a line
+	// the editor wraps at that place is echoed `$\r$?`, which a check for `$?` alone read as
+	// the end (measured, #1339's real run, 2026-12-05).
+	ended := regexp.MustCompile(regexp.QuoteMeta(end) + ` ([0-9]+)\r?\n`)
+
 	if err := relay.WriteFrame(g.stream, relay.KindData, []byte(line)); err != nil {
 		return "", "", fmt.Errorf("type into the terminal: %w", err)
 	}
@@ -219,11 +226,9 @@ func (g *homeShell) runErr(command string) (string, string, error) {
 
 			seen.Write(f.Payload)
 
-			// THE COMMAND'S OWN OUTPUT ENDS WITH THE END MARKER AND ITS STATUS on a line
-			// the typed command's echo does not carry (the echo carries `$?`).
-			out := seen.String()
-			if at := strings.LastIndex(out, end+" "); at >= 0 && !strings.HasPrefix(out[at+len(end)+1:], "$?") &&
-				strings.Contains(out[at:], "\n") {
+			// THE COMMAND'S OWN OUTPUT ENDS WITH THE END MARKER AND ITS STATUS in digits, which
+			// the typed command's echo never carries.
+			if ended.Match(seen.Bytes()) {
 				return
 			}
 		}
@@ -247,15 +252,13 @@ func (g *homeShell) runErr(command string) (string, string, error) {
 	out := strings.ReplaceAll(seen.String(), "\r", "")
 
 	from := strings.LastIndex(out, begin+"\n")
-	to := strings.LastIndex(out, end+" ")
+	loc := ended.FindStringSubmatchIndex(out)
 
-	if from < 0 || to < from {
+	if from < 0 || loc == nil || loc[0] < from {
 		return "", "", fmt.Errorf("could not read %q's output from:\n%s", g.shown(command), g.shown(out))
 	}
 
-	status, _, _ := strings.Cut(out[to+len(end)+1:], "\n")
-
-	return g.shown(strings.TrimSpace(out[from+len(begin)+1 : to])), strings.TrimSpace(status), nil
+	return g.shown(strings.TrimSpace(out[from+len(begin)+1 : loc[0]])), out[loc[2]:loc[3]], nil
 }
 
 // A WORKSPACE OWNER'S HOME, THROUGH THE CONTROL PLANE, ON A REAL FIRECRACKER HOST (#513's
