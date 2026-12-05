@@ -777,13 +777,20 @@ func TestAKeyFileIsNeverActedOnUnderAnIdentityStore(t *testing.T) {
 func TestAnUnaskedKeyInKMSIsNotSaidToAnswer(t *testing.T) {
 	t.Parallel()
 
-	got := remoteWords(nil, false, "arn")
+	got := remoteWords(nil, false, true, "arn")
 	if !strings.Contains(got, "not asked here") || strings.Contains(got, "answers") {
 		t.Errorf("an unasked key in KMS: %q", got)
 	}
 
-	if got := remoteWords(nil, true, "arn"); !strings.Contains(got, "answers from this host") {
+	if got := remoteWords(nil, true, true, "arn"); !strings.Contains(got, "answers from this host") {
 		t.Errorf("an asked key in KMS that answered: %q", got)
+	}
+
+	// A KEY NO VALUE WAITS ON IS SAID TO HAVE BEEN PASSED OVER FOR THAT, never as one this
+	// host could not ask.
+	if got := remoteWords(nil, false, false, "arn"); !strings.Contains(got, "retired and wraps nothing, so not asked") ||
+		strings.Contains(got, "answers") || strings.Contains(got, "not asked here") {
+		t.Errorf("a retired key in KMS that wraps nothing: %q", got)
 	}
 }
 

@@ -41,6 +41,11 @@ CommandResult.workspace.hold.tokens tag omitempty
 CommandResult.workspace.hold.tokens slice
 CommandResult.workspace.hold.tokens[].fingerprint string
 CommandResult.workspace.hold.tokens[].expires_at time
+CommandResult.workspace.hold.refused tag omitempty
+CommandResult.workspace.hold.refused slice
+CommandResult.workspace.hold.refused[] string
+CommandResult.workspace.hold.refused_incomplete tag omitempty
+CommandResult.workspace.hold.refused_incomplete bool
 CommandResult.workspace.stopped tag omitempty
 CommandResult.workspace.stopped bool
 CommandResult.workspace.nothing_started tag omitempty
@@ -125,8 +130,6 @@ CommandResult.workspace.secrets_held.epoch int64
 CommandResult.workspace.secrets_held.sequence int64
 CommandResult.workspace.token_unsupported tag omitempty
 CommandResult.workspace.token_unsupported bool
-CommandResult.workspace.home_persist_unsupported tag omitempty
-CommandResult.workspace.home_persist_unsupported bool
 CommandResult.workspace.checkout_unsaved tag omitempty
 CommandResult.workspace.checkout_unsaved bool
 CommandResult.workspace.checkout_unread tag omitempty

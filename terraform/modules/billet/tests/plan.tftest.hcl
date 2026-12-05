@@ -681,3 +681,84 @@ run "no_homes_unless_asked" {
     error_message = "the homes must be off by default, and their outputs empty"
   }
 }
+
+# THE CO-LOCATED CONTROLLER'S SEALING GRANT LANDS ON THE FLEET ROLE, as its backup grant
+# does: that is the identity the controller runs with (#1060).
+run "root_sealing_keys_grant_the_fleet_role" {
+  command = plan
+
+  variables {
+    name                 = "billet-test"
+    sealing_kms_key_arns = ["arn:aws:kms:us-east-1:123456789012:key/11111111-2222-3333-4444-555555555555"]
+  }
+
+  assert {
+    condition     = output.sealing_role_name == "billet-test-node"
+    error_message = "the root must attach the sealing grant to fleet-ec2's node role, the identity the co-located controller runs with"
+  }
+}
+
+run "root_grants_no_sealing_keys_by_default" {
+  command = plan
+
+  variables {
+    name = "billet-test"
+  }
+
+  assert {
+    condition     = output.sealing_role_name == ""
+    error_message = "a root naming no sealing key in KMS must grant none"
+  }
+}
+
+# A KEY IN A PARTITION ITS REGION IS NOT IN, AND A KEY NAMED TWICE, ARE REFUSED, as billet
+# refuses them (config.ValidKMSKeyARN).
+run "root_refuses_a_sealing_key_outside_its_regions_partition" {
+  command = plan
+
+  variables {
+    name                 = "billet-test"
+    sealing_kms_key_arns = ["arn:aws:kms:cn-north-1:123456789012:key/11111111-2222-3333-4444-555555555555"]
+  }
+
+  expect_failures = [var.sealing_kms_key_arns]
+}
+
+run "root_refuses_a_sealing_key_named_twice" {
+  command = plan
+
+  variables {
+    name = "billet-test"
+    sealing_kms_key_arns = [
+      "arn:aws:kms:us-east-1:123456789012:key/11111111-2222-3333-4444-555555555555",
+      "arn:aws:kms:us-east-1:123456789012:key/11111111-2222-3333-4444-555555555555",
+    ]
+  }
+
+  expect_failures = [var.sealing_kms_key_arns]
+}
+
+run "root_refuses_a_sealing_key_in_an_iso_region" {
+  command = plan
+
+  variables {
+    name                 = "billet-test"
+    sealing_kms_key_arns = ["arn:aws:kms:us-iso-east-1:123456789012:key/11111111-2222-3333-4444-555555555555"]
+  }
+
+  expect_failures = [var.sealing_kms_key_arns]
+}
+
+run "root_refuses_sealing_keys_in_two_partitions" {
+  command = plan
+
+  variables {
+    name = "billet-test"
+    sealing_kms_key_arns = [
+      "arn:aws:kms:us-east-1:123456789012:key/11111111-2222-3333-4444-555555555555",
+      "arn:aws-cn:kms:cn-north-1:123456789012:key/11111111-2222-3333-4444-555555555555",
+    ]
+  }
+
+  expect_failures = [var.sealing_kms_key_arns]
+}

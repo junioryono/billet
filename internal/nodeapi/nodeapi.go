@@ -188,7 +188,7 @@ const (
 	MinVersion = 12
 
 	// Version is the newest wire this build speaks, and the one it prefers.
-	Version = 88
+	Version = 89
 
 	// VersionNodeRelease is the version from which a registration names the
 	// node's release.
@@ -1166,6 +1166,25 @@ const (
 	// old to start an agent. No wire body changed. MinVersion does not move.
 	VersionAgentStart = 87
 
+	// VersionBuildRegistries is the version from which an application's build reaches the
+	// container registries its declaration names in build.registries (#1513), each by the
+	// hosts config.RegistryHosts lists, and from which golden_held's answer for a build unfit
+	// at its hold names what its build's resolver refused (GoldenHold.Refused), read from the
+	// node's own record of the build's guest.
+	//
+	// REFUSED, A DECLARATION NAMING REGISTRIES: an older node's strict decoder refuses the
+	// declaration's new field unread, so the plane fails such a build in words rather than
+	// launch it there; and a node at it refuses an application naming registries on a
+	// registration that negotiated below it, answering a golden_build not attempted.
+	// REPORTED, THE REFUSED NAMES: a node stops sending them to an older plane, whose strict
+	// decoder would refuse the whole answer, and its golden fails without them. MinVersion
+	// does not move.
+	//
+	// THE REGISTRIES' NAMES ARE THIS WIRE'S (config.Registries): a node holds a declaration to
+	// them strictly, so a billet that names another registry takes a wire step of its own for
+	// it, as this one did, and Wire answers it for a declaration naming it.
+	VersionBuildRegistries = 88
+
 	// VersionHomePersist is the version from which a workspace's start carries the
 	// directories its owner's home persists (HomeDelivery.Persist, #1339), which the node
 	// names to its guest beside the home's kind, and from which a node answers a start
@@ -1176,7 +1195,7 @@ const (
 	// starts all the same; an older node would drop the list it decodes leniently. A node
 	// zeroes the answer below it, which an older plane's strict decoder would refuse.
 	// MinVersion does not move.
-	VersionHomePersist = 88
+	VersionHomePersist = 89
 )
 
 // UpgradeClaimEvery is how often a node reports its host's upgrade claim: often

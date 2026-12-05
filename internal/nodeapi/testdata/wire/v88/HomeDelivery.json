@@ -27,8 +27,5 @@
     "path": "HomeDelivery.ceph.path",
     "entity": "HomeDelivery.ceph.entity",
     "key": "HomeDelivery.ceph.key"
-  },
-  "persist": [
-    "HomeDelivery.persist[0]"
-  ]
+  }
 }

@@ -113,10 +113,7 @@
             "path": "WorkspaceCommand.deliveries[0].home.ceph.path",
             "entity": "WorkspaceCommand.deliveries[0].home.ceph.entity",
             "key": "WorkspaceCommand.deliveries[0].home.ceph.key"
-          },
-          "persist": [
-            "WorkspaceCommand.deliveries[0].home.persist[0]"
-          ]
+          }
         }
       }
     ],
@@ -154,17 +151,17 @@
         "path": "WorkspaceCommand.home.ceph.path",
         "entity": "WorkspaceCommand.home.ceph.entity",
         "key": "WorkspaceCommand.home.ceph.key"
-      },
-      "persist": [
-        "WorkspaceCommand.home.persist[0]"
-      ]
+      }
     },
     "application": {
       "declaration": "WorkspaceCommand.application.declaration",
       "commit": "WorkspaceCommand.application.commit",
       "digest": "WorkspaceCommand.application.digest",
       "repository": "WorkspaceCommand.application.repository",
-      "repository_id": 151875787
+      "repository_id": 151875787,
+      "build_hosts": [
+        "WorkspaceCommand.application.build_hosts[0]"
+      ]
     },
     "cleared_tokens": [
       {
@@ -315,10 +312,7 @@
             "path": "WorkspaceCommand.deliveries[0].home.ceph.path",
             "entity": "WorkspaceCommand.deliveries[0].home.ceph.entity",
             "key": "WorkspaceCommand.deliveries[0].home.ceph.key"
-          },
-          "persist": [
-            "WorkspaceCommand.deliveries[0].home.persist[0]"
-          ]
+          }
         }
       }
     ],
@@ -355,17 +349,17 @@
         "path": "WorkspaceCommand.home.ceph.path",
         "entity": "WorkspaceCommand.home.ceph.entity",
         "key": "WorkspaceCommand.home.ceph.key"
-      },
-      "persist": [
-        "WorkspaceCommand.home.persist[0]"
-      ]
+      }
     },
     "application": {
       "declaration": "WorkspaceCommand.application.declaration",
       "commit": "WorkspaceCommand.application.commit",
       "digest": "WorkspaceCommand.application.digest",
       "repository": "WorkspaceCommand.application.repository",
-      "repository_id": 151875787
+      "repository_id": 151875787,
+      "build_hosts": [
+        "WorkspaceCommand.application.build_hosts[0]"
+      ]
     },
     "cleared_tokens": [
       {
@@ -517,10 +511,7 @@
             "path": "WorkspaceCommand.deliveries[0].home.ceph.path",
             "entity": "WorkspaceCommand.deliveries[0].home.ceph.entity",
             "key": "WorkspaceCommand.deliveries[0].home.ceph.key"
-          },
-          "persist": [
-            "WorkspaceCommand.deliveries[0].home.persist[0]"
-          ]
+          }
         }
       }
     ],
@@ -557,17 +548,17 @@
         "path": "WorkspaceCommand.home.ceph.path",
         "entity": "WorkspaceCommand.home.ceph.entity",
         "key": "WorkspaceCommand.home.ceph.key"
-      },
-      "persist": [
-        "WorkspaceCommand.home.persist[0]"
-      ]
+      }
     },
     "application": {
       "declaration": "WorkspaceCommand.application.declaration",
       "commit": "WorkspaceCommand.application.commit",
       "digest": "WorkspaceCommand.application.digest",
       "repository": "WorkspaceCommand.application.repository",
-      "repository_id": 151875787
+      "repository_id": 151875787,
+      "build_hosts": [
+        "WorkspaceCommand.application.build_hosts[0]"
+      ]
     },
     "cleared_tokens": [
       {
@@ -719,10 +710,7 @@
             "path": "WorkspaceCommand.deliveries[0].home.ceph.path",
             "entity": "WorkspaceCommand.deliveries[0].home.ceph.entity",
             "key": "WorkspaceCommand.deliveries[0].home.ceph.key"
-          },
-          "persist": [
-            "WorkspaceCommand.deliveries[0].home.persist[0]"
-          ]
+          }
         }
       }
     ],
@@ -759,17 +747,17 @@
         "path": "WorkspaceCommand.home.ceph.path",
         "entity": "WorkspaceCommand.home.ceph.entity",
         "key": "WorkspaceCommand.home.ceph.key"
-      },
-      "persist": [
-        "WorkspaceCommand.home.persist[0]"
-      ]
+      }
     },
     "application": {
       "declaration": "WorkspaceCommand.application.declaration",
       "commit": "WorkspaceCommand.application.commit",
       "digest": "WorkspaceCommand.application.digest",
       "repository": "WorkspaceCommand.application.repository",
-      "repository_id": 151875787
+      "repository_id": 151875787,
+      "build_hosts": [
+        "WorkspaceCommand.application.build_hosts[0]"
+      ]
     },
     "cleared_tokens": [
       {
@@ -922,10 +910,7 @@
             "path": "WorkspaceCommand.deliveries[0].home.ceph.path",
             "entity": "WorkspaceCommand.deliveries[0].home.ceph.entity",
             "key": "WorkspaceCommand.deliveries[0].home.ceph.key"
-          },
-          "persist": [
-            "WorkspaceCommand.deliveries[0].home.persist[0]"
-          ]
+          }
         }
       }
     ],
@@ -962,17 +947,17 @@
         "path": "WorkspaceCommand.home.ceph.path",
         "entity": "WorkspaceCommand.home.ceph.entity",
         "key": "WorkspaceCommand.home.ceph.key"
-      },
-      "persist": [
-        "WorkspaceCommand.home.persist[0]"
-      ]
+      }
     },
     "application": {
       "declaration": "WorkspaceCommand.application.declaration",
       "commit": "WorkspaceCommand.application.commit",
       "digest": "WorkspaceCommand.application.digest",
       "repository": "WorkspaceCommand.application.repository",
-      "repository_id": 151875787
+      "repository_id": 151875787,
+      "build_hosts": [
+        "WorkspaceCommand.application.build_hosts[0]"
+      ]
     },
     "cleared_tokens": [
       {

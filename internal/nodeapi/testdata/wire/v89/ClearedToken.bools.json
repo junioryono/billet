@@ -1,0 +1,6 @@
+{
+  "ClearedToken.revoked": {
+    "fingerprint": "ClearedToken.fingerprint",
+    "revoked": true
+  }
+}
