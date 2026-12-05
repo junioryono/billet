@@ -1,6 +1,7 @@
 package nodeplane
 
 import (
+	"fmt"
 	"log/slog"
 	"strings"
 	"testing"
@@ -115,6 +116,86 @@ func TestACephFSKeyIsHandedOnlyToAProcessAtItsWire(t *testing.T) {
 	}
 
 	register("at", nodeapi.VersionPlaneHomes)
+	answered = send()
+
+	cmd, took, err := p.Poll(t.Context(), "n1", "at")
+	if err != nil || !took || cmd.Workspace == nil || !cmd.Workspace.Deliveries.Has(nodeapi.DeliveryHome) {
+		t.Fatalf("a process at the wire polled %+v, %t, %v, want the home", cmd, took, err)
+	}
+
+	if err := p.Result("n1", "at", nodeapi.CommandResult{ID: cmd.ID, OK: true}); err != nil {
+		t.Fatalf("result: %v", err)
+	}
+
+	if res := <-answered; !res.OK {
+		t.Fatalf("the delivered home answered %+v", res)
+	}
+}
+
+// A HOME'S PERSISTED DIRECTORIES ARE HANDED ONLY TO A PROCESS AT THE WIRE THAT NAMES THEM TO
+// ITS GUEST (VersionHomePersist, #1339), checked when the command is taken: one a version
+// behind would drop them unsaid.
+func TestAHomesPersistedDirectoriesAreHandedOnlyToAProcessAtTheirWire(t *testing.T) {
+	t.Parallel()
+
+	p := New(slog.New(slog.DiscardHandler), deployment, time.Minute, WithRegistrar(&recordingRegistrar{}),
+		WithCommandTimeout(5*time.Second))
+	p.SetPollWindowForTest(50 * time.Millisecond)
+
+	register := func(incarnation string, version int) {
+		t.Helper()
+
+		node := releasedNode()
+		node.Provider = config.ProviderFirecracker
+		node.Version, node.MinVersion, node.Incarnation = version, nodeapi.MinVersion, incarnation
+		node.Workspaces = &nodeapi.WorkspaceCapability{Runs: true,
+			Homes: []nodeapi.HomeBackend{{Kind: config.HomesCephFS}}}
+
+		if _, err := p.Register(t.Context(), node); err != nil {
+			t.Fatalf("register %s: %v", incarnation, err)
+		}
+	}
+
+	deliver := nodeapi.WorkspaceCommand{Compute: "c1", Workspace: "w1", Repository: "acme/web", Snapshot: "gold-1",
+		Network: &nodeapi.WorkspaceNetwork{Allow: []string{}, PreviewPorts: []uint16{}},
+		Deliveries: nodeapi.WorkspaceDeliveries{{Kind: nodeapi.DeliveryHome, Home: &nodeapi.HomeDelivery{
+			Backend: config.HomesCephFS, Owner: nodeapi.HomeOwner{Org: 42, User: 7}, Persist: []string{".aws/sso"},
+			Ceph: &nodeapi.CephHomeDelivery{FSID: "3ca15a40-d93c-4e23-8289-ff75d0d39b85",
+				Monitors: []string{"10.20.0.5:3300"}, FS: "homes", Path: "/volumes/billet/h1/x",
+				Entity: "billet-home-homes-billet-h1-c1", Key: nodeapi.NewCredential("AQBzZWNyZXR0aRAAMDEyMzQ1Njc4OWFiY2RlZg==")},
+		}}}}
+
+	send := func() chan nodeapi.CommandResult {
+		answered := make(chan nodeapi.CommandResult, 1)
+
+		go func() {
+			res, _, err := p.WorkspaceCommand(t.Context(), "n1", nodeapi.CommandWorkspaceDeliver, deliver,
+				WorkspaceDispatch{})
+			if err != nil {
+				res.Error = err.Error()
+			}
+
+			answered <- res
+		}()
+
+		waitForQueued(t, p, "n1")
+
+		return answered
+	}
+
+	register("behind", nodeapi.VersionHomePersist-1)
+	answered := send()
+
+	if cmd, took, err := p.Poll(t.Context(), "n1", "behind"); err != nil || took {
+		t.Fatalf("a process a version behind was handed %s, %t, %v", cmd.Kind, took, err)
+	}
+
+	if res := <-answered; res.OK || !strings.Contains(res.Error, fmt.Sprintf("this command needs %d",
+		nodeapi.VersionHomePersist)) {
+		t.Fatalf("a list a process a version behind was not handed answered %+v, want its wire named", res)
+	}
+
+	register("at", nodeapi.VersionHomePersist)
 	answered = send()
 
 	cmd, took, err := p.Poll(t.Context(), "n1", "at")

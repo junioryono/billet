@@ -346,8 +346,8 @@ func (r HomePersistRefusal) Describe(golden string) string {
 	switch r {
 	case HomePersistNodePredates:
 		return "home persists nothing: its start carried no list, its node older than the persisted directories " +
-			"when it was sent; a tool's sign-in here stays in this workspace until it is created again on an " +
-			"upgraded node"
+			"when the start was composed; a tool's sign-in here stays in this workspace until it is created again " +
+			"on an upgraded node"
 	case HomePersistGoldenPredates:
 		return "home persists nothing: the golden " + golden + " predates the persisted directories; rebuild it " +
 			"from a newer image and start the workspace from the new golden"

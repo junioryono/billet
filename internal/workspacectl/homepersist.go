@@ -13,8 +13,8 @@ import (
 // launch's or a fork's home to a node at the wire that names them to its guest, whose start
 // links each from the workspace account's ~ into the home. Never a reason to end a start: a
 // workspace whose node or golden predates them runs with each on its own disk, and its row
-// says why. An empty row says only that its start named them to a guest that reads them (or
-// none are configured): whether each was linked is the guest's word, in its own log.
+// says why. An empty row is no refusal recorded, never a link: whether each was linked is
+// the guest's word, in its own log.
 
 // homePersistOf is the directories the deployment's homes persist, none without homes.
 func homePersistOf(cfg *config.WorkspacesConfig) []string {

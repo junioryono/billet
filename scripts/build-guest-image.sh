@@ -2026,11 +2026,15 @@ check_home() {
 # nothing; a home that is not mounted links nothing (billet holds the home to its mount, so
 # nothing here touches it); and a link that cannot be made is said and the workspace goes
 # on. BOUNDED, since what runs before the checkout service and the terminal must end: a
-# hard-mounted home whose node's tunnel stalls would otherwise hold them for as long, so
-# billet is ended after a minute, its uninterruptible wait on the home a killable one. A read
-# that got no answer is asked again after a fresh token, as the home's is.
+# hard-mounted home whose node's tunnel stalls would otherwise hold them for as long. billet
+# runs in the background writing to a file of root's on the guest's own /run, never a pipe
+# this shell waits to close, and the shell stops waiting at the bound whatever billet does,
+# killing it (its wait on the home a killable one) and going on; an entry with no line said
+# by then is one whose outcome is unknown. A read that got no answer is asked again after a
+# fresh token, as the home's is.
 persist_home() {
-	local billet=${GUEST_BILLET:-/usr/libexec/billet/billet} persist persist_read persisted persist_line persist_status
+	local billet=${GUEST_BILLET:-/usr/libexec/billet/billet} persist persist_read persist_line persist_status
+	local persist_out=${BILLET_PERSIST_OUT:-/run/billet/persist.out} persist_pid persist_waited=0
 	if [ ! -x "$billet" ]; then
 		return 0
 	fi
@@ -2046,15 +2050,35 @@ persist_home() {
 	if [ "$persist_read" -ne 0 ] || [ -z "$persist" ]; then
 		return 0
 	fi
-	persist_status=0
-	persisted=$(timeout -k 5 "${BILLET_PERSIST_BOUND:-60}" setpriv --reuid=runner --regid=runner --init-groups \
-		--inh-caps=-all -- env -i PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
-		"$billet" guest home persist --entries "$persist" 2>&1) || persist_status=$?
+	# A FILE OF ITS OWN, made new: nothing an earlier start left is read as this one's.
+	if ! mkdir -p "${persist_out%/*}" || ! rm -f "$persist_out" || ! (umask 077 && : >"$persist_out"); then
+		log "the directories the owner's home persists were not linked: their outcome could not be written"
+		return 0
+	fi
+	setpriv --reuid=runner --regid=runner --init-groups --inh-caps=-all -- \
+		env -i PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
+		"$billet" guest home persist --entries "$persist" >"$persist_out" 2>&1 &
+	persist_pid=$!
+	persist_status=
+	while [ "$persist_waited" -lt "${BILLET_PERSIST_BOUND:-60}" ]; do
+		if ! kill -0 "$persist_pid" 2>/dev/null; then
+			persist_status=0
+			wait "$persist_pid" || persist_status=$?
+			break
+		fi
+		sleep 1
+		persist_waited=$((persist_waited + 1))
+	done
+	if [ -z "$persist_status" ]; then
+		# NOT WAITED FOR: one in a wait the kill cannot end yet holds nothing of this start.
+		kill -KILL "$persist_pid" 2>/dev/null || true
+	fi
 	while IFS= read -r persist_line; do
 		[ -z "$persist_line" ] || log "$persist_line"
-	done <<<"$persisted"
-	if [ "$persist_status" -eq 124 ] || [ "$persist_status" -eq 137 ]; then
-		log "the directories the owner's home persists were not all linked within the bound; its home did not answer, and only those said above are linked"
+	done <"$persist_out"
+	rm -f "$persist_out"
+	if [ -z "$persist_status" ]; then
+		log "the directories the owner's home persists were not all linked within the bound: its home did not answer, and an entry with no line above is unknown"
 	elif [ "$persist_status" -ne 0 ]; then
 		log "the directories the owner's home persists were not linked"
 	fi

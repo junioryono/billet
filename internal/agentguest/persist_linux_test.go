@@ -243,9 +243,18 @@ func TestEachOutcomeIsReportedAsItIsHad(t *testing.T) {
 	var reported []PersistOutcome
 
 	out, err := PersistHome(f.home, f.own, []string{".aws/sso", ".kube", ".docker"}, func(o PersistOutcome) {
-		// WHEN .docker IS REPORTED, .aws/sso'S LINK IS ALREADY MADE, and .docker's is too.
 		if _, err := os.Lstat(filepath.Join(f.own, o.Entry)); err != nil {
 			t.Errorf("%s is reported before anything is at it: %v", o.Entry, err)
+		}
+
+		// BEFORE THE NEXT ENTRY IS BEGUN: when .aws/sso is reported, nothing of .docker's is
+		// made, in ~ or in the home.
+		if o.Entry == ".aws/sso" {
+			for _, p := range []string{filepath.Join(f.own, ".docker"), filepath.Join(f.home, "persist", ".docker")} {
+				if _, err := os.Lstat(p); !errors.Is(err, os.ErrNotExist) {
+					t.Errorf("%s is there when .aws/sso is reported: %v", p, err)
+				}
+			}
 		}
 
 		reported = append(reported, o)

@@ -220,6 +220,14 @@ func (p *Plane) WorkspaceCommand(
 			if d.Home.Backend == config.HomesCephFS {
 				pend.minWire = max(pend.minWire, nodeapi.VersionPlaneHomes)
 			}
+
+			// THE DIRECTORIES IT PERSISTS ONLY TO A PROCESS THAT NAMES THEM TO ITS GUEST
+			// (VersionHomePersist, #1339): an older one decodes the command leniently and
+			// would drop them, starting a guest whose sign-ins stay on its own disk with
+			// nothing said.
+			if len(d.Home.Persist) > 0 {
+				pend.minWire = max(pend.minWire, nodeapi.VersionHomePersist)
+			}
 		}
 	}
 

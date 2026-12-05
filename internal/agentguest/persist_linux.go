@@ -59,8 +59,9 @@ const beneath = unix.RESOLVE_BENEATH | unix.RESOLVE_NO_SYMLINKS | unix.RESOLVE_N
 // alone, so what it races (a directory renamed under it, say) is the account's own doing,
 // which could already write anywhere this does.
 //
-// EACH OUTCOME IS HANDED TO report AS IT IS HAD, before the next entry is begun, so a caller
-// ended part way (a home that stopped answering) has said every link it made.
+// EACH OUTCOME IS HANDED TO report AS IT IS HAD, before the next entry is begun, so what a
+// caller ended part way (a home that stopped answering) said is made; one ended between a
+// link and its report leaves that link unsaid, an outcome its caller reads as unknown.
 func PersistHome(home, accountHome string, entries []string, report func(PersistOutcome)) ([]PersistOutcome, error) {
 	if persistEUID() == 0 {
 		return nil, errors.New("agentguest: a home's persisted directories are linked as the workspace's account, " +
@@ -194,27 +195,33 @@ func makeBeneath(dir int, rel string) (int, string) {
 }
 
 // holdPrivate holds the home's directory for an entry, open at dir, to 0700, as mkdirat
-// made it: one found otherwise (made by an earlier hand, or changed since) is put back where
-// the account may, and is failed where it may not, as on an EFS home whose access point's
-// uid the guest's account is not, so a tool is never pointed at a directory it cannot
-// write, or one others may read.
+// made it, and to one the account may use: one found otherwise (made by an earlier hand, or
+// changed since) is put back where the account may, and failed where it may not, as on a
+// CephFS home where another uid made it; and one the account cannot read, write and search,
+// whatever its mode, is failed, so a tool is never pointed at a directory it cannot write, or
+// one others may read. On an EFS home every inode is the access point's uid, whose rights
+// the server judges, so none of it arises there.
 func holdPrivate(dir int) string {
 	var st unix.Stat_t
 	if err := unix.Fstat(dir, &st); err != nil {
 		return PersistFailed
 	}
 
-	if st.Mode&0o7777 == 0o700 {
-		return ""
+	if st.Mode&0o7777 != 0o700 {
+		// THROUGH THE HANDLE'S OWN MAGIC LINK, which names the inode it holds and no path:
+		// fchmod refuses an O_PATH handle.
+		if err := unix.Chmod("/proc/self/fd/"+strconv.Itoa(dir), 0o700); err != nil {
+			return PersistFailed
+		}
+
+		if err := unix.Fstat(dir, &st); err != nil || st.Mode&0o7777 != 0o700 {
+			return PersistFailed
+		}
 	}
 
-	// THROUGH THE HANDLE'S OWN MAGIC LINK, which names the inode it holds and no path: fchmod
-	// refuses an O_PATH handle.
-	if err := unix.Chmod("/proc/self/fd/"+strconv.Itoa(dir), 0o700); err != nil {
-		return PersistFailed
-	}
-
-	if err := unix.Fstat(dir, &st); err != nil || st.Mode&0o7777 != 0o700 {
+	// THE ACCOUNT'S OWN USE OF IT, by the handle itself and as the filesystem judges it (the
+	// server's ACCESS on NFS): a mode of 0700 says nothing of whose it is.
+	if err := unix.Faccessat2(dir, "", unix.R_OK|unix.W_OK|unix.X_OK, unix.AT_EMPTY_PATH|unix.AT_EACCESS); err != nil {
 		return PersistFailed
 	}
 

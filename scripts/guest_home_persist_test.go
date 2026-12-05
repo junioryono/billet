@@ -13,9 +13,10 @@ import (
 // THE HOME'S PERSISTED DIRECTORIES ARE LINKED AS THE ACCOUNT, ONLY WHEN THE HOST NAMES THEM,
 // WITHIN A BOUND (#1339): no key asks nothing of billet, a read that got no answer is asked
 // again after a fresh token, billet runs through setpriv as runner with an environment built
-// from nothing under timeout, the list as the host wrote it, and a refusal or a run past the
-// bound is said while the workspace's branch goes on. Nothing here touches the home itself:
-// billet holds it to its mount.
+// from nothing, in the background into a file, the list as the host wrote it, and a refusal
+// or a billet that never ends is said, every line it wrote first, while the workspace's
+// branch goes on past the bound. Nothing here touches the home itself: billet holds it to
+// its mount.
 func TestTheWorkspaceLinksItsHomesPersistedDirectoriesAsItsAccount(t *testing.T) {
 	t.Parallel()
 
@@ -23,13 +24,13 @@ func TestTheWorkspaceLinksItsHomesPersistedDirectoriesAsItsAccount(t *testing.T)
 
 	const list = `[".aws/sso"]`
 
-	run := "timeout -k 5 60 setpriv --reuid=runner --regid=runner --init-groups --inh-caps=-all -- env -i " +
+	run := "setpriv --reuid=runner --regid=runner --init-groups --inh-caps=-all -- env -i " +
 		"PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin BILLET guest home persist --entries " + list
 
 	for _, tc := range []struct {
 		name string
 		// persist is what the metadata says, "" for no such key and "?-" a read that got no
-		// answer first; status is what billet ends with.
+		// answer first; status is what billet ends with, "hang" for a billet that never ends.
 		persist, status string
 		calls           []string
 		said            string
@@ -41,10 +42,9 @@ func TestTheWorkspaceLinksItsHomesPersistedDirectoriesAsItsAccount(t *testing.T)
 			calls: []string{"fetch home-persist", "remint", "fetch home-persist", run}, said: "persisted .aws/sso"},
 		{name: "a billet that refuses", persist: list, status: "1", calls: []string{"fetch home-persist", run},
 			said: "the home is not mounted"},
-		{name: "a billet past the bound", persist: list, status: "124", calls: []string{"fetch home-persist", run},
-			said: "within the bound"},
-		{name: "a billet killed at the bound", persist: list, status: "137", calls: []string{"fetch home-persist", run},
-			said: "within the bound"},
+		{name: "a billet that never ends", persist: list, status: "hang", calls: []string{"fetch home-persist", run},
+			said: "persisted .aws/sso\nbillet-agent: the directories the owner's home persists were not all linked " +
+				"within the bound"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
@@ -69,7 +69,7 @@ remint() {
 	echo remint >>"$CALLS"
 	: >"$REMINTED"
 }
-sleep() { :; }
+sleep() { command sleep 0.02; }
 fetch() {
 	echo "fetch $1" >>"$CALLS"
 	[ "$1" = home-persist ] || return 3
@@ -83,11 +83,15 @@ fetch() {
 	[ -n "$value" ] || return 3
 	printf '%s' "$value"
 }
-timeout() {
-	echo "timeout ${*//$GUEST_BILLET/BILLET}" >>"$CALLS"
+setpriv() {
+	echo "setpriv ${*//$GUEST_BILLET/BILLET}" >>"$CALLS"
 	case "$STATUS" in
 	0) echo "persisted .aws/sso" ;;
 	1) echo "billet guest home persist: the home is not mounted" >&2 ;;
+	hang)
+		echo "persisted .aws/sso"
+		while :; do command sleep 0.01; done
+		;;
 	esac
 	return "$STATUS"
 }
@@ -98,8 +102,9 @@ echo after >>"$CALLS"
 
 			said := filepath.Join(dir, "said")
 			cmd := exec.CommandContext(t.Context(), "bash", "-c", script)
+			out := filepath.Join(dir, "run", "persist.out")
 			cmd.Env = append(os.Environ(), "CALLS="+calls, "SAID="+said, "PERSIST="+tc.persist, "STATUS="+tc.status,
-				"GUEST_BILLET="+billet, "REMINTED="+filepath.Join(dir, "reminted"))
+				"GUEST_BILLET="+billet, "REMINTED="+filepath.Join(dir, "reminted"), "BILLET_PERSIST_OUT="+out)
 
 			if out, err := cmd.CombinedOutput(); err != nil {
 				t.Fatalf("the block failed the workspace's branch: %v\n%s", err, out)
@@ -113,6 +118,11 @@ echo after >>"$CALLS"
 			got := strings.Split(strings.TrimSpace(string(raw)), "\n")
 			if want := append(slices.Clone(tc.calls), "after"); !slices.Equal(got, want) {
 				t.Errorf("the block did %q, want %q", got, want)
+			}
+
+			// ITS OUTCOME'S FILE IS GONE, read whole.
+			if _, err := os.Lstat(out); !errors.Is(err, os.ErrNotExist) {
+				t.Errorf("the outcome's file is left: %v", err)
 			}
 
 			// NOTHING SAID IS NO FILE AT ALL.

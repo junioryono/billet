@@ -48,7 +48,8 @@ func homePersist(env cli.Env, args []string) error {
 		*accountHome = u.HomeDir
 	}
 
-	// EACH LINE AS IT IS HAD, so a run its start ends at the bound has said every link it made.
+	// EACH LINE AS IT IS HAD, so every link a run its start ends at the bound said is made;
+	// an entry it said nothing of is unknown.
 	if _, err := agentguest.PersistHome(*home, *accountHome, list, func(o agentguest.PersistOutcome) {
 		if o.Persisted() {
 			fmt.Fprintf(env.Stdout, "persisted %s\n", o.Entry)

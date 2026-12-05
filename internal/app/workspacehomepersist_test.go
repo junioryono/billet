@@ -73,7 +73,9 @@ func TestAStartCarriesItsHomesPersistedDirectoriesAndSaysWhyNot(t *testing.T) {
 			floor := wire.floors[nodeapi.CommandWorkspaceLaunch]
 			wire.mu.Unlock()
 
-			if carried := len(tc.carried) > 0; carried != (floor >= nodeapi.VersionHomePersist) {
+			// EXACTLY THE WIRE THAT CARRIES IT, nothing of this start's raising it further.
+			if carried := len(tc.carried) > 0; (carried && floor != nodeapi.VersionHomePersist) ||
+				(!carried && floor >= nodeapi.VersionHomePersist) {
 				t.Errorf("the launch carrying %q was dispatched at a floor of %d", tc.carried, floor)
 			}
 
