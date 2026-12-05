@@ -155,11 +155,20 @@ func reportRunsAsOwner(cfg *config.Config) error {
 }
 
 // NewAllocator is the capacity allocator an operator command works with over a
-// ledger it opened: the control plane's own limits and tiers, so a command and
-// the plane it runs beside never disagree about what the deployment may hold.
-// cfg must have a server section.
+// ledger it opened: the control plane's own limits, tiers and placement policies
+// (placementPolicies), so a command and the plane it runs beside never disagree
+// about what the deployment may hold or where. cfg must have a server section.
 func NewAllocator(cfg *config.Config, db *state.DB) (*alloc.Allocator, error) {
-	return alloc.New(db, allocatorLimits(cfg), cfg.Tiers)
+	return alloc.New(db, allocatorLimits(cfg), cfg.Tiers, placementPolicies(cfg)...)
+}
+
+// placementPolicies are what a deployment's configuration says of where work may be placed,
+// beyond its limits, which every allocator built from it holds, the control plane's and an
+// operator command's alike: an operator's `billet workspaces goldens build --browser` places a
+// browser golden by them as the plane would (server.browsers.sites). Not server.placement, which
+// orders the plane's own choices among the hosts these admit and is its alone.
+func placementPolicies(cfg *config.Config) []alloc.Option {
+	return []alloc.Option{alloc.WithOwnAddressRequired(ownAddressRequired(cfg)), alloc.WithBrowserSites(browserSites(cfg))}
 }
 
 // ownAddressRequired says whether cfg places a workspace only on a node that refuses its own
@@ -167,6 +176,15 @@ func NewAllocator(cfg *config.Config, db *state.DB) (*alloc.Allocator, error) {
 func ownAddressRequired(cfg *config.Config) bool {
 	return cfg != nil && cfg.Server != nil && cfg.Server.Workspaces != nil &&
 		cfg.Server.Workspaces.Network != nil && cfg.Server.Workspaces.Network.RequireOwnAddress
+}
+
+// browserSites is server.browsers.sites, nil for every site.
+func browserSites(cfg *config.Config) []string {
+	if cfg == nil || cfg.Server == nil || cfg.Server.Browsers == nil {
+		return nil
+	}
+
+	return cfg.Server.Browsers.Sites
 }
 
 // allocatorLimits is what a deployment's configuration lets the allocator
