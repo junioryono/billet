@@ -10,11 +10,7 @@
         "fingerprint": "WorkspaceResult.hold.tokens[0].fingerprint",
         "expires_at": "2042-07-14T02:38:58Z"
       }
-    ],
-    "refused": [
-      "WorkspaceResult.hold.refused[0]"
-    ],
-    "refused_incomplete": true
+    ]
   },
   "stopped": true,
   "nothing_started": true,

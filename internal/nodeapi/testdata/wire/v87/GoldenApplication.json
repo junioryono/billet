@@ -3,8 +3,5 @@
   "commit": "GoldenApplication.commit",
   "digest": "GoldenApplication.digest",
   "repository": "GoldenApplication.repository",
-  "repository_id": 668905129,
-  "build_hosts": [
-    "GoldenApplication.build_hosts[0]"
-  ]
+  "repository_id": 668905129
 }

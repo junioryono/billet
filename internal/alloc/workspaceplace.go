@@ -69,7 +69,7 @@ const ApplicationGoldenWireVersion = 86
 // build.registries is placed on (nodeapi.VersionBuildRegistries, #1513, mirrored and held
 // equal by the same test): an older node refuses the declaration unread, so its build would
 // only ever fail there.
-const RegistriesGoldenWireVersion = 87
+const RegistriesGoldenWireVersion = 88
 
 // SuspendsWireVersion is the oldest wire a registration says it suspends at
 // (nodeapi.VersionSealedSuspends, mirrored for the same reason and held equal by the same

@@ -70,7 +70,8 @@ func TestABuildNamingRegistriesIsLaunchedOnlyWhereTheyAreReached(t *testing.T) {
 	unplaced := newAppBuildOver(t, nodeapi.VersionBuildRegistries-1, dockerHubCeiling())
 
 	if _, _, err := unplaced.a.RequestGoldenBuild(t.Context(), declaringDockerHub(t)); !errors.Is(err, alloc.ErrNoCapacity) ||
-		!strings.Contains(err.Error(), "no host that builds goldens at wire 87 or newer has") {
+		!strings.Contains(err.Error(), fmt.Sprintf("no host that builds goldens at wire %d or newer has",
+			nodeapi.VersionBuildRegistries)) {
 		t.Errorf("a build naming registries with only a host below their wire: RequestGoldenBuild = %v, want "+
 			"no capacity", err)
 	}
@@ -86,7 +87,8 @@ func TestABuildNamingRegistriesIsLaunchedOnlyWhereTheyAreReached(t *testing.T) {
 	below.pass(t)
 
 	if got := below.golden(t, g.ID); got.State != workspace.GoldenFailed ||
-		!strings.Contains(got.Detail, "names build.registries, and its host's node process speaks wire 86, below the 87") ||
+		!strings.Contains(got.Detail, fmt.Sprintf("names build.registries, and its host's node process speaks "+
+			"wire %d, below the %d", nodeapi.VersionBuildRegistries-1, nodeapi.VersionBuildRegistries)) ||
 		below.wire.count(nodeapi.CommandGoldenBuild) != 0 {
 		t.Errorf("registries below the wire: the golden is %s (%q), %d launches", got.State, got.Detail,
 			below.wire.count(nodeapi.CommandGoldenBuild))

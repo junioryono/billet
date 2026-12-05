@@ -13,11 +13,6 @@ WorkspaceResult.hold.tokens tag omitempty
 WorkspaceResult.hold.tokens slice
 WorkspaceResult.hold.tokens[].fingerprint string
 WorkspaceResult.hold.tokens[].expires_at time
-WorkspaceResult.hold.refused tag omitempty
-WorkspaceResult.hold.refused slice
-WorkspaceResult.hold.refused[] string
-WorkspaceResult.hold.refused_incomplete tag omitempty
-WorkspaceResult.hold.refused_incomplete bool
 WorkspaceResult.stopped tag omitempty
 WorkspaceResult.stopped bool
 WorkspaceResult.nothing_started tag omitempty

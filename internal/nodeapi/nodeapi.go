@@ -188,7 +188,7 @@ const (
 	MinVersion = 12
 
 	// Version is the newest wire this build speaks, and the one it prefers.
-	Version = 87
+	Version = 88
 
 	// VersionNodeRelease is the version from which a registration names the
 	// node's release.
@@ -1154,6 +1154,18 @@ const (
 	// a node at it, as it did at VersionApplicationGolden. MinVersion does not move.
 	VersionApplicationStarts = 86
 
+	// VersionAgentStart is the version from which a node opens a relay stream on which a
+	// workspace's guest is asked its owner's start of its coding agent (#1462): the node writes
+	// the one request the open's kind names (start-agent or restart-agent) to the guest's checkout
+	// service, and the stream carries the guest's one answer alone, which the node never reads.
+	// It is the first stream that changes a guest, so the plane opens it once and never again
+	// for the same ask.
+	//
+	// REFUSED: the plane opens either kind only on a process at it (ErrChannelTooOld), and an
+	// older node refuses a kind it does not know (StreamUnknownKind), each answered as a node too
+	// old to start an agent. No wire body changed. MinVersion does not move.
+	VersionAgentStart = 87
+
 	// VersionBuildRegistries is the version from which an application's build reaches the
 	// container registries its declaration names in build.registries (#1513), each by the
 	// hosts config.RegistryHosts lists, and from which golden_held's answer for a build unfit
@@ -1163,14 +1175,15 @@ const (
 	// REFUSED, A DECLARATION NAMING REGISTRIES: an older node's strict decoder refuses the
 	// declaration's new field unread, so the plane fails such a build in words rather than
 	// launch it there; and a node at it refuses an application naming registries on a
-	// registration that negotiated below it, answering a golden_build not attempted. REPORTED, THE REFUSED NAMES: a node stops sending them to an older
-	// plane, whose strict decoder would refuse the whole answer, and its golden fails without
-	// them. MinVersion does not move.
+	// registration that negotiated below it, answering a golden_build not attempted.
+	// REPORTED, THE REFUSED NAMES: a node stops sending them to an older plane, whose strict
+	// decoder would refuse the whole answer, and its golden fails without them. MinVersion
+	// does not move.
 	//
 	// THE REGISTRIES' NAMES ARE THIS WIRE'S (config.Registries): a node holds a declaration to
 	// them strictly, so a billet that names another registry takes a wire step of its own for
 	// it, as this one did, and Wire answers it for a declaration naming it.
-	VersionBuildRegistries = 87
+	VersionBuildRegistries = 88
 )
 
 // UpgradeClaimEvery is how often a node reports its host's upgrade claim: often

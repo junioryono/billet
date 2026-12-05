@@ -2,6 +2,7 @@ package nodeclient
 
 import (
 	"context"
+	"fmt"
 	"slices"
 	"strings"
 	"testing"
@@ -73,7 +74,7 @@ func TestAnApplicationNamingRegistriesIsRefusedBelowItsWire(t *testing.T) {
 
 	res := execute(t.Context(), &unfitBuildCompute{}, cmd, false, nodeapi.VersionBuildRegistries-1)
 	if res.OK || res.Workspace == nil || !res.Workspace.NotAttempted ||
-		!strings.Contains(res.Error, "needs protocol 87") {
+		!strings.Contains(res.Error, fmt.Sprintf("needs protocol %d", nodeapi.VersionBuildRegistries)) {
 		t.Errorf("below the wire: answered %+v (%s), want not attempted", res.Workspace, res.Error)
 	}
 

@@ -43,8 +43,20 @@ func TestAShowSaysWhatItsAgentIsDoingAsItsGuestsWord(t *testing.T) {
 			says: []string{"its session is up (started again 2 times in a row after it ended unexpectedly)"}},
 		"exited by its owner": {agent: apiwire.AgentState{Read: apiwire.AgentRead, Session: "exited",
 			State: "finished", Exit: "deliberate"},
-			says: []string{"exited by its own choice", "is not started again", "systemctl restart " +
-				"billet-guest-coding-agent", "finished responding"}, not: []string{"times in a row"}},
+			says: []string{"exited by its own choice", "is not started again", "`billet ws agent start <workspace>` starts it " +
+				"again on its conversation", "finished responding"}, not: []string{"times in a row", "systemctl"}},
+		// #1462: THE LAST START ITS OWNER ASKED, and what became of it, its words outside the set quoted.
+		"an owner's start under way": {agent: apiwire.AgentState{Read: apiwire.AgentRead, Session: "up", State: "none",
+			StartRequest: strings.Repeat("5e", 16), StartOutcome: "starting"},
+			says: []string{"its last start asked is still being carried out"}},
+		"an owner's start that ended": {agent: apiwire.AgentState{Read: apiwire.AgentRead, Session: "exited",
+			State: "none", Exit: "crashed", StartRequest: strings.Repeat("5e", 16), StartOutcome: "ended"},
+			says: []string{"its last start asked ended as it started"}},
+		"an owner's start outside the set": {agent: apiwire.AgentState{Read: apiwire.AgentRead, Session: "up",
+			State: "none", StartRequest: strings.Repeat("5e", 16), StartOutcome: "done\nforged"},
+			says: []string{`"done\nforged"`}, not: []string{"\nforged"}},
+		"no owner's start": {agent: apiwire.AgentState{Read: apiwire.AgentRead, Session: "up", State: "none"},
+			not: []string{"last start"}},
 		"exited past its limit": {agent: apiwire.AgentState{Read: apiwire.AgentRead, Session: "exited", State: "none",
 			Exit: "unknown", Restarts: 5},
 			says: []string{"could not tell", "is not started again (it was started again 5 times in a row)"}},

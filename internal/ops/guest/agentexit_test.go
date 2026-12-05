@@ -127,7 +127,7 @@ func runningChild(t *testing.T, stop <-chan os.Signal, grace time.Duration) (int
 		// second after it starts, so a stop sent once it has is past the moment its command passes
 		// on at once a stop that came as it started.
 		e, err := runAgentChild(t.Context(), []string{"/bin/sh", "-c", `sleep 1; echo $$ >"$0"; exec sleep 30`, pidfile},
-			nil, nil, nil, nil, stop, grace)
+			nil, nil, nil, nil, stop, grace, time.Hour)
 		done <- childEnd{e, err}
 	}()
 
@@ -208,7 +208,7 @@ func TestEachStopIsPassedOn(t *testing.T) {
 		e, err := runAgentChild(t.Context(), []string{"/bin/sh", "-c",
 			`n=0; trap 'n=$((n+1)); : >"$1"; [ "$n" -ge 2 ] && exit 7' TERM; echo $$ >"$0"; i=0; ` +
 				`while [ "$i" -lt 1200 ]; do sleep 0.05; i=$((i+1)); done`, ready, took},
-			nil, nil, nil, nil, stop, 0)
+			nil, nil, nil, nil, stop, 0, time.Hour)
 		done <- childEnd{e, err}
 	}()
 
@@ -280,7 +280,7 @@ func TestACancelledCommandLineStopsItsAgentAtOnce(t *testing.T) {
 
 	go func() {
 		e, err := runAgentChild(ctx, []string{"/bin/sh", "-c", `echo $$ >"$0"; exec sleep 30`, pidfile}, nil, nil, nil,
-			nil, make(chan os.Signal, 1), time.Hour)
+			nil, make(chan os.Signal, 1), time.Hour, time.Hour)
 		done <- childEnd{e, err}
 	}()
 
@@ -359,7 +359,7 @@ func TestAStopBeforeTheAgentRunsStartsNone(t *testing.T) {
 	stop := make(chan os.Signal, 1)
 	stop <- syscall.SIGTERM
 
-	got, err := runAgentChild(t.Context(), []string{"/bin/sh", "-c", `: >"$0"`, ran}, nil, nil, nil, nil, stop, 0)
+	got, err := runAgentChild(t.Context(), []string{"/bin/sh", "-c", `: >"$0"`, ran}, nil, nil, nil, nil, stop, 0, time.Hour)
 	if err != nil || got != (agentExit{Stopped: true}) {
 		t.Errorf("a stopped command answered %+v (%v), want stopped", got, err)
 	}
@@ -475,14 +475,14 @@ func TestTheExecToldHowItsChildEnded(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
 
-			got, err := runAgentChild(t.Context(), c.argv, nil, nil, nil, nil, make(chan os.Signal, 1), 0)
+			got, err := runAgentChild(t.Context(), c.argv, nil, nil, nil, nil, make(chan os.Signal, 1), 0, time.Hour)
 			if err != nil || got != c.want {
 				t.Errorf("the child ended %+v (%v), want %+v", got, err, c.want)
 			}
 		})
 	}
 
-	if _, err := runAgentChild(t.Context(), []string{filepath.Join(t.TempDir(), "absent")}, nil, nil, nil, nil, nil, 0); err == nil {
+	if _, err := runAgentChild(t.Context(), []string{filepath.Join(t.TempDir(), "absent")}, nil, nil, nil, nil, nil, 0, time.Hour); err == nil {
 		t.Error("an agent that could not be started answered no error")
 	}
 }

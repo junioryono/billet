@@ -228,8 +228,9 @@ func TestBarrierVersionsAgree(t *testing.T) {
 			"the two would be placed an application's build whose guest's claim it takes without the stack's start",
 			VersionApplicationStarts, alloc.ApplicationGoldenWireVersion)
 	}
-	// THE REGISTRIES' NAMES ARE WIRE 87'S (#1513): a node holds a declaration to them strictly, so
-	// a billet naming another takes a wire step for it, and Wire answers that step for it.
+	// THE REGISTRIES' NAMES ARE VersionBuildRegistries' (#1513): a node holds a declaration to
+	// them strictly, so a billet naming another takes a wire step for it, and Wire answers that
+	// step for it.
 	if got := config.Registries(); !slices.Equal(got, []config.Registry{config.RegistryDockerHub,
 		config.RegistryGHCR, config.RegistryQuay, config.RegistryECRPublic}) {
 		t.Errorf("config.Registries() = %v, wire %d's are docker-hub, ghcr, quay and ecr-public: a registry "+

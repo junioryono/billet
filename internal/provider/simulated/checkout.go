@@ -15,7 +15,10 @@ import (
 // checkout service on guestcheckout.Port (ServeGuest), and these speak its real protocol,
 // so the plane, the wire and the node are proved against what a guest answers.
 
-var _ provider.CheckoutKeeper = (*Provider)(nil)
+var (
+	_ provider.CheckoutKeeper = (*Provider)(nil)
+	_ provider.AgentStarter   = (*Provider)(nil)
+)
 
 // workspaceInstance is instance when it is a workspace's VMM this deployment runs.
 func (p *Provider) workspaceInstance(instance string) (string, bool) {
@@ -44,6 +47,47 @@ func (p *Provider) OpenCheckoutReport(ctx context.Context, instance string) (io.
 
 	if _, err := io.WriteString(stream, guestcheckout.RequestReport+"\n"); err != nil {
 		return nil, errors.Join(fmt.Errorf("simulated: ask %s for its checkout: %w", instance, err), stream.Close())
+	}
+
+	return stream, nil
+}
+
+// OpenAgentStart asks instance's guest for its owner's start of its agent (#1462), a restart
+// when restart, and answers the connection its answer comes on, unread.
+func (p *Provider) OpenAgentStart(ctx context.Context, instance string, restart bool) (io.ReadWriteCloser, error) {
+	if _, ok := p.workspaceInstance(instance); !ok {
+		return nil, fmt.Errorf("simulated: %w: %s", provider.ErrNotWorkspace, instance)
+	}
+
+	request := guestcheckout.RequestStartAgent
+	if restart {
+		request = guestcheckout.RequestRestartAgent
+	}
+
+	stream, err := p.DialGuest(ctx, instance, guestcheckout.Port)
+	if err != nil {
+		return nil, err
+	}
+
+	// AN ASKER GONE ALREADY SENDS NOTHING: the request changes the guest.
+	if err := ctx.Err(); err != nil {
+		return nil, errors.Join(fmt.Errorf("simulated: ask %s for its agent's start: %w", instance, context.Cause(ctx)),
+			stream.Close())
+	}
+
+	// A WRITE THAT BLOCKS ENDS WITH ITS ASKER'S CONTEXT, the stream closed under it.
+	stop := context.AfterFunc(ctx, func() { _ = stream.Close() })
+
+	_, err = io.WriteString(stream, request+"\n")
+
+	if !stop() {
+		return nil, errors.Join(fmt.Errorf("simulated: ask %s for its agent's start: %w", instance, context.Cause(ctx)),
+			stream.Close())
+	}
+
+	if err != nil {
+		return nil, errors.Join(fmt.Errorf("simulated: ask %s for its agent's start: %w", instance, err),
+			stream.Close())
 	}
 
 	return stream, nil
