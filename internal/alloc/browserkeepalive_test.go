@@ -193,6 +193,19 @@ func TestAKeepAlivesSlotFiresOnce(t *testing.T) {
 		t.Errorf("the same slot fired again = %v, want ErrKeepAliveMoved", err)
 	}
 
+	// ITS SESSION IS BILLET'S: no key of its application mints a live view of it, the
+	// contexts' scope included.
+	key, err := f.a.CreateApplicationKey(t.Context(), keyFor(f.app, "lv", "browser:contexts", "browser:live-view"))
+	if err != nil {
+		t.Fatalf("CreateApplicationKey: %v", err)
+	}
+
+	if _, err := f.a.MintBrowserLiveView(t.Context(), NewBrowserLiveView{SessionID: s.ID, ApplicationID: f.app.ID,
+		KeyID: key.ID, Mode: browser.ViewWatch, Hash: hashOf("keep-alive-view"), TTL: browser.DefaultViewTTL,
+		Contexts: true}); !errors.Is(err, ErrBrowserKeepAliveSession) {
+		t.Errorf("a live view of a keep-alive's session = %v, want ErrBrowserKeepAliveSession", err)
+	}
+
 	// THE PROBE'S WIRE: a host below it is placed no keep-alive session.
 	below := newKeepAliveFixtureAt(t, ContextWireVersion)
 	bc := below.readyContext(t, "user-1")
