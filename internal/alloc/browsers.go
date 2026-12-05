@@ -221,7 +221,7 @@ func (a *Allocator) CreateBrowserSession(ctx context.Context, req BrowserSession
 // browserSiteOffered says whether a session may be placed at site: every site when none is
 // configured.
 func (a *Allocator) browserSiteOffered(site string) bool {
-	return a.browserSites == nil || slices.Contains(a.browserSites, site)
+	return a.browserSites == nil || (site != "" && slices.Contains(a.browserSites, site))
 }
 
 // browserSiteWords is what a refused placement says of server.browsers.sites: nothing when it

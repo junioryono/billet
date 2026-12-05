@@ -705,9 +705,12 @@ func (c *Controller) askForRelease(ctx context.Context, s browser.Session, cmp w
 
 	reason, due := s.Due(c.now())
 
-	// A START NOT YET HANDED TO ITS NODE, AT A SITE THE CONFIGURATION NO LONGER OFFERS, is
-	// released at once: it would never be delivered there. One handed over, or running, runs on.
-	if !due && cmp.Phase == workspace.PhasePlaced && !c.cfg.OffersSite(cmp.Site) {
+	// A SESSION NOT YET RECORDED RUNNING, AT A SITE THE CONFIGURATION NO LONGER OFFERS, is released
+	// at once, whatever its compute's phase: its start is never delivered there, nor asked again,
+	// so no profile is pushed to that host, and a start already taken ends on its VMM's proof
+	// rather than at its start_timeout. One recorded running runs on until something else
+	// releases it.
+	if !due && s.State == browser.StateStarting && !c.cfg.OffersSite(cmp.Site) {
 		reason, due = browser.ReleaseSiteNotOffered, true
 	}
 

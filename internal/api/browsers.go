@@ -128,8 +128,8 @@ type BrowserSessionResponse struct {
 	// ReleaseReason is why its release was asked: explicit, idle_timeout,
 	// absolute_timeout, application_removed, failed_start, operator, context_deleted (its
 	// context was deleted before its start restored it), context_unavailable (its context's
-	// version is kept where this control plane cannot read it) or site_not_offered (it was
-	// placed at a site server.browsers.sites no longer names, and released before its start).
+	// version is kept where this control plane cannot read it) or site_not_offered (its start
+	// was not yet recorded when its site left server.browsers.sites).
 	ReleaseReason string `json:"release_reason,omitempty"`
 	// ContextID is the context it starts from, Persist whether it saves to it at its
 	// release, and FromVersion the context's version it starts from, chosen when it was

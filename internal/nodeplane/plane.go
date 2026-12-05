@@ -1793,7 +1793,11 @@ func (p *Plane) register(
 	// WHETHER IT REFUSES ITS OWN ADDRESS, said by a named process for itself: one that names none
 	// keeps the name's process, so it may say less of it and never more (#1437).
 	n.ownAddress = ownAddressSaid(req, negotiatedWorkspaces(req.Workspaces, negotiated))
-	n.site = req.Site
+	// WHERE IT IS, said by a named process for itself, as its own address is: one that names none
+	// keeps the name's process, and so its site (a browser session's start is held to it).
+	if req.Incarnation != "" {
+		n.site = req.Site
+	}
 
 	if req.Incarnation != "" || negotiated < nodeapi.VersionHomes {
 		n.homes = nil
@@ -3022,7 +3026,7 @@ func (p *Plane) takeLocked(n *node, incarnation string, holding []string) (nodea
 			continue
 		}
 
-		if pend.needsBrowserSite && p.browserSites != nil && !slices.Contains(p.browserSites, n.site) {
+		if pend.needsBrowserSite && p.browserSites != nil && (n.site == "" || !slices.Contains(p.browserSites, n.site)) {
 			p.answerLocked(pend, nodeapi.CommandResult{
 				ID: pend.cmd.ID,
 				Error: fmt.Sprintf("node %q is registered at a site server.browsers.sites does not name, and this "+

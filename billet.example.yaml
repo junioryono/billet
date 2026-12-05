@@ -425,9 +425,10 @@ server:
   #   max_lifetime: 24h
   #   start_timeout: 3m
   #   view_bandwidth: 4MiB
-  #   # The sites a session runs at, each one of `sites:`: placed and started only on a
-  #   # node registered at one of them, and one placed elsewhere before the list changed
-  #   # released before its start (site_not_offered). Absent, every site.
+  #   # The sites a session runs at, each one of `sites:`: placed and started, and its
+  #   # browser golden built, only on a node registered at one of them, and one not yet
+  #   # recorded running elsewhere when the list changes released (site_not_offered).
+  #   # Absent, every site.
   #   sites: [aws]
   #
   #   # An application's saved browser state (#1023): a context is kept between its

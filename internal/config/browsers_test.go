@@ -288,7 +288,12 @@ func TestBrowserSitesAreDeclaredSites(t *testing.T) {
 		"an empty list":         {"sites: []\n", "names no site"},
 		"an undeclared site":    {"sites: [elsewhere]\n", `"elsewhere", which is not a declared site`},
 		"a site named twice":    {"sites: [aws, aws]\n", "names twice"},
-		"a padded site":         {"sites: [\" aws\"]\n", "server.browsers.sites[0]"},
+		"a padded site":         {"sites: [\" aws\"]\n", "leading or trailing whitespace"},
+		"an empty entry":        {"sites: [aws, \"\"]\n", "server.browsers.sites[1] names no site"},
+		"a stray dash":          {"sites:\n  - aws\n  -\n", "server.browsers.sites[1] names no site"},
+		"a key with no list":    {"sites:\n", "must be a list of declared sites"},
+		"a null":                {"sites: ~\n", "must be a list of declared sites"},
+		"every entry commented": {"sites:\n  # - aws\n", "must be a list of declared sites"},
 		"no sites block at all": {"sites: [aws]\n", "declares no sites"},
 	} {
 		body := browsersAtSites(c.sites)

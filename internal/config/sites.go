@@ -172,6 +172,9 @@ func (c *Config) browserSiteErrors(declared, refused map[string]bool) []error {
 		where := fmt.Sprintf("server.browsers.sites[%d]", i)
 
 		switch err := checkIdentityPadding(where, site); {
+		case site == "":
+			// A STRAY `-` OR AN EMPTY STRING would offer every node that names no site.
+			errs = append(errs, fmt.Errorf("%s names no site", where))
 		case err != nil:
 			errs = append(errs, err)
 		case slices.Contains(sites[:i], site):

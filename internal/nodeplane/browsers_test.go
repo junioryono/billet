@@ -331,6 +331,23 @@ func TestABrowserLaunchGoesOnlyToASiteThatRunsSessions(t *testing.T) {
 		}
 	}
 
+	sendKind := func(kind nodeapi.CommandKind, body nodeapi.WorkspaceCommand) chan nodeapi.CommandResult {
+		answered := make(chan nodeapi.CommandResult, 1)
+
+		go func() {
+			res, _, err := p.WorkspaceCommand(t.Context(), "n1", kind, body, WorkspaceDispatch{})
+			if err != nil {
+				res.Error = err.Error()
+			}
+
+			answered <- res
+		}()
+
+		waitForQueued(t, p, "n1")
+
+		return answered
+	}
+
 	send := func() chan nodeapi.CommandResult {
 		answered := make(chan nodeapi.CommandResult, 1)
 
@@ -359,6 +376,36 @@ func TestABrowserLaunchGoesOnlyToASiteThatRunsSessions(t *testing.T) {
 	if res := <-answered; res.OK || !strings.Contains(res.Error, "server.browsers.sites") || res.Workspace == nil ||
 		!res.Workspace.NotAttempted {
 		t.Fatalf("the launch a process at another site was not handed answered %+v, want not delivered", res)
+	}
+
+	// A STOP STILL GOES THERE: only a start is held to the list, so a session left there ends.
+	stopped := sendKind(nodeapi.CommandWorkspaceDestroy, nodeapi.WorkspaceCommand{Compute: aCompute})
+
+	stop, took, err := p.Poll(t.Context(), "n1", "at-home")
+	if err != nil || !took || stop.Kind != nodeapi.CommandWorkspaceDestroy {
+		t.Fatalf("a process at a site sessions do not run at polled %+v, %t, %v, want the stop", stop, took, err)
+	}
+
+	if err := p.Result("n1", "at-home", nodeapi.CommandResult{ID: stop.ID, OK: true}); err != nil {
+		t.Fatalf("result: %v", err)
+	}
+
+	if res := <-stopped; !res.OK {
+		t.Fatalf("the delivered stop answered %+v", res)
+	}
+
+	// A REGISTRATION NAMING NO PROCESS DOES NOT MOVE THE INCUMBENT'S SITE: it keeps the process
+	// at home, which a start is still not handed to.
+	register("aws", "")
+	answered = send()
+
+	if cmd, took, err := p.Poll(t.Context(), "n1", "at-home"); err != nil || took {
+		t.Fatalf("the process at home was handed %s, %t, %v after a registration naming no process said aws",
+			cmd.Kind, took, err)
+	}
+
+	if res := <-answered; res.OK || !res.Workspace.NotAttempted {
+		t.Fatalf("the launch after a nameless registration answered %+v, want not delivered", res)
 	}
 
 	register("aws", "at-aws")

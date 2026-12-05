@@ -83,8 +83,8 @@ const (
 	// ReleaseContextUnavailable is a session that starts from a version kept in a store this
 	// control plane is not configured with (#1023): none of its asking again restores it.
 	ReleaseContextUnavailable ReleaseReason = "context_unavailable"
-	// ReleaseSiteNotOffered is a session placed at a site server.browsers.sites no longer names,
-	// released before its start was handed to its node.
+	// ReleaseSiteNotOffered is a session not yet recorded running, at a site
+	// server.browsers.sites no longer names.
 	ReleaseSiteNotOffered ReleaseReason = "site_not_offered"
 )
 
