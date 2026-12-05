@@ -1529,7 +1529,7 @@ func TestARestartsStartActsOnlyOnTheAttemptItsSupervisorJudged(t *testing.T) {
 
 	// AND BEFORE THE SETTLE'S MARKER IS READ, so a restart it no longer owns owes a settle nothing.
 	if early, hold := strings.Index(body, "restartOf(c, *restart, startRoots)"), strings.Index(body,
-		"guestcheckout.HoldStart("); early < 0 || hold < 0 || early > hold {
+		"holdStart("); early < 0 || hold < 0 || early > hold {
 		t.Errorf("agentStart judges its restart at %d, after the settle's marker at %d", early, hold)
 	}
 

@@ -93,7 +93,7 @@ func TestAnOwnersStartUsesItsCheckedPieces(t *testing.T) {
 	start := agentStartBody(t)
 
 	lock, owners, marker := strings.Index(start, "lockAgentStart(ctx, c.attempt)"),
-		strings.Index(start, "ownersStart(c, ownerTicket, ownerStartRecord, startRoots)"), strings.Index(start, "guestcheckout.HoldStart(")
+		strings.Index(start, "ownersStart(c, ownerTicket, ownerStartRecord, startRoots)"), strings.Index(start, "holdStart(")
 	if lock < 0 || owners < 0 || marker < 0 || lock > owners || owners > marker {
 		t.Errorf("agentStart does not take up an owner's ticket under its lock and before the settle's marker "+
 			"(lock %d, owner's %d, marker %d)", lock, owners, marker)

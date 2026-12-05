@@ -315,7 +315,7 @@ func TestARestartHeldBackBySettleSaysSo(t *testing.T) {
 	body := agentStartBody(t)
 
 	lock, hold, held, answered := strings.Index(body, "lockAgentStart(ctx, c.attempt)"),
-		strings.Index(body, `guestcheckout.HoldStart(settledMarker, time.Now, *restart == "" && !ticket.Owner)`),
+		strings.Index(body, `holdStart(settledMarker, time.Now, *restart == "" && !ticket.Owner)`),
 		strings.Index(body, "writeRootRecord(heldPath(*restart), ticket)"), strings.Index(body, "a refused removal starts it\\n\"")
 	if lock < 0 || hold < lock || held < hold || answered < held {
 		t.Errorf("agentStart locks at %d, holds its start at %d, answers a held restart at %d and a held boot start "+

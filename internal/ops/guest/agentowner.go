@@ -413,7 +413,7 @@ func newAgentOwner(systemctl, unit string, log io.Writer) agentOwner {
 func (o agentOwner) Admit(ctx context.Context, restart bool) guestcheckout.Admission {
 	refuse := func(why string) guestcheckout.Admission { return guestcheckout.Admission{Why: why} }
 
-	if held, _, err := guestcheckout.SettleOf(o.marker, o.now()); err != nil || held {
+	if held, _, err := settleOf(o.marker, o.now()); err != nil || held {
 		return refuse(guestcheckout.WhySettling)
 	}
 

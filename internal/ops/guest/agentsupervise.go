@@ -450,7 +450,7 @@ func (s *agentSupervisor) judge(ctx context.Context, attempt string) {
 
 	// THE SETTLE'S END ONLY WHERE IT ENDED AN AGENT (#1463): one that found the agent already
 	// ended (idle) made no stop of it.
-	if held, endedAgent, err := guestcheckout.SettleOf(s.marker, time.Now()); err != nil || held {
+	if held, endedAgent, err := settleOf(s.marker, time.Now()); err != nil || held {
 		if err == nil && endedAgent {
 			s.settled = attempt
 		}
@@ -540,6 +540,15 @@ func (s *agentSupervisor) judge(ctx context.Context, attempt string) {
 
 // transitional are the states systemd moves a unit through: asked again, never judged.
 var transitional = map[string]bool{"activating": true, "deactivating": true, "reloading": true, "refreshing": true}
+
+// settleOf and holdStart are guestcheckout.SettleOf and guestcheckout.HoldStart, this package's
+// only calls that take the settle's marker's lock (checkout serve's guestcheckout.SystemdAgent
+// takes it within guestcheckout): every read and hold of the marker here goes through them,
+// which its tests take with no child process started meanwhile (forksafe_test.go).
+var (
+	settleOf  = guestcheckout.SettleOf
+	holdStart = guestcheckout.HoldStart
+)
 
 // carry carries the pending restart on at a step that read attempt: taken up as the start that
 // runs once another attempt runs (its own or someone else's), held while a settle holds, let go
@@ -670,7 +679,7 @@ func backOff(n int) time.Duration { return restartBackOff << (n - 1) }
 // among them, which starts nothing) and that start is the settle's to give, and a marker past its
 // deadline is no settle's. An end is judged once it is gone.
 func (s *agentSupervisor) settling() bool {
-	held, _, err := guestcheckout.SettleOf(s.marker, time.Now())
+	held, _, err := settleOf(s.marker, time.Now())
 
 	return err != nil || held
 }
