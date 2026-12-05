@@ -5,6 +5,7 @@ import (
 	"log/slog"
 	"net/http"
 	"slices"
+	"strings"
 	"testing"
 
 	"github.com/junioryono/billet/internal/provider"
@@ -50,6 +51,16 @@ func TestAFinalizationsCandidateIsGivenBackOnlyWhenSettled(t *testing.T) {
 					storage.snapshotAs, storage.discards)
 			}
 
+			// AFTER THE RECEIPT'S WRITER IS GIVEN BACK, so a wait for the store's cache lock
+			// delays no next writer of the key.
+			releases := func() int {
+				return len(slices.DeleteFunc(slices.Clone(storage.writerEvents), func(event string) bool {
+					return !strings.HasPrefix(event, "release ")
+				}))
+			}
+			before, releasedFirst := releases(), true
+			storage.atDiscard = func(string) { releasedFirst = releases() > before }
+
 			if err := service.Close(t.Context(), session.instance); err != nil {
 				t.Fatalf("Close: %v", err)
 			}
@@ -57,8 +68,9 @@ func TestAFinalizationsCandidateIsGivenBackOnlyWhenSettled(t *testing.T) {
 				t.Fatalf("RetryClosed: %v", err)
 			}
 
-			if got := slices.Equal(storage.discards, storage.snapshotAs); got != tc.discarded {
-				t.Errorf("discards %v, want the candidate given back %t", storage.discards, tc.discarded)
+			if got := slices.Equal(storage.discards, storage.snapshotAs); got != tc.discarded || !releasedFirst {
+				t.Errorf("discards %v, writer released first %t; want the candidate given back %t, after its writer",
+					storage.discards, releasedFirst, tc.discarded)
 			}
 		})
 	}

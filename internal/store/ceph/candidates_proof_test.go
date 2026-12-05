@@ -164,6 +164,7 @@ func TestDiscardingARecordedCandidateLeavesItsSnapshots(t *testing.T) {
 
 	recorded := expiredGeneration(now, 'a')
 	addCandidate(f, recorded, candidateOwner, now, now)
+	f.metadata[recorded][cacheMetaPrefix+"key"] = cacheDigest(key)
 	f.snapshots[recorded+"@gen-a"] = true
 	setIndexRecord(t, f, c, generationKey(key, "gen-a"), cachePointer{Key: key, Generation: "gen-a",
 		Handle: recorded, UsedAt: now})
@@ -173,8 +174,10 @@ func TestDiscardingARecordedCandidateLeavesItsSnapshots(t *testing.T) {
 		t.Fatalf("DiscardCandidate: %v", err)
 	}
 
+	// ITS OWN METADATA IS READ, and nothing else is run on it.
 	for _, call := range f.calls {
-		if slices.Contains(call, recorded) && !slices.Contains(call, c.cacheIndex()) {
+		if slices.Contains(call, recorded) && !slices.Contains(call, c.cacheIndex()) &&
+			(!slices.Contains(call, "image-meta") || !slices.Contains(call, "list")) {
 			t.Errorf("a discard of a recorded candidate ran %v on it", call)
 		}
 	}

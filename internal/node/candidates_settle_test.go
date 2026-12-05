@@ -55,20 +55,15 @@ func TestAnInlineCommitsRecordSaysItsPublicationIsUnsettledWhileItRuns(t *testin
 	}
 }
 
-// A GIVING BACK THAT FAILS WHEN A DEFERRED PUBLICATION IS ABANDONED IS HELD ON THE SESSION,
-// whose cleanup asks again once every writer is released: the slot that named the
-// candidate is let go of in the same pass.
-func TestAFailedGivingBackIsAskedAgainByTheSessionsCleanup(t *testing.T) {
+// A DEFERRED PUBLICATION ABANDONED ONCE ITS WRITER IS TAKEN HOLDS ITS CANDIDATE ON THE
+// SESSION, whose cleanup gives it back once, after the slot that named it is let go of.
+// That its abandonment is recorded first is TestAnAbandonmentThatCannotBeRecordedGivesNothingBack's.
+func TestAnAbandonmentOnceTheWriterIsTakenIsGivenBackByTheSessionsCleanup(t *testing.T) {
 	t.Parallel()
 
 	storage := &namingStore{fakeCacheStore: &fakeCacheStore{}}
 	service, token, instance := scopedService(t, provider.TrustUntrusted, defaultBranchCache(), nil, storage)
 	attachAndCommit(t, service, token)
-
-	// THE ABANDONMENT IS ON RECORD BEFORE ITS CANDIDATE IS GIVEN BACK, so no restart
-	// retries a candidate already gone: no record still calls the publication snapshotted.
-	abandonedFirst := false
-	storage.atDiscard = func(string) { abandonedFirst = !recorded(t, service, `"phase":"snapshotted"`) }
 
 	// ALLOWED FOR THE SNAPSHOT, BLOCKED ONCE THE WRITER IS TAKEN.
 	policy := &switchAfter{allowed: 1}
@@ -83,9 +78,8 @@ func TestAFailedGivingBackIsAskedAgainByTheSessionsCleanup(t *testing.T) {
 		t.Fatalf("the kill switch was asked %d times, want before the snapshot and once the writer was taken", got)
 	}
 
-	if !slices.Equal(storage.discards, storage.snapshotAs) || !abandonedFirst {
-		t.Errorf("discards %v, abandonment on record first %t; want %v given back once, after its abandonment",
-			storage.discards, abandonedFirst, storage.snapshotAs)
+	if !slices.Equal(storage.discards, storage.snapshotAs) {
+		t.Errorf("discards %v, want %v given back once", storage.discards, storage.snapshotAs)
 	}
 }
 

@@ -252,9 +252,10 @@ type cacheSession struct {
 	// under mu, and a session with either cannot finish.
 	late      []storecontract.Volume
 	acquiring int
-	// candidates are the candidates an inline commit made or is making, named before
-	// each is made and held here once its slot is cleared, until its publication
-	// lands or it is given back (#1523); under mu.
+	// candidates are the candidates this session holds for its cleanup to give back
+	// (#1523): an inline commit's, named here before it is made and forgotten once its
+	// publication lands, and every candidate a publication gave up or an attempt made
+	// before the one retried; under mu.
 	candidates []*heldCandidate
 }
 
@@ -1340,6 +1341,14 @@ func (s *CacheService) cleanupSession(
 	// be given back now is said.
 	discardCtx, endDiscards := context.WithTimeout(ctx, cacheCleanupMargin)
 	defer endDiscards()
+	// ONLY WHAT THE RECORD SAYS TOO: a hold or an abandonment whose own write failed is
+	// in memory alone, and a restart would publish from the record a candidate given
+	// back. This write proves the record says what memory does, or nothing is given back.
+	if err := s.persistSession(session); err != nil {
+		s.log.Warn("could not record a cache session before giving back its candidates; "+
+			"none is given back this pass", "instance", session.instance, "error", err)
+		endDiscards()
+	}
 	for _, receipt := range session.receipts {
 		if receipt.Upload != "" || receipt.OK || receipt.CandidateGone || !receipt.Settles || discardCtx.Err() != nil {
 			continue

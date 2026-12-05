@@ -954,24 +954,8 @@ func (c *Client) DiscardCandidate(ctx context.Context, key, name string) error {
 
 	handle := c.cfg.CachePool + "/" + name
 
-	recorded := false
-	if err := c.withCacheLock(ctx, time.Now(), func(time.Time) error {
-		index, err := c.wholeCacheIndex(ctx)
-		if err != nil {
-			return err
-		}
-
-		recorded = strings.Contains(index, name)
-
-		return nil
-	}); err != nil {
-		return err
-	}
-
-	if recorded {
-		return nil
-	}
-
+	// ITS OWN WORD FIRST, which needs no lock and never changes once it is made: a candidate
+	// that is not this caller's costs no wait on the lock every writer waits on.
 	out, err := c.rbdCmd(ctx, true, "image-meta", "list", handle)
 	if err != nil && isNoSuchFile(err) {
 		return nil
@@ -999,6 +983,24 @@ func (c *Client) DiscardCandidate(ctx context.Context, key, name string) error {
 	// A CLIENT THAT MAPS FOR NO NODE CAN PROVE NO CANDIDATE ITS OWN, and removes none.
 	if c.owner == "" || metadata[mapperKey] != c.owner {
 		return fmt.Errorf("ceph: %s does not say this node made it, so it is kept", handle)
+	}
+
+	recorded := false
+	if err := c.withCacheLock(ctx, time.Now(), func(time.Time) error {
+		index, err := c.wholeCacheIndex(ctx)
+		if err != nil {
+			return err
+		}
+
+		recorded = strings.Contains(index, name)
+
+		return nil
+	}); err != nil {
+		return err
+	}
+
+	if recorded {
+		return nil
 	}
 
 	// EVERY MAPPING OF THE NAME, ANY POOL'S, AND A TABLE THAT CANNOT SAY WHOSE A ROW IS

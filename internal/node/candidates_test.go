@@ -31,8 +31,10 @@ type namingStore struct {
 	// atSnapshot is told the name of each candidate as it is made, and atDiscard of each
 	// as it is given back; discardKeys and discardBounded are each discard's key and
 	// whether its context carried a deadline.
-	atSnapshot     func(name string)
-	atDiscard      func(name string)
+	atSnapshot func(name string)
+	atDiscard  func(name string)
+	// atRelease is told of each writer given back, before the fake records it.
+	atRelease      func()
 	discardKeys    []string
 	discardBounded []bool
 }
@@ -69,6 +71,16 @@ func (s *namingStore) DiscardCandidate(ctx context.Context, key, name string) er
 	}
 
 	return s.discardErr
+}
+
+func (s *namingStore) ReleaseWriter(
+	ctx context.Context, lease storecontract.WriterLease, fence storecontract.FencingToken,
+) error {
+	if s.atRelease != nil {
+		s.atRelease()
+	}
+
+	return s.fakeCacheStore.ReleaseWriter(ctx, lease, fence)
 }
 
 // recorded reports whether a session record under the service's state names name: what

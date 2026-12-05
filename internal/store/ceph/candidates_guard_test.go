@@ -139,8 +139,9 @@ func TestADiscardWithNoIndexRemovesNothing(t *testing.T) {
 	addCandidate(f, candidate, candidateOwner, now, now)
 	f.metadata[candidate][cacheMetaPrefix+"key"] = cacheDigest(key)
 
-	if err := c.DiscardCandidate(t.Context(), key, strings.TrimPrefix(candidate, "billet-cache/")); err == nil {
-		t.Error("DiscardCandidate removed a candidate with no index to read")
+	if err := c.DiscardCandidate(t.Context(), key, strings.TrimPrefix(candidate, "billet-cache/")); err == nil ||
+		!strings.Contains(err.Error(), "list the cache index") {
+		t.Errorf("DiscardCandidate = %v, want the index it could not read said", err)
 	}
 
 	if !f.images[candidate] || f.ranWith("rm", candidate) {
@@ -203,5 +204,81 @@ func TestCandidateRefusalsSayWhy(t *testing.T) {
 	if _, err := c.SnapshotAs(t.Context(), volume, "cache-v-1-"+strings.Repeat("a", 24)); err == nil ||
 		!strings.Contains(err.Error(), "is not a name CandidateName gives") {
 		t.Errorf("SnapshotAs of a volume's name = %v", err)
+	}
+}
+
+// A JUDGEMENT RUNS WITHIN WHAT THE ROUND HAS LEFT OF ITS BUDGET: each command it asks of rbd
+// carries a deadline no later than the budget's end.
+func TestACandidatesJudgementIsBoundByTheRoundsBudget(t *testing.T) {
+	t.Parallel()
+
+	now := time.Now().UTC()
+	twoHours := now.Add(-2 * time.Hour)
+
+	f := newCacheFake()
+	candidate := expiredGeneration(twoHours, 'a')
+
+	// THE ROUND'S WHOLE READ OF THE INDEX, ASKED BEFORE A CANDIDATE IS JUDGED, SPENDS ALL BUT
+	// TWO SECONDS OF ITS BUDGET.
+	var deadlines []time.Duration
+	offset, spent := time.Duration(0), false
+	c := candidateClient(t, f)
+	c.clock = func() time.Time { return now.Add(offset) }
+	c.run = func(ctx context.Context, bin string, args []string) ([]byte, error) {
+		if !spent && slices.Contains(args, "--format") && slices.Contains(args, "image-meta") &&
+			slices.Contains(args, c.cacheIndex()) {
+			spent, offset = true, supersededSweepBudget-2*time.Second
+		}
+		if slices.Contains(args, candidate) && slices.Contains(args, "image-meta") {
+			left := time.Duration(-1)
+			if deadline, ok := ctx.Deadline(); ok {
+				left = time.Until(deadline)
+			}
+			deadlines = append(deadlines, left)
+		}
+
+		return f.run(ctx, bin, args)
+	}
+	f.freshVolume(now)
+	addCandidate(f, candidate, candidateOwner, twoHours, twoHours)
+
+	if err := c.EvictSuperseded(t.Context()); err != nil {
+		t.Fatalf("EvictSuperseded: %v", err)
+	}
+
+	if len(deadlines) == 0 {
+		t.Fatal("the candidate was never judged")
+	}
+
+	// ITS JUDGEMENT'S FIRST READ, OF THE MAKER IT RECORDS.
+	if left := deadlines[0]; left < 0 || left > 2*time.Second {
+		t.Errorf("the judgement's first read had %v left, want at most the two seconds the round had", left)
+	}
+}
+
+// A CANDIDATE THAT DOES NOT SAY IT IS THIS NODE'S IS REFUSED BEFORE THE CACHE LOCK IS
+// ASKED FOR: a refusal that will always come costs no wait on the lock every writer waits on.
+func TestADiscardRefusesAnotherNodesCandidateWithoutTheLock(t *testing.T) {
+	t.Parallel()
+
+	now := time.Now().UTC()
+	const key = "acme/api/go"
+
+	f := newCacheFake()
+	c := candidateClient(t, f)
+
+	candidate := expiredGeneration(now, 'a')
+	addCandidate(f, candidate, "another-node", now, now)
+	f.metadata[candidate][cacheMetaPrefix+"key"] = cacheDigest(key)
+
+	err := c.DiscardCandidate(t.Context(), key, strings.TrimPrefix(candidate, "billet-cache/"))
+	if err == nil || !strings.Contains(err.Error(), "does not say this node made it") {
+		t.Errorf("DiscardCandidate = %v, want another node's candidate refused", err)
+	}
+
+	for _, call := range f.calls {
+		if slices.Contains(call, "lock") {
+			t.Errorf("a refused discard ran %v", call)
+		}
 	}
 }

@@ -60,7 +60,7 @@ func (s *CacheService) snapshotNamed(
 		return storecontract.Candidate{}, err
 	}
 
-	candidates, previous := session.candidates, *name
+	candidates, previous, wasUnsettled := session.candidates, *name, *unsettled
 	if previous != "" {
 		session.candidates = append(slices.Clip(session.candidates), &heldCandidate{Key: volume.Key, Name: previous})
 	}
@@ -68,7 +68,7 @@ func (s *CacheService) snapshotNamed(
 	*name, *unsettled = next, false
 
 	if err := s.persistSession(session); err != nil {
-		session.candidates, *name = candidates, previous
+		session.candidates, *name, *unsettled = candidates, previous, wasUnsettled
 
 		return storecontract.Candidate{}, err
 	}
@@ -147,8 +147,9 @@ func holdCandidate(session *cacheSession, key string) *heldCandidate {
 }
 
 // giveBack gives back a held candidate, unless its publication is unsettled, and stops
-// holding it once it is gone or was never named; a discard that fails is said and keeps
-// it for the session's next cleanup pass. Only the session's cleanup calls it.
+// holding it once it is gone or was never named; a discard that fails is said and kept
+// held, asked again only if the session has a next cleanup pass, and otherwise left to
+// the store's eviction. Only the session's cleanup calls it.
 func (s *CacheService) giveBack(ctx context.Context, session *cacheSession, held *heldCandidate) {
 	persist := func() error { return s.persistSession(session) }
 	if err := s.discardCandidate(ctx, held.Key, &held.Name, held.Unsettled, persist); err != nil {

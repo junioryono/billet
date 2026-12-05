@@ -103,12 +103,17 @@ func (s *CacheService) publishDeferred(
 	// abandon gives the publication up. One whose record cannot be written is not done,
 	// so the slot, and the name it holds, stay for the next pass.
 	abandon := func(reason string) (bool, error) {
+		phase, was := journal.Phase, journal.Reason
 		journal.Phase, journal.Reason = phaseAbandoned, reason
 		s.log.Info("a cache publication was abandoned; the writes are discarded",
 			"instance", session.instance, "slot", slot, "key", attachment.Volume.Key,
 			"reason", reason)
 
+		// NOT ABANDONED UNTIL IT IS RECORDED: the next pass decides again from the phase
+		// it had, never from an abandonment only this process's memory holds.
 		if err := s.persistSession(session); err != nil {
+			journal.Phase, journal.Reason = phase, was
+
 			return false, err
 		}
 

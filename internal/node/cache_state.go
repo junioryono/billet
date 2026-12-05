@@ -77,7 +77,7 @@ type durableCacheSession struct {
 	Receipts    map[string]*actionsReceipt            `json:"actions_receipts,omitempty"`
 	// Late is every volume the store came back with after its job stopped waiting.
 	Late []storecontract.Volume `json:"late,omitempty"`
-	// Candidates are the candidates inline commits named and have not settled.
+	// Candidates are the candidates the session holds for its cleanup to give back.
 	Candidates []*heldCandidate `json:"candidates,omitempty"`
 }
 
