@@ -67,19 +67,33 @@ func NewPool(cfg *config.Config, ledger *alloc.Allocator, deployment string, log
 	if _, err := PoolBoot(cfg, string(prelude), "SHA256:"+strings.Repeat("a", 64), "p000000000000", tokenStandIn); err != nil {
 		return nil, 0, err
 	}
-	p, err := pool.New(ledger, pool.Config{
-		Archs:          poolPolicies(pc),
-		Sources:        sources,
-		RefusalBackoff: pc.PoolRefusalBackoff(),
-		IdleAfter:      idleAfter(pc),
-		Tiers:          cfg.Tiers,
-		Boot:           poolBootFor(cfg, string(prelude)),
-	}, pool.WithLogger(log))
+	terms := poolTerms(cfg)
+	terms.Sources, terms.Boot = sources, poolBootFor(cfg, string(prelude))
+	p, err := pool.New(ledger, terms, pool.WithLogger(log))
 	if err != nil {
 		return nil, 0, err
 	}
 
 	return p, pc.PoolInterval(), nil
+}
+
+// poolTerms is what the pool is told of the deployment, but for its sources and its
+// boot: each architecture's choices with what their hosts offer, the tiers whose
+// shortage is its demand, the site its hosts join at, and the ceiling no surge is sized
+// past.
+func poolTerms(cfg *config.Config) pool.Config {
+	pc := cfg.Server.Pool
+	site, _ := pc.SiteStore()
+
+	return pool.Config{
+		Archs:          poolPolicies(pc),
+		RefusalBackoff: pc.PoolRefusalBackoff(),
+		IdleAfter:      idleAfter(pc),
+		Tiers:          cfg.Tiers,
+		Site:           site,
+		CeilingVCPU:    cfg.Server.MaxVCPU,
+		CeilingMemory:  cfg.Server.MaxMemory,
+	}
 }
 
 // idleAfter is how long a joined host holds nothing before the pool asks for its

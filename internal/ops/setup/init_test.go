@@ -12,6 +12,8 @@ import (
 	"github.com/junioryono/billet/internal/config"
 	"github.com/junioryono/billet/internal/hosttype"
 	"github.com/junioryono/billet/internal/initconfig"
+
+	"gopkg.in/yaml.v3"
 )
 
 // A valid trusted-pool policy for the docker trial: a non-default runner group
@@ -2299,5 +2301,40 @@ func TestInitGivesAProbedTypeItsMeasuredOffer(t *testing.T) {
 			t.Errorf("%s: the node offers %d vCPU and %s, want %d and %s", c.describing, cfg.Node.MaxVCPU,
 				cfg.Node.MaxMemory, c.vcpu, c.memory)
 		}
+	}
+}
+
+// A DECLARED SIZE IS NOT THIS MACHINE'S: an emission for another host, run on a probed
+// EC2 type, gives that host what was declared less the nominal headroom, never what
+// this machine's type was measured to offer.
+func TestADeclaredSizeIsNotHeldToThisMachinesType(t *testing.T) {
+	prevType := readHostType
+	t.Cleanup(func() { readHostType = prevType })
+	readHostType = func() hosttype.Answer { return hosttype.Answer{Kind: hosttype.EC2, Type: "m8id.xlarge"} }
+
+	path := filepath.Join(t.TempDir(), "billet.yaml")
+	var initErr error
+	out := capture(t, func() {
+		initErr = Init(t.Context(), processEnv(), append(emitAnsibleArgs(path), "--provider", "firecracker",
+			"--max-vcpu", "64", "--max-memory", "256GiB", "--arch", "x64"))
+	})
+	if initErr != nil {
+		t.Fatalf("init: %v", initErr)
+	}
+	var vars struct {
+		Config struct {
+			Server struct {
+				VCPU   int    `yaml:"max_vcpu"`
+				Memory string `yaml:"max_memory"`
+			} `yaml:"server"`
+		} `yaml:"billet_config"`
+	}
+	if err := yaml.Unmarshal([]byte(out), &vars); err != nil {
+		t.Fatalf("parse the emitted block: %v\n%s", err, out)
+	}
+	wantVCPU, wantMemory := initconfig.CeilingVCPU(64), initconfig.CeilingMemory(256*config.GiB)
+	if vars.Config.Server.VCPU != wantVCPU || vars.Config.Server.Memory != wantMemory.String() {
+		t.Fatalf("the declared host offers %d vCPU and %s, want %d and %s", vars.Config.Server.VCPU,
+			vars.Config.Server.Memory, wantVCPU, wantMemory)
 	}
 }

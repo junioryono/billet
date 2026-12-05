@@ -164,9 +164,12 @@ func TestDecommissionRefusesAMetalSiteWithComputeLeft(t *testing.T) {
 		want  string
 	}{
 		"a pool host left": {hosts: []ec2.HostRecord{{ID: "i-0123456789abcdef0", State: "stopped", Order: "p1"}},
-			want: "0 job instance(s) and 1 pool host(s) of this deployment are not terminated"},
+			want: "0 job instance(s), 1 pool host(s) and 0 configured node host(s) of this deployment are not terminated"},
 		"a job instance left": {jobs: []*provider.Instance{{ID: "i-0fedcba987654321f", Name: "billet-l1"}},
-			want: "1 job instance(s) and 0 pool host(s) of this deployment are not terminated"},
+			want: "1 job instance(s), 0 pool host(s) and 0 configured node host(s) of this deployment are not terminated"},
+		"a configured node left": {hosts: []ec2.HostRecord{{ID: "i-0aaaabbbbccccdddd", State: "running"}},
+			want: "0 job instance(s), 0 pool host(s) and 1 configured node host(s) of this deployment are not " +
+				"terminated"},
 		"a list that failed": {err: errors.New("UnauthorizedOperation"),
 			want: "must all be gone before its site's cache is purged"},
 	} {
@@ -220,7 +223,7 @@ func TestDecommissionOfAnEC2SiteRefusesWhileAPoolHostIsLeft(t *testing.T) {
 	out := capture(t, func() {
 		err = decommission(t.Context(), processEnv(), []string{"--config", configPath, "--yes"}, reader)
 	})
-	if err == nil || !strings.Contains(err.Error(), "0 job instance(s) and 1 pool host(s)") {
+	if err == nil || !strings.Contains(err.Error(), "0 job instance(s), 1 pool host(s)") {
 		t.Fatalf("an ec2 site's decommission with a pool host left answered %v", err)
 	}
 	if asked != endpoint {

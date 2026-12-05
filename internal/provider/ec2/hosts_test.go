@@ -331,6 +331,35 @@ func TestLiveListsEveryPoolHostNotTerminated(t *testing.T) {
 	}
 }
 
+// A CONFIGURED NODE'S OWN INSTANCE IS LISTED BY THE DEPLOYMENT'S NODE-OWNER TAG, not the
+// pool's, and every one EC2 has not terminated is: decommission refuses a site's purge
+// while one is left, since its node uses the site's cache.
+func TestNodeHostsListsEveryNodeOwnersInstanceNotTerminated(t *testing.T) {
+	t.Parallel()
+
+	f := newFakeEC2(t)
+	f.respond = func(string, url.Values) (int, string) {
+		return http.StatusOK, describeReply("", nodeOwnerXML("i-1", "running"), nodeOwnerXML("i-2", "stopped"),
+			nodeOwnerXML("i-3", "terminated"))
+	}
+	nodes, err := newTestProvider(t, f, nil).Hosts().NodeHosts(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(nodes) != 2 || nodes[0].ID != "i-1" || nodes[1].ID != "i-2" || nodes[0].Order != "" {
+		t.Fatalf("node hosts = %+v, want i-1 and i-2 with no order", nodes)
+	}
+	params := f.paramsFor(t, "DescribeInstances")
+	if params.Get("Filter.1.Name") != "tag:"+NodeOwnerTagKey || params.Get("Filter.1.Value.1") != "dep-1" {
+		t.Errorf("filters = %v", params)
+	}
+}
+
+func nodeOwnerXML(id, state string) string {
+	return `<item><instanceId>` + id + `</instanceId><instanceState><name>` + state + `</name></instanceState>` +
+		`<tagSet><item><key>sh.billet.node-owner</key><value>dep-1</value></item></tagSet></item>`
+}
+
 // A READER NEEDS NO LAUNCH NETWORK, and still the region and endpoint rules and an owner;
 // it lists the deployment's jobs and its pool hosts apart.
 func TestNewReaderNeedsARegionAndAnOwnerAlone(t *testing.T) {

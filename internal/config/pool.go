@@ -3,7 +3,6 @@ package config
 import (
 	"errors"
 	"fmt"
-	"maps"
 	"net"
 	"path/filepath"
 	"slices"
@@ -226,7 +225,7 @@ func (c *Config) validatePoolSite() []error {
 			for _, choice := range c.Server.Pool.Architectures[a].Order {
 				if choice.Source != PoolSourceAWSMetal {
 					errs = append(errs, fmt.Errorf("server.pool.init_args name an ebs-s3 store, which only a host "+
-						"on AWS metal can attach, and server.pool.architectures.%s orders from %s", a, choice.Source))
+						"on AWS (aws-metal) can attach, and server.pool.architectures.%s orders from %s", a, choice.Source))
 				}
 			}
 		}
@@ -236,42 +235,6 @@ func (c *Config) validatePoolSite() []error {
 		errs = append(errs, fmt.Errorf("server.pool.init_args' --ebs-s3-availability-zone %q is not %q, where "+
 			"server.pool.aws_metal orders its hosts: a volume attaches only in its own zone",
 			store.AvailabilityZone, m.AvailabilityZone))
-	}
-
-	return errs
-}
-
-// validatePoolSizes refuses a choice whose host could never hold a tier the pool would
-// order it for: a Firecracker tier naming its architecture and pinned to no node, whose
-// shape is more than the host offers (its size less its measured reserve). Ordered for
-// that tier's shortage, it would join, place nothing, and be ordered again. A shape
-// whose size billet has not measured is not judged.
-func (c *Config) validatePoolSizes() []error {
-	if c.Server == nil || c.Server.Pool == nil {
-		return nil
-	}
-	p := c.Server.Pool
-	var errs []error
-	for _, a := range slices.Sorted(maps.Keys(p.Architectures)) {
-		for i, choice := range p.Architectures[a].Order {
-			size, ok := p.ChoiceHost(choice)
-			if !ok {
-				continue
-			}
-			vcpu, memory := size.Offers()
-			for j := range c.Tiers {
-				t := &c.Tiers[j]
-				if t.Arch != a || t.Node != "" || !t.AcceptsProvider(ProviderFirecracker) {
-					continue
-				}
-				if t.VCPU > vcpu || t.Memory > memory {
-					errs = append(errs, fmt.Errorf("server.pool.architectures.%s.order[%d] orders %s, which offers "+
-						"%d vCPU and %s after its measured reserve, and tier %s needs %d vCPU and %s: a host ordered "+
-						"for its shortage could never run it", a, i, choice.Shape, vcpu, memory, t.Label, t.VCPU,
-						t.Memory))
-				}
-			}
-		}
 	}
 
 	return errs
@@ -313,14 +276,20 @@ type PoolConfig struct {
 	PhoenixNAP *PoolPhoenixNAP `yaml:"phoenixnap,omitempty"`
 }
 
-// ChoiceHost is the measured type a choice orders, and whether billet measured it. Only
-// an AWS host's size is known to billet.
+// ChoiceHost is the measured type a choice orders, and whether billet measured what its
+// host offers: an AWS type a dated probe measured with its own share. A type known only
+// by its size would be counted at all of it, more than its node offers once its Ceph and
+// its kernel have theirs, and the pool grows one host at a time for it instead.
 func (p *PoolConfig) ChoiceHost(choice PoolChoice) (HostType, bool) {
 	if p == nil || choice.Source != PoolSourceAWSMetal {
 		return HostType{}, false
 	}
+	h, ok := KnownHostType(choice.Shape)
+	if !ok || h.Probed == "" {
+		return HostType{}, false
+	}
 
-	return KnownHostType(choice.Shape)
+	return h, true
 }
 
 // InitArgValues are server.pool.init_args by flag, each flag's value as init will read
@@ -657,16 +626,19 @@ func (m *PoolAWSMetal) validate() []error {
 	// dated probe on that exact type proved Firecracker runs there: a type nobody booted
 	// a guest on is a host rented that may never run a job, billed until a person looks.
 	for i, s := range m.Shapes {
-		if MetalType(s.Type) {
-			continue
+		h, known := KnownHostType(s.Type)
+		if !MetalType(s.Type) {
+			if h, known = ProbedNestedType(s.Type); !known {
+				errs = append(errs, fmt.Errorf("server.pool.aws_metal.shapes[%d].type %q is neither a bare-metal type "+
+					"nor a nested-virtualisation type a dated probe proved Firecracker runs on (/dev/kvm, a guest "+
+					"booted, a snapshot taken and restored), which %s records", i, s.Type, HostTypesRecord))
+
+				continue
+			}
 		}
-		h, ok := ProbedNestedType(s.Type)
-		switch {
-		case !ok:
-			errs = append(errs, fmt.Errorf("server.pool.aws_metal.shapes[%d].type %q is neither a bare-metal type "+
-				"nor a nested-virtualisation type a dated probe proved Firecracker runs on (/dev/kvm, a guest booted, "+
-				"a snapshot taken and restored), which %s records", i, s.Type, HostTypesRecord))
-		case s.Arch.Valid() && s.Arch != h.Arch:
+		// A SHAPE'S ARCHITECTURE IS DECLARED, NEVER LOOKED UP, and a type billet knows is
+		// held to it: a host of the other machine would boot no guest the tier names.
+		if known && s.Arch.Valid() && s.Arch != h.Arch {
 			errs = append(errs, fmt.Errorf("server.pool.aws_metal.shapes[%d] declares %s %s, and it is %s", i,
 				s.Type, s.Arch, h.Arch))
 		}

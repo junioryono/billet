@@ -1,5 +1,6 @@
-// Package pool orders Firecracker hosts from rented bare metal ahead of demand
-// (ADR-030). The control plane runs it, because it holds the demand.
+// Package pool orders Firecracker hosts from rented bare metal, or from probed
+// nested-virtualisation types, ahead of demand (ADR-030). The control plane runs it,
+// because it holds the demand.
 //
 // AN ORDER IS COMMITTED BEFORE ITS SOURCE IS ASKED, with the scope its source orders
 // in, and read back with Find before anything else is done about it, so an order whose
@@ -10,8 +11,10 @@
 //
 // NOTHING IS ORDERED ON AN ARCHITECTURE WHILE ANY ORDER THERE IS UNKNOWN (being
 // ordered, or uncertain): it may hold a host the floor or the demand already counts.
-// Growth for demand is one host at a time while any placed host has not joined, because
-// a host takes minutes to join. The floor is kept otherwise.
+// Growth for demand orders as many hosts as the waiting work needs where a choice's
+// size is measured, less those on their way and those joined too recently for the
+// demand read to have seen them (#1030); otherwise it is one host at a time while any
+// is on its way, because a host takes minutes to join. The floor is kept otherwise.
 //
 // A HOST JOINS FROM ITS ORDER (ADR-030): every send mints a token bound to the order,
 // the admission links the order to the node that joined from it, and an order whose
@@ -109,6 +112,14 @@ type Config struct {
 	// Tiers are the deployment's tiers; a Firecracker tier short of hosts is
 	// demand for its architecture.
 	Tiers []config.Tier
+	// Site is the site the pool's hosts join at, empty for none: a tier confined to
+	// another site never runs on them, so its shortage is no demand of the pool's.
+	Site string
+	// CeilingVCPU and CeilingMemory are the deployment's ceiling (server.max_vcpu,
+	// max_memory): the work the pool sizes a surge for is never more than it, since
+	// the allocator buys nothing past it whatever the hosts.
+	CeilingVCPU   int
+	CeilingMemory config.ByteSize
 }
 
 // Pool is the scaler.
@@ -217,13 +228,37 @@ func (p *Pool) Step(ctx context.Context) error {
 		// still kept, and growth for demand waits for a reading.
 		errs = append(errs, err)
 	}
+	settling, serr := p.settling(ctx, orders)
+	if serr != nil {
+		// A JOIN NOT KNOWN TO BE SEEN might be counted twice, so growth for demand waits
+		// for a reading as it does for demand's own.
+		errs = append(errs, serr)
+		demand = nil
+	}
 	for _, arch := range p.archs() {
 		a := p.cfg.Archs[arch]
 		c := count(orders, arch)
 		if c.unknown > 0 {
 			continue
 		}
-		choice, ok := p.firstChoice(a, orders)
+		// A HOST LEAVING IS BILLED UNTIL IT IS GONE, so it counts against the maximum,
+		// and serves nothing, so it does not count towards the floor or demand. A host on
+		// its way counts as serving: it was ordered for this.
+		serving := c.active - c.leaving
+		short := demand[arch]
+		if c.active >= a.Max || (short == nil && serving >= a.Floor) {
+			continue
+		}
+		choice, ok := p.firstChoice(a, orders, short)
+		if !ok && short != nil {
+			// NO CHOICE NOT PASSED OVER HOLDS THE WORK WAITING, and a host that cannot
+			// place it would join and be ordered again, up to the maximum: the floor is
+			// kept, and the work waits for a choice that holds it.
+			p.log.Warn("no choice for this architecture holds the work waiting, or every one that does was "+
+				"refused recently; growing for it waits", "arch", arch)
+			short = nil
+			choice, ok = p.firstChoice(a, orders, nil)
+		}
 		if !ok {
 			p.log.Warn("every choice for this architecture was refused recently; ordering nothing until the "+
 				"backoff passes", "arch", arch, "backoff", p.cfg.RefusalBackoff)
@@ -231,20 +266,21 @@ func (p *Pool) Step(ctx context.Context) error {
 			continue
 		}
 		want := a.Floor
-		// A HOST LEAVING IS BILLED UNTIL IT IS GONE, so it counts against the maximum,
-		// and serves nothing, so it does not count towards the floor or demand. A host on
-		// its way counts as serving: it was ordered for this.
-		serving := c.active - c.leaving
-		if short, ok := demand[arch]; ok {
-			if need, sized := short.hosts(choice); sized {
-				// AS MANY HOSTS AS THE WORK WAITING NEEDS, beside the hosts joined, which
-				// it is waiting for because they are full or cannot place it, and less
-				// those already on their way for it (#1030).
-				want = max(want, serving-c.onItsWay+need)
-			} else if c.onItsWay == 0 {
+		// A HOST JOINED TOO RECENTLY FOR THE DEMAND READ TO HAVE SEEN IT is still coming
+		// for the work it was ordered for, as one on its way is: its listener judges a
+		// shortage again only at its next purchase, and until then the report counts the
+		// work it will take.
+		coming := slices.Concat(c.coming, settling[arch])
+		if short != nil {
+			if need, sized := p.stillNeeds(a, short, coming, choice); sized {
+				// AS MANY HOSTS AS THE WORK WAITING NEEDS once the hosts coming for it
+				// take what each offers, beside the hosts joined, which it is waiting for
+				// because they are full or cannot place it (#1030).
+				want = max(want, serving+need)
+			} else if len(coming) == 0 {
 				// A SIZE BILLET HAS NOT MEASURED, or work whose count is not in hand: one
-				// host at a time while one is on its way, since a host takes minutes to
-				// join and only then says how much it serves.
+				// host at a time while one is coming, since a host takes minutes to join
+				// and only then says how much it serves.
 				want = max(want, serving+1)
 			}
 		}
@@ -304,7 +340,7 @@ func (p *Pool) shrink(ctx context.Context, orders []alloc.PoolOrder, quiet map[c
 	for _, arch := range p.archs() {
 		a := p.cfg.Archs[arch]
 		c := count(orders, arch)
-		if c.unknown > 0 || c.onItsWay > 0 || !quiet[arch] || serving[arch] <= a.Floor {
+		if c.unknown > 0 || len(c.coming) > 0 || !quiet[arch] || serving[arch] <= a.Floor {
 			continue
 		}
 		var pick *alloc.PoolIdleHost
@@ -387,9 +423,37 @@ func (p *Pool) IdleAfter() time.Duration { return p.cfg.IdleAfter }
 
 // counts are an architecture's orders that hold or may hold a host (active), those
 // whose outcome is not known (unknown), those placed, not yet joined and not held for a
-// person (onItsWay), and those whose host is being released (leaving), which are active
+// person (coming), and those whose host is being released (leaving), which are active
 // until the source says they are gone.
-type counts struct{ active, unknown, onItsWay, leaving int }
+type counts struct {
+	active, unknown, leaving int
+	// coming is each host on its way, by the source and shape it was ordered as.
+	coming []shape
+}
+
+// shape is the source and shape an order was placed as.
+type shape struct{ source, shape string }
+
+// stillNeeds is how many hosts of choice the waiting work needs once the hosts coming
+// for it take what each offers, and whether that can be told: a host coming of a size
+// billet has not measured, or of a shape no choice names now, says nothing of what it
+// takes.
+func (p *Pool) stillNeeds(a Policy, short *shortfall, coming []shape, choice Choice) (int, bool) {
+	offers := make([]Choice, 0, len(coming))
+	for _, s := range coming {
+		i := slices.IndexFunc(a.Choices, func(c Choice) bool { return c.Source == s.source && c.Shape == s.shape })
+		if i < 0 {
+			return 0, false
+		}
+		offers = append(offers, a.Choices[i])
+	}
+	left, ok := short.after(offers)
+	if !ok {
+		return 0, false
+	}
+
+	return left.hosts(choice)
+}
 
 func count(orders []alloc.PoolOrder, arch config.Arch) counts {
 	var c counts
@@ -410,7 +474,7 @@ func count(orders []alloc.PoolOrder, arch config.Arch) counts {
 			case o.NodeName == "" && o.JoinHold == "":
 				// A HELD ORDER IS NOT ON ITS WAY: its host joins only once a person acts,
 				// and counting it would stop growth for demand until then.
-				c.onItsWay++
+				c.coming = append(c.coming, shape{o.Source, o.Shape})
 			}
 		case alloc.PoolSealed, alloc.PoolReleased:
 			c.active++
@@ -438,8 +502,7 @@ type waiting struct {
 // hosts is how many hosts of a choice the waiting work needs, each tier packed on hosts
 // of its own as placement would fill them, and whether that can be told: a count not in
 // hand, a size billet has not measured, or a shape a host cannot hold says nothing about
-// how many, and the pool then grows one host at a time. At least one, since a shortage
-// is work waiting.
+// how many, and the pool then grows one host at a time.
 func (s *shortfall) hosts(c Choice) (int, bool) {
 	if s.uncounted || c.VCPU <= 0 || c.Memory <= 0 {
 		return 0, false
@@ -456,7 +519,65 @@ func (s *shortfall) hosts(c Choice) (int, bool) {
 		n += (w.jobs + per - 1) / per
 	}
 
-	return max(n, 1), true
+	return n, true
+}
+
+// after is the work left once each host given takes what it offers, filling it tier by
+// tier as placement would, and whether that can be told: a host of a size billet has
+// not measured says nothing of what it takes.
+func (s *shortfall) after(hosts []Choice) (*shortfall, bool) {
+	left := &shortfall{work: slices.Clone(s.work), uncounted: s.uncounted}
+	for _, h := range hosts {
+		if h.VCPU <= 0 || h.Memory <= 0 {
+			return nil, false
+		}
+		vcpu, memory := h.VCPU, h.Memory
+		for i := range left.work {
+			w := &left.work[i]
+			if w.vcpu <= 0 || w.memory <= 0 {
+				return nil, false
+			}
+			take := min(w.jobs, vcpu/w.vcpu, int(memory/w.memory))
+			w.jobs -= take
+			vcpu -= take * w.vcpu
+			memory -= config.ByteSize(take) * w.memory
+		}
+	}
+
+	return left, true
+}
+
+// holds reports whether a host of a choice could place every shape waiting, or cannot
+// tell: a size billet has not measured, or an uncounted tier's shape, is no reason to
+// pass a choice over.
+func (s *shortfall) holds(c Choice) bool {
+	if c.VCPU <= 0 || c.Memory <= 0 {
+		return true
+	}
+	for _, w := range s.work {
+		if w.vcpu > c.VCPU || w.memory > c.Memory {
+			return false
+		}
+	}
+
+	return true
+}
+
+// ceiling bounds the waiting work to what the deployment's ceiling could ever buy, each
+// tier in turn: hosts past it would join and hold nothing.
+func (s *shortfall) ceiling(vcpu int, memory config.ByteSize) {
+	if vcpu <= 0 || memory <= 0 {
+		return
+	}
+	for i := range s.work {
+		w := &s.work[i]
+		if w.vcpu <= 0 || w.memory <= 0 {
+			continue
+		}
+		w.jobs = max(min(w.jobs, vcpu/w.vcpu, int(memory/w.memory)), 0)
+		vcpu -= w.jobs * w.vcpu
+		memory -= config.ByteSize(w.jobs) * w.memory
+	}
 }
 
 // demand is the architectures a Firecracker tier is short of hosts on (work it could
@@ -500,6 +621,11 @@ func (p *Pool) demand(ctx context.Context) (map[config.Arch]*shortfall, map[conf
 		if !servesFirecracker(t) || t.Node != "" {
 			continue
 		}
+		// NOR IS A TIER CONFINED TO ANOTHER SITE: the pool's hosts join at its own, and
+		// would place none of its work.
+		if t.Site != "" && t.Site != p.cfg.Site {
+			continue
+		}
 		r, ok := reports[t.Label]
 		observed, parseErr := time.Parse(time.RFC3339Nano, r.ObservedAt)
 		if !ok || r.ObservationError != "" || parseErr != nil || p.now().Sub(observed) > p.cfg.DemandFreshness {
@@ -512,15 +638,11 @@ func (p *Pool) demand(ctx context.Context) (map[config.Arch]*shortfall, map[conf
 			continue
 		}
 		if r.Listener.HostShortage && t.Arch != "" {
-			s := out[t.Arch]
-			if s == nil {
-				s = &shortfall{}
-				out[t.Arch] = s
-			}
 			if u := r.Listener.Unstarted; u == nil {
-				s.uncounted = true
-			} else {
-				s.work = append(s.work, waiting{jobs: *u, vcpu: t.VCPU, memory: t.Memory})
+				shortOf(out, t.Arch).uncounted = true
+			} else if n := buyable(t, r, *u); n > 0 {
+				s := shortOf(out, t.Arch)
+				s.work = append(s.work, waiting{jobs: n, vcpu: t.VCPU, memory: t.Memory})
 			}
 		}
 		answered, answerErr := time.Parse(time.RFC3339Nano, r.Listener.AnsweredAt)
@@ -529,11 +651,64 @@ func (p *Pool) demand(ctx context.Context) (map[config.Arch]*shortfall, map[conf
 			notQuiet(t)
 		}
 	}
+	for _, s := range out {
+		s.ceiling(p.cfg.CeilingVCPU, p.cfg.CeilingMemory)
+	}
 	if len(unknown) > 0 {
 		return out, nil, fmt.Errorf("%w: no fresh report for %v", ErrDemandUnknown, unknown)
 	}
 
 	return out, quiet, nil
+}
+
+// shortOf is an architecture's shortfall, made on first use.
+func shortOf(out map[config.Arch]*shortfall, arch config.Arch) *shortfall {
+	s := out[arch]
+	if s == nil {
+		s = &shortfall{}
+		out[arch] = s
+	}
+
+	return s
+}
+
+// buyable is how much of a tier's unstarted work more hosts could ever buy for: what its
+// max_concurrent leaves beside what it holds. A host shortage says only that hosts bind
+// now; the tier's cap binds the next purchase but one, and hosts ordered past it would
+// join and hold nothing.
+func buyable(t *config.Tier, r alloc.TierCapacity, unstarted int) int {
+	if t.MaxConcurrent <= 0 {
+		return unstarted
+	}
+	held := r.Discovery + r.Pending + r.Launching + r.Idle + r.Running + r.Cleanup + r.Unknown
+
+	return max(min(unstarted, t.MaxConcurrent-held), 0)
+}
+
+// settling counts, for each architecture, the joined hosts that have held nothing since
+// their node was admitted, within the demand's freshness of it: a listener judges a
+// shortage again only at its next purchase, so until then its report still counts the
+// work such a host will take, and a step that read the host as serving would order for
+// that work again.
+func (p *Pool) settling(ctx context.Context, orders []alloc.PoolOrder) (map[config.Arch][]shape, error) {
+	idle, err := p.ledger.PoolIdleHosts(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("pool: read the hosts joined: %w", err)
+	}
+	byID := map[string]*alloc.PoolOrder{}
+	for i := range orders {
+		byID[orders[i].ID] = &orders[i]
+	}
+	out := map[config.Arch][]shape{}
+	for _, h := range idle {
+		o := byID[h.Order]
+		if o == nil || h.Joined.IsZero() || !h.Since.Equal(h.Joined) || p.now().Sub(h.Joined) >= p.cfg.DemandFreshness {
+			continue
+		}
+		out[h.Arch] = append(out[h.Arch], shape{o.Source, o.Shape})
+	}
+
+	return out, nil
 }
 
 func servesFirecracker(t *config.Tier) bool {
@@ -573,8 +748,11 @@ func (p *Pool) order(ctx context.Context, arch config.Arch, choice Choice) (bool
 }
 
 // firstChoice skips a choice whose source refused it inside the backoff.
-func (p *Pool) firstChoice(a Policy, orders []alloc.PoolOrder) (Choice, bool) {
+func (p *Pool) firstChoice(a Policy, orders []alloc.PoolOrder, short *shortfall) (Choice, bool) {
 	for _, c := range a.Choices {
+		if short != nil && !short.holds(c) {
+			continue
+		}
 		refusedRecently := false
 		for i := range orders {
 			o := &orders[i]

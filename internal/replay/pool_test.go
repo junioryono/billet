@@ -166,11 +166,12 @@ func TestAPoolsFloorIsWhatABurstDoesNotWait(t *testing.T) {
 // out one lead time, not one per host.
 func TestASizedPoolOrdersABurstAtOnce(t *testing.T) {
 	t.Parallel()
-	lead := 3 * time.Minute
+	lead := poolLead
 	trace := Burst(7, Params{Jobs: 24, Tiers: []string{"billet-4vcpu"}})
 	p99 := map[bool]time.Duration{}
 	for _, sized := range []bool{false, true} {
-		fleet := poolOnlyFleet(0, 6, 0)
+		// A MAXIMUM ABOVE THE NEED, so the six the work needs are counted, not capped.
+		fleet := poolOnlyFleet(0, 10, 0)
 		fleet.Pool.Sized = sized
 		report := Run(t, fleet, trace, Options{DirectAssignment: true})
 		speaks(t, report)
@@ -178,7 +179,7 @@ func TestASizedPoolOrdersABurstAtOnce(t *testing.T) {
 		pr := report.Pool
 		p := report.QueueWaitBy(func(*Record) string { return "all" })["all"]
 		p99[sized] = p.P99
-		t.Logf("burst of 24 four-vcpu jobs, pool 0..6 of 16-vcpu hosts, lead %s, sized %v: %d orders; queue "+
+		t.Logf("burst of 24 four-vcpu jobs, pool 0..10 of 16-vcpu hosts, lead %s, sized %v: %d orders; queue "+
 			"wait p50 %s p90 %s p99 %s", lead, sized, len(pr.Ordered), p.P50, p.P90, p.P99)
 		if !sized {
 			continue

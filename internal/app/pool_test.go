@@ -408,28 +408,46 @@ func TestEveryPoolChoiceCarriesItsMeasuredOffer(t *testing.T) {
 			{Source: config.PoolSourceAWSMetal, Shape: "m8id.xlarge"},
 			{Source: config.PoolSourceAWSMetal, Shape: "z1d.metal"},
 			{Source: config.PoolSourcePhoenixNAP, Shape: "s2.c2.small", Location: "PHX"},
+			{Source: config.PoolSourcePhoenixNAP, Shape: "m8id.xlarge", Location: "PHX"},
 		}}},
 		AWSMetal:   &config.PoolAWSMetal{},
 		PhoenixNAP: &config.PoolPhoenixNAP{},
 	}
 	got := poolPolicies(pc)[config.ArchX64]
-	nested, _ := config.KnownHostType("m8id.xlarge")
-	metal, _ := config.KnownHostType("z1d.metal")
-	nestedVCPU, nestedMemory := nested.Offers()
-	metalVCPU, metalMemory := metal.Offers()
-	if got.Floor != 1 || got.Max != 4 || len(got.Choices) != 3 {
+	if got.Floor != 1 || got.Max != 4 || len(got.Choices) != 4 {
 		t.Fatalf("policy = %+v", got)
 	}
+	// THE NESTED TYPE AT WHAT IT WAS MEASURED TO OFFER; the metal type, whose own share
+	// was never measured, unsized; and a phoenixNAP shape unsized whatever its name.
 	for i, want := range []struct {
 		vcpu   int
 		memory config.ByteSize
-	}{{nestedVCPU, nestedMemory}, {metalVCPU, metalMemory}, {0, 0}} {
+	}{{3, 10 * config.GiB}, {0, 0}, {0, 0}, {0, 0}} {
 		if c := got.Choices[i]; c.VCPU != want.vcpu || c.Memory != want.memory {
 			t.Errorf("choice %d (%s) offers %d vCPU and %s, want %d and %s", i, c.Shape, c.VCPU, c.Memory,
 				want.vcpu, want.memory)
 		}
 	}
-	if nestedVCPU != 3 || nestedMemory != 10*config.GiB {
-		t.Errorf("an m8id.xlarge offers %d vCPU and %s, the record says 3 and 10GiB", nestedVCPU, nestedMemory)
+}
+
+// THE POOL IS TOLD THE SITE ITS HOSTS JOIN AT AND THE DEPLOYMENT'S CEILING, so a tier
+// confined elsewhere is no demand of its, and no surge is sized past what the allocator
+// would ever buy.
+func TestThePoolIsToldItsSiteAndTheCeiling(t *testing.T) {
+	t.Parallel()
+	cfg := &config.Config{
+		Server: &config.ServerConfig{MaxVCPU: 96, MaxMemory: 384 * config.GiB, Pool: &config.PoolConfig{
+			InitArgs: []string{"--site=aws-us-west-2a"},
+			Architectures: map[config.Arch]config.PoolArch{config.ArchX64: {Max: 2, Order: []config.PoolChoice{
+				{Source: config.PoolSourceAWSMetal, Shape: "m8id.xlarge"},
+			}}},
+			AWSMetal: &config.PoolAWSMetal{},
+		}},
+		Tiers: []config.Tier{{Label: "t"}},
+	}
+	terms := poolTerms(cfg)
+	if terms.Site != "aws-us-west-2a" || terms.CeilingVCPU != 96 || terms.CeilingMemory != 384*config.GiB ||
+		len(terms.Tiers) != 1 || terms.Archs[config.ArchX64].Choices[0].VCPU != 3 {
+		t.Fatalf("the pool is told %+v", terms)
 	}
 }

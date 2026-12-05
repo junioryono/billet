@@ -243,6 +243,29 @@ func (h *Hosts) Live(ctx context.Context) ([]HostRecord, error) {
 	return live, nil
 }
 
+// NodeHosts lists the instances carrying this deployment's node-owner tag that EC2 has
+// not terminated: configured Firecracker nodes, no pool's, that attach the site's cache
+// volumes to themselves (NodeOwnerTagKey). Each is reported as EC2 describes it, with
+// no order; nothing billet does terminates one.
+func (h *Hosts) NodeHosts(ctx context.Context) ([]HostRecord, error) {
+	items, err := h.describe(ctx, url.Values{
+		"Filter.1.Name":    {"tag:" + NodeOwnerTagKey},
+		"Filter.1.Value.1": {h.p.owner},
+	})
+	if err != nil {
+		return nil, err
+	}
+
+	var live []HostRecord
+	for _, item := range items {
+		if rec := hostRecord(item); rec.State != "terminated" {
+			live = append(live, rec)
+		}
+	}
+
+	return live, nil
+}
+
 // Describe reads one pool host by its instance id.
 func (h *Hosts) Describe(ctx context.Context, id string) (HostRecord, error) {
 	if id == "" {

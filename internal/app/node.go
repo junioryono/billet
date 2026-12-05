@@ -798,8 +798,12 @@ func claimIdentity(
 	return deployment, lock, nil
 }
 
-// readHostType reads what this host's firmware says it is; hosttype.Read outside a test.
-var readHostType = hosttype.Read
+// readHostType reads what this host's firmware says it is, and detectHostCapacity what
+// it has; hosttype.Read and config.DetectHostCapacity outside a test.
+var (
+	readHostType       = hosttype.Read
+	detectHostCapacity = config.DetectHostCapacity
+)
 
 // NodeContribution is what this host offers: what it detected, unless its own
 // config said otherwise, less what a measured host type holds for itself.
@@ -818,7 +822,7 @@ func NodeContribution(cfg *config.Config) (config.Contribution, error) {
 		return cfg.Node.Contribution(0, 0), nil
 	}
 
-	vcpu, memory, err := config.DetectHostCapacity()
+	vcpu, memory, err := detectHostCapacity()
 	if err != nil {
 		return config.Contribution{}, err
 	}

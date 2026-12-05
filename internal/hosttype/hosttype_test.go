@@ -54,8 +54,10 @@ func TestAHostIsEC2NotEC2OrCouldNotTell(t *testing.T) {
 		"product absent": {map[string]*string{"sys_vendor": s("Amazon EC2\n")}, Answer{}},
 		"product not a type": {map[string]*string{"sys_vendor": s("Amazon EC2\n"),
 			"product_name": s("Not Specified\n")}, Answer{}},
+		// A TYPE'S SHAPE PAST THE BOUND: read whole, it would be a type; cut at the bound,
+		// it would be another; so it is neither.
 		"product too long": {map[string]*string{"sys_vendor": s("Amazon EC2\n"),
-			"product_name": s(strings.Repeat("m", maxField+1))}, Answer{}},
+			"product_name": s("m8i." + strings.Repeat("x", maxField))}, Answer{}},
 	} {
 		got := read(dmi(t, c.fields))
 		if got.Kind != c.want.Kind || got.Type != c.want.Type {

@@ -762,7 +762,11 @@ func Init(ctx context.Context, env cli.Env, args []string) error {
 		// A FIRECRACKER HOST OF A PROBED EC2 TYPE IS GIVEN WHAT ITS HOST WAS MEASURED TO
 		// HOLD (#1030), in place of the nominal headroom, so the node's config, its own
 		// detection and the pool's sizing say the same of it.
-		params.HostType = app.ProbedHostType(kind, readHostType)
+		// Only when measured here: a declared size is another host's, or one the operator
+		// chose, and this machine's type says nothing of it.
+		if measured {
+			params.HostType = app.ProbedHostType(kind, readHostType)
+		}
 		report = func() {
 			source := "you declared  "
 			if measured {

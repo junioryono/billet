@@ -1074,7 +1074,7 @@ type HostInputs struct {
 	// or not at all.
 	CacheListen        string
 	CacheGuestEndpoint string
-	// Site is node.site, and EBSS3 node.ebs_s3: on AWS metal, the site's store, which
+	// Site is node.site, and EBSS3 node.ebs_s3: on an EC2 host, the site's store, which
 	// keeps this host's caches on volumes it attaches to its own instance while golden
 	// images and the guests' root disks stay on its Ceph (ADR-030). EBSS3 needs the site
 	// and the cache endpoint, since that store backs nothing else.
