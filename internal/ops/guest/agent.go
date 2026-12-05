@@ -575,6 +575,14 @@ func agentStart(ctx context.Context, env cli.Env, args []string) error {
 		if c, ticket, err = restartOf(c, *restart, startRoots); err != nil {
 			return err
 		}
+
+		// AN OWNER'S TICKET ON A RELOAD IS ITS OWNER'S START'S ONLY WHILE THAT START IS UNDER WAY: one
+		// whose start was refused or carried out is no later reload's, a person's by hand among them.
+		if ticket.Owner {
+			if err := ownerTicketHolds(ownerStartRecord, ticket, startRoots, time.Now()); err != nil {
+				return fmt.Errorf("billet guest agent start: %w", err)
+			}
+		}
 	} else {
 		// THE UNIT'S START AN OWNER ASKED (#1462), of a unit that was not running: taken up as the
 		// owner's ticket says, a resume of its conversation, only while the attempt it names is the
@@ -1075,10 +1083,11 @@ func restartOf(c agentStartConfig, path string, roots func(iofs.FileInfo) bool) 
 		}
 	}
 
-	// A SETTLE'S OR AN OWNER'S RESTART OF A BEGIN WHOSE AGENT NEVER RAN (#1463, #1462), the start
-	// having ended before any hook of the agent's recorded anything, begins as its request says, a
-	// scheduled run's prompt and all: the agent was never asked it. A record that cannot be looked
-	// up may be one, and a prompt is never asked twice.
+	// A SETTLE'S RESTART OF A BEGIN WHOSE AGENT NEVER RAN (#1463), the start having ended before
+	// any hook of the agent's recorded anything, begins as its request says, a scheduled run's prompt
+	// and all: the agent was never asked it. A record that cannot be looked up may be one, and a
+	// prompt is never asked twice. AN OWNER'S START NEVER ASKS THE PROMPT AGAIN (#1462): its exec may
+	// have handed the prompt over before any hook wrote.
 	// ONLY OF THE ATTEMPT THAT BEGAN IT WITH ITS PROMPT, as its lineage says: a resume that sat idle
 	// records no hook either, and was never the one asked.
 	if r.Settle && r.Attempt != "" && c.conversation != "" && c.prompt != "" && !c.resume {

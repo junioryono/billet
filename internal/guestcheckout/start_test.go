@@ -21,10 +21,12 @@ type fakeStarter struct {
 	why     string
 	request string
 	noStart bool
-	// release, when set, holds each start until it is closed or the start's context ends.
-	release chan struct{}
-	began   chan struct{}
-	ended   chan error
+	// release, when set, holds each start until it is closed or the start's context ends; stubborn
+	// holds it until release alone.
+	release  chan struct{}
+	stubborn bool
+	began    chan struct{}
+	ended    chan error
 
 	mu            sync.Mutex
 	restarts      []bool
@@ -69,7 +71,10 @@ func (f *fakeStarter) Admit(ctx context.Context, restart bool) Admission {
 
 		var err error
 
-		if f.release != nil {
+		switch {
+		case f.release != nil && f.stubborn:
+			<-f.release
+		case f.release != nil:
 			select {
 			case <-f.release:
 			case <-ctx.Done():
@@ -504,6 +509,43 @@ func TestAResumeAgentAndAnOwnersStartAreOneAtATime(t *testing.T) {
 				t.Fatalf("resume-agent after the owner's start answered %+v, want restarted", got)
 			}
 
+			<-starter.ended
+			srv.WaitStarts()
+		})
+	})
+
+	// ITS WAIT IS BOUNDED: a start that outlasts it leaves resume-agent could-not-tell, asking the
+	// agent nothing.
+	t.Run("resume-agent waits no longer than its bound", func(t *testing.T) {
+		t.Parallel()
+
+		synctest.Test(t, func(t *testing.T) {
+			starter := &fakeStarter{release: make(chan struct{}), stubborn: true, began: make(chan struct{}, 1),
+				ended: make(chan error, 1)}
+			agent := &fakeAgent{}
+			srv := &Server{Checkout: &fakeCheckout{report: Report{State: Saved}}, Starter: starter, Agent: agent}
+
+			conn, _ := serve(t, t.Context(), srv)
+			if got := ask(t, conn, RequestStartAgent); got.State != Accepted {
+				t.Fatalf("the owner's start answered %+v, want accepted", got)
+			}
+
+			<-starter.began
+
+			conn, _ = serve(t, t.Context(), srv)
+			asked := time.Now()
+			resumed := askOff(conn, RequestResumeAgent)
+
+			if got := <-resumed; got.State != Unsettled || got.Why != WhyAgent || time.Since(asked) != AgentStartBound {
+				t.Fatalf("resume-agent behind a start that would not end answered %+v after %v, want unsettled, "+
+					"agent, after %v", got, time.Since(asked), AgentStartBound)
+			}
+
+			if got := agent.acts(); got != "" {
+				t.Fatalf("resume-agent asked the agent %q", got)
+			}
+
+			close(starter.release)
 			<-starter.ended
 			srv.WaitStarts()
 		})

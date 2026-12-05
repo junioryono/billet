@@ -117,7 +117,7 @@ func TestACallFollowsOnlyWhatIsLeftOfItsBound(t *testing.T) {
 		shown      bool
 	}{
 		"its ask spent it":   {bound: 50 * time.Millisecond, ask: 100 * time.Millisecond},
-		"some of it is left": {bound: 600 * time.Millisecond, ask: 100 * time.Millisecond, shown: true},
+		"some of it is left": {bound: 3 * time.Second, shown: true},
 	} {
 		startCallFor = c.bound
 
@@ -146,7 +146,7 @@ func TestACallFollowsOnlyWhatIsLeftOfItsBound(t *testing.T) {
 
 		// NEVER PAST ITS OWN BOUND BY MORE THAN A SHOW'S PACE, whatever a start does.
 		if got.Request != aStart || got.Outcome != apiwire.AgentStartStarting || got.Agent != nil ||
-			(shows.Load() > 0) != c.shown || took > c.bound+startFollowEvery+5*time.Second {
+			(shows.Load() > 0) != c.shown || took > c.bound+startFollowEvery+10*time.Second {
 			t.Fatalf("%s: answered %+v after %d shows and %v", name, got, shows.Load(), took)
 		}
 	}

@@ -92,6 +92,7 @@ scripts/acceptance/matrix-host.sh	internal/app
 scripts/acceptance/matrix/	cmd/billet
 scripts/boot-guest-image.sh	internal/provider/firecracker
 scripts/build-guest-image.sh	internal/provider/firecracker
+scripts/build-guest-image.sh	internal/ops/guest
 scripts/check-guest-image.sh	internal/provider/firecracker
 scripts/kernel/LICENSE	scripts/mknotices
 scripts/kernel/NOTICE	scripts/mknotices

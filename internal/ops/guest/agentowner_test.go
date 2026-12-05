@@ -325,6 +325,9 @@ func TestAnOwnersStartIsCarriedOutByItsUnitsState(t *testing.T) {
 		"active, started": {state: unitActive, begins: "owner", reloads: 1, outcome: guestagentstate.StartStarted},
 		"active, a restart": {state: unitActive, restart: true, up: true, begins: "owner", reloads: 1, stop: true,
 			outcome: guestagentstate.StartStarted},
+		// A RESTART OF A UNIT NOT RUNNING ENDS NO SESSION, whatever it reads up.
+		"inactive, a restart of a session up": {state: unitInactive, restart: true, up: true, begins: "owner",
+			starts: 1, outcome: guestagentstate.StartStarted},
 		// A RESTART OF A SESSION ALREADY DOWN ENDS NONE: there is no end to wait for.
 		"active, a restart of a session down": {state: unitActive, restart: true, begins: "owner", reloads: 1,
 			outcome: guestagentstate.StartStarted},
@@ -335,7 +338,7 @@ func TestAnOwnersStartIsCarriedOutByItsUnitsState(t *testing.T) {
 			after: unitActive, replacedAsRead: true, outcome: guestagentstate.StartUnknown},
 		// A CALLER GONE AS SYSTEMD SAID ITS UNIT STILL IS NO FINAL WORD.
 		"its caller gone as its unit is asked": {state: unitActive, begins: "owner", reloads: 1, after: unitActive,
-			goneAsAsked: true, outcome: guestagentstate.StartUnknown},
+			goneAsAsked: true, outcome: guestagentstate.StartStarting},
 		"inactive, started": {state: unitInactive, begins: "owner", starts: 1, outcome: guestagentstate.StartStarted},
 		"inactive, a restart is a start": {state: unitInactive, restart: true, begins: "owner", starts: 1,
 			outcome: guestagentstate.StartStarted},
@@ -349,10 +352,10 @@ func TestAnOwnersStartIsCarriedOutByItsUnitsState(t *testing.T) {
 		"its start answering done, its session never up": {state: unitActive, begins: "owner", reloads: 1,
 			down: true, after: unitActive, outcome: guestagentstate.StartUnknown},
 		"ended as it started, its unit still moving": {state: unitActive, begins: "owner",
-			end: &agentExit{Signal: 11}, reloads: 1, after: "reloading", outcome: guestagentstate.StartUnknown},
+			end: &agentExit{Signal: 11}, reloads: 1, after: "reloading", outcome: guestagentstate.StartStarting},
 		"ended as it started, its start cut short": {state: unitActive, begins: "owner",
 			end: &agentExit{Signal: 11}, reloads: 1, after: unitActive, cancel: true, jobErr: context.Canceled,
-			outcome: guestagentstate.StartUnknown},
+			outcome: guestagentstate.StartStarting},
 		"an attempt whose lineage was never written": {state: unitActive, begins: "unlineaged", reloads: 1,
 			after: unitActive, outcome: guestagentstate.StartUnknown},
 		// ANOTHER START'S ATTEMPT MAY HAVE COME AFTER THIS ONE'S: could-not-tell.
@@ -363,9 +366,9 @@ func TestAnOwnersStartIsCarriedOutByItsUnitsState(t *testing.T) {
 		"no new attempt, its start answering done": {state: unitInactive, starts: 1, after: unitActive,
 			outcome: guestagentstate.StartNotStarted},
 		"no new attempt, its unit still moving": {state: unitActive, reloads: 1, after: "reloading",
-			outcome: guestagentstate.StartUnknown},
+			outcome: guestagentstate.StartStarting},
 		"no new attempt, its start cut short": {state: unitActive, reloads: 1, after: unitActive, cancel: true,
-			jobErr: context.Canceled, outcome: guestagentstate.StartUnknown},
+			jobErr: context.Canceled, outcome: guestagentstate.StartStarting},
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
@@ -641,7 +644,14 @@ func TestTheUnitsStartTakesUpAnOwnersTicketAlone(t *testing.T) {
 		// AN OWNER'S TICKET WHOSE START HAS ENDED, or none is recorded under way, is no later start's.
 		"an owner's whose start ended":          {ticket: &agentRestart{Owner: true}, record: "ended"},
 		"an owner's, another's start under way": {ticket: &agentRestart{Owner: true}, record: "another's"},
-		"an owner's with no start recorded":     {ticket: &agentRestart{Owner: true}, record: "none"},
+		// A START KILLED AS IT WAS CARRIED OUT LEAVES ITS RECORD STARTING, which lapses.
+		"an owner's, its start lapsed": {ticket: &agentRestart{Owner: true}, record: "lapsed"},
+		// A CLOCK STEPPED BACK NAMES NO START UNDER WAY.
+		"an owner's, its start dated ahead": {ticket: &agentRestart{Owner: true}, record: "ahead"},
+		// A SPENT TICKET IS NONE, WHATEVER ITS RECORD: a start by hand never fails on it.
+		"a spent owner's, its start's record unreadable": {ticket: &agentRestart{Owner: true}, spent: true,
+			record: "unreadable"},
+		"an owner's with no start recorded": {ticket: &agentRestart{Owner: true}, record: "none"},
 		"an owner's, its start's record unreadable": {ticket: &agentRestart{Owner: true}, record: "unreadable",
 			failed: true},
 		"an owner's with no conversation, its start ended": {ticket: &agentRestart{Owner: true}, untold: true,
@@ -694,6 +704,17 @@ func TestTheUnitsStartTakesUpAnOwnersTicketAlone(t *testing.T) {
 				ownerStartAs(t, record, guestagentstate.StartStarting)
 			case "ended":
 				ownerStartAs(t, record, guestagentstate.StartNotStarted)
+			case "lapsed":
+				if err := writeRootRecord(record, agentOwnerStart{Request: "0123456789abcdef0123456789abcdef",
+					At:      time.Now().Add(-ownerStartLapse - time.Second).UTC(),
+					Outcome: guestagentstate.StartStarting}); err != nil {
+					t.Fatal(err)
+				}
+			case "ahead":
+				if err := writeRootRecord(record, agentOwnerStart{Request: "0123456789abcdef0123456789abcdef",
+					At: time.Now().Add(2 * time.Minute).UTC(), Outcome: guestagentstate.StartStarting}); err != nil {
+					t.Fatal(err)
+				}
 			case "another's":
 				if err := writeRootRecord(record, agentOwnerStart{Request: "fedcba9876543210fedcba9876543210",
 					At: time.Now().UTC(), Outcome: guestagentstate.StartStarting}); err != nil {
@@ -762,6 +783,47 @@ func TestAnOwnersTicketReplacedBetweenItsReadsIsNotTakenUp(t *testing.T) {
 
 	if got, r, ok, err := ownersStart(cfg, path, record, roots); ok || err != nil || got != cfg {
 		t.Fatalf("a ticket replaced between its reads was taken up: %+v, %+v, %t, %v", got, r, ok, err)
+	}
+}
+
+// AN OWNER'S TICKET HOLDS ONLY WHILE ITS START IS UNDER WAY, as a reload reads it: three answers,
+// none of them a start for a record that cannot be read.
+func TestAnOwnersTicketHoldsOnlyWhileItsStartIsUnderWay(t *testing.T) {
+	t.Parallel()
+
+	const request = "0123456789abcdef0123456789abcdef"
+
+	for name, c := range map[string]struct {
+		outcome string
+		raw     string
+		want    error
+	}{
+		"under way":   {outcome: guestagentstate.StartStarting},
+		"carried out": {outcome: guestagentstate.StartStarted, want: errOwnerStartOver},
+		"refused":     {outcome: guestagentstate.StartNotStarted, want: errOwnerStartOver},
+		"none":        {want: errOwnerStartOver},
+		"unreadable":  {raw: "{", want: errOwnerTicketUnread},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			path := filepath.Join(t.TempDir(), "agent-owner-start")
+
+			switch {
+			case c.raw != "":
+				if err := os.WriteFile(path, []byte(c.raw), 0o644); err != nil {
+					t.Fatal(err)
+				}
+			case c.outcome != "":
+				ownerStartAs(t, path, c.outcome)
+			}
+
+			if err := ownerTicketHolds(path, agentRestart{Request: request, Owner: true}, func(os.FileInfo) bool {
+				return true
+			}, time.Now()); !errors.Is(err, c.want) || (err == nil) != (c.want == nil) {
+				t.Fatalf("answered %v, want %v", err, c.want)
+			}
+		})
 	}
 }
 

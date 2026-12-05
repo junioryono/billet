@@ -629,7 +629,7 @@ func TestAnAgentStartStreamAsksTheStartAlone(t *testing.T) {
 	}
 
 	h, _ := checkoutHarness(t)
-	if _, err := h.p.OpenAgentStart(t.Context(), theInstance, false); err == nil {
+	if _, err := h.p.OpenAgentStart(t.Context(), theInstance, false); !errors.Is(err, provider.ErrNotWorkspace) {
 		t.Fatal("an agent's start reached a jail that is no workspace's running VMM")
 	}
 }

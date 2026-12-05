@@ -95,13 +95,34 @@ func ownerStartUnderWay(path, request string, roots func(iofs.FileInfo) bool, no
 		return false, err
 	}
 
-	return r.Request == request && r.Outcome == guestagentstate.StartStarting && now.Sub(r.At) <= ownerStartLapse,
-		nil
+	// A CLOCK STEPPED BACK PAST A MINUTE NAMES NO START UNDER WAY: its age cannot be told.
+	age := now.Sub(r.At)
+
+	return r.Request == request && r.Outcome == guestagentstate.StartStarting && age >= -time.Minute &&
+		age <= ownerStartLapse, nil
 }
 
-// ownerStartRecord is where the unit's start reads whether an owner's start is under way: the
-// state service's record.
+// ownerStartRecord is where the unit's start and its reload read whether an owner's start is under
+// way: the state service's record.
 var ownerStartRecord = defaultAgentOwnerStart
+
+// errOwnerStartOver is an owner's ticket whose start its record no longer says is under way: refused
+// or carried out, it is no later start's to act on.
+var errOwnerStartOver = errors.New("the owner's start this ticket names is no longer under way, so nothing is " +
+	"started on it")
+
+// ownerTicketHolds checks an owner's ticket r is one its start's record at path says is under way,
+// at now: errOwnerStartOver where it is not, and an error where the record cannot be read.
+func ownerTicketHolds(path string, r agentRestart, roots func(iofs.FileInfo) bool, now time.Time) error {
+	switch outstanding, err := ownerStartUnderWay(path, r.Request, roots, now); {
+	case err != nil:
+		return errOwnerTicketUnread
+	case !outstanding:
+		return errOwnerStartOver
+	}
+
+	return nil
+}
 
 // errOwnerTicketUnread is an owner's ticket the unit's start could not read: what it asks cannot
 // be told, so nothing is started on it, nor as the request says.
@@ -126,15 +147,6 @@ func ownersStart(c agentStartConfig, path, record string, roots func(iofs.FileIn
 		return c, agentRestart{}, false, nil
 	}
 
-	// AN OWNER'S TICKET IS TAKEN UP ONLY WHILE ITS START IS UNDER WAY, as the owner's start's record
-	// says: one its start has ended on, refused or carried out, is no later start's to act on.
-	switch outstanding, err := ownerStartUnderWay(record, first.Request, roots, time.Now()); {
-	case err != nil:
-		return c, agentRestart{}, false, errOwnerTicketUnread
-	case !outstanding:
-		return c, agentRestart{}, false, nil
-	}
-
 	owned, r, err := restartOf(c, path, roots)
 
 	switch {
@@ -142,8 +154,18 @@ func ownersStart(c agentStartConfig, path, record string, roots func(iofs.FileIn
 		// READ AGAIN, AND NO LONGER READ: what it asks now cannot be told.
 		return c, agentRestart{}, false, errOwnerTicketUnread
 	case !r.Owner || errors.Is(err, errRestartSpent):
-		// ANOTHER ASKER'S SINCE, OR SPENT: a reload's to act on, never the unit's start.
+		// ANOTHER ASKER'S SINCE, OR SPENT: never the unit's start's to act on; another owner's is held to
+		// its own start's record below.
 		return c, agentRestart{}, false, nil
+	}
+
+	// AN OWNER'S TICKET IS TAKEN UP ONLY WHILE ITS START IS UNDER WAY, as the owner's start's record
+	// says: one its start has ended on, refused or carried out, is no later start's to act on.
+	switch held := ownerTicketHolds(record, r, roots, time.Now()); {
+	case errors.Is(held, errOwnerStartOver):
+		return c, agentRestart{}, false, nil
+	case held != nil:
+		return c, agentRestart{}, false, held
 	case err != nil:
 		return c, agentRestart{}, false, fmt.Errorf("the owner's start of the agent: %w", err)
 	}
@@ -371,13 +393,25 @@ func (o agentOwner) Admit(ctx context.Context, restart bool) guestcheckout.Admis
 // carry carries an admitted start out: its ticket, then the unit's reload where it was active or
 // its start where it was not; and records what became of it, judged by the attempt recorded after
 // AND WHAT BEGAN IT: only an attempt its lineage says this start began is this start's, ended as it
-// started where its agent recorded its end, and started where its start answered done; none of
-// this start's, with nothing still under way, is not started; and a start cut short (its context
-// ended, systemd's job perhaps still carried out) or still moving is could-not-tell.
+// started where its agent recorded its end, and started where its start answered done with its
+// session up and its attempt still recorded; no attempt recorded since, with nothing still under
+// way, is not started; any other attempt is could-not-tell; and a start cut short (its context
+// ended, systemd's job perhaps still carried out) or still moving leaves its record starting, which
+// lapses to could-not-tell.
 func (o agentOwner) carry(ctx context.Context, request, attempt, state string, stop bool) error {
 	outcome := guestagentstate.StartUnknown
 
+	// LEFT STARTING WHERE SYSTEMD'S JOB MAY STILL MOVE: the unit's start still takes up this start's
+	// ticket as its own while its record says so, and the record lapses to could-not-tell.
+	leave := false
+
 	defer func() {
+		if leave {
+			o.say("the owner's start of the agent was cut short or is still moving; its record is left starting")
+
+			return
+		}
+
 		if err := o.recordOutcome(request, outcome); err != nil {
 			o.say(fmt.Sprintf("what became of the owner's start of the agent was not recorded: %v", err))
 		}
@@ -398,6 +432,10 @@ func (o agentOwner) carry(ctx context.Context, request, attempt, state string, s
 		started = o.startUnit(ctx)
 	}
 
+	// WHETHER ANYTHING STILL MOVES IS ASKED BEFORE THE ATTEMPT IS READ: a job that ends between the
+	// two is then read as it ended.
+	moving := ctx.Err() != nil || o.moving(ctx)
+
 	now, end, err := o.settle.recordedEnd()
 	lineage, began := lineageOf(o.lineage, now, o.settle.rootOnly)
 	ours := began && lineage.Owner && lineage.Request == request
@@ -405,9 +443,10 @@ func (o agentOwner) carry(ctx context.Context, request, attempt, state string, s
 	switch {
 	case err != nil:
 		return errors.Join(started, fmt.Errorf("read the attempt the owner's start began: %w", err))
-	case ctx.Err() != nil || o.moving(ctx):
+	case moving:
 		// CUT SHORT, OR STILL MOVING, FIRST: systemd's job may yet begin, or begin again, this
 		// start's attempt, and what is recorded now is no final word on it.
+		leave = true
 	case ours && end != nil:
 		outcome = guestagentstate.StartEnded
 	case ours && started == nil:
@@ -428,16 +467,18 @@ func (o agentOwner) carry(ctx context.Context, request, attempt, state string, s
 
 	// A CALLER GONE WHILE IT WAS JUDGED SAYS NOTHING FINAL: systemd's job may yet move.
 	if ctx.Err() != nil {
-		outcome = guestagentstate.StartUnknown
+		leave = true
 	}
 
 	if started != nil {
 		return fmt.Errorf("the owner's start of the agent: %w", started)
 	}
 
-	if outcome == guestagentstate.StartStarted {
+	switch {
+	case leave:
+	case outcome == guestagentstate.StartStarted:
 		o.say("started the agent again at its owner's asking")
-	} else {
+	default:
 		o.say("the owner's start of the agent was carried out, and what became of it is " + outcome)
 	}
 

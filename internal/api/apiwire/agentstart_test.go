@@ -3,6 +3,7 @@ package apiwire
 import (
 	"context"
 	"errors"
+	"strings"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -53,6 +54,13 @@ func TestAStartIsFollowedWithinItsBound(t *testing.T) {
 		"settled later": {shows: []shown{read(request, AgentStartStarting), read(request,
 			AgentStartStarting), read(request, AgentStartNotStarted)}, outcome: AgentStartNotStarted,
 			took: 2 * time.Second, shown: true},
+		// A READ THAT NAMES NO START, OR ONE ITS GUEST COULD NOT READ NAMING ANOTHER, IS NO OTHER START
+		// RECORDED SINCE: the follow goes on.
+		"a read naming no start": {shows: []shown{read("", AgentStartStarting), read(request, AgentStartStarted)},
+			outcome: AgentStartStarted, took: time.Second, shown: true},
+		"an unread show naming another": {shows: []shown{{agent: AgentState{Read: "unreadable",
+			StartRequest: strings.Repeat("6f", 16)}}, read(request, AgentStartStarted)},
+			outcome: AgentStartStarted, took: time.Second, shown: true},
 		"never settled": {shows: []shown{read(request, AgentStartStarting)}, outcome: AgentStartStarting,
 			took: 10 * time.Second},
 		"an outcome outside the set": {shows: []shown{read(request, "done")}, outcome: AgentStartStarting,

@@ -133,6 +133,40 @@ func TestAnOwnersStartUsesItsCheckedPieces(t *testing.T) {
 		t.Error("agentStart answers an owner's held start done")
 	}
 
+	// AN OWNER'S TICKET ON A RELOAD IS ITS START'S ONLY WHILE THAT START IS UNDER WAY.
+	if !strings.Contains(start, "if ticket.Owner {\n\t\t\tif err := ownerTicketHolds(ownerStartRecord, ticket, "+
+		"startRoots, time.Now()); err != nil {") {
+		t.Error("agentStart's reload takes up an owner's ticket whatever its start's record says")
+	}
+
+	// THE UNIT'S START READS THE TICKET AND THE RECORD WHERE AN OWNER'S START WRITES THEM.
+	if ownerTicket != newAgentSettle("systemctl", "unit").ticket || ownerStartRecord != newAgentOwner("systemctl",
+		"unit", nil).record {
+		t.Errorf("the unit's start reads %s and %s, not where an owner's start writes them", ownerTicket,
+			ownerStartRecord)
+	}
+
+	// THE IMAGE REMOVES A FORK'S SNAPSHOT OF WHAT BEGAN ITS ATTEMPTS, AND OF ITS OWNER'S LAST START, WHERE
+	// THE GUEST WRITES THEM.
+	image, err := os.ReadFile("../../../scripts/build-guest-image.sh")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	for _, want := range []string{"${BILLET_AGENT_LINEAGE_FILE:-" + defaultAgentLineage + "}",
+		"${BILLET_AGENT_OWNER_START_FILE:-" + defaultAgentOwnerStart + "}"} {
+		if !strings.Contains(string(image), want) {
+			t.Errorf("the image's workspace start does not remove %s", want)
+		}
+	}
+
+	// THE CHECKOUT SERVICE ENDS ONLY ONCE EVERY START IT ADMITTED HAS ENDED.
+	serveBody := bodyOf(t, "../../guestcheckout/serve_linux.go", "func Serve(")
+	if waits, joins := strings.Index(serveBody, "defer srv.WaitStarts()"), strings.Index(serveBody,
+		"defer wg.Wait()"); waits < 0 || joins < 0 || waits > joins {
+		t.Errorf("Serve does not wait for its admitted starts after its connections:\n%s", serveBody)
+	}
+
 	// AN OWNER'S TICKET IS GIVEN THE RESTART'S WAIT IN ITS BOUND.
 	if !strings.Contains(start, "if early.Owner {\n\t\tbound += agentStopWait") {
 		t.Error("agentStart does not give an owner's ticket the restart's wait in its bound")

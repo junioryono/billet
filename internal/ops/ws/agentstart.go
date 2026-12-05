@@ -162,9 +162,10 @@ func startWords(outcome string) string {
 		return "Its agent ended as it started, as its guest reports it (it may not be signed in)."
 	case apiwire.AgentStartNotStarted:
 		return "This start began no agent, as its guest reports it: a settle for its VM's stop held it back, the " +
-			"agent was started another way meanwhile, or the session its restart ended would not end."
+			"unit was stopped or started another way meanwhile, or the session its restart ended would not end."
 	case apiwire.AgentStartUnknown:
-		return "Its guest could not tell whether its agent started."
+		return "Whether this start started its agent could not be told: its guest could not tell, or another " +
+			"start of its agent was asked since and this one can no longer be read."
 	case apiwire.AgentStartStarting:
 		return "Nothing was said of what became of the start in time; it may still be under way."
 	default:

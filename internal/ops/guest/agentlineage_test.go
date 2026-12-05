@@ -133,6 +133,9 @@ func TestAnOwnersStartCountsRestartsFromNone(t *testing.T) {
 					t.Fatal(err)
 				}
 
+				// A RECORD OF ITS OWN IS DATED APART FROM THE ONE IT TOOK UP.
+				time.Sleep(time.Second)
+
 				// ITS FIRST RECORD OF ITS OWN IS THE CRASH JUDGED AGAIN, never a count set back.
 				for range 20 {
 					next.ticks(t.Context(), 1)

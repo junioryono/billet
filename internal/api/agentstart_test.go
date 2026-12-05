@@ -202,8 +202,9 @@ func TestAGrantEndedWhileTheOwnerIsProvedIsToldNothing(t *testing.T) {
 
 	code, body := send(t, workspacesAPI(t, ws), g, http.MethodPost, "/api/v1/workspaces/{id}/agent/start",
 		"/api/v1/workspaces/"+wsID(1)+"/agent/start", "")
-	if code == http.StatusAccepted || code == http.StatusForbidden || strings.Contains(string(body), "GitHub no longer lets") {
-		t.Fatalf("a start whose grant ended while its owner was proved answered %d: %s", code, body)
+	if code != http.StatusUnauthorized || !strings.Contains(string(body), "sign-in ended") {
+		t.Fatalf("a start whose grant ended while its owner was proved answered %d: %s; want its sign-in ended",
+			code, body)
 	}
 
 	ws.mu.Lock()
@@ -227,27 +228,44 @@ func TestAShareRevokedWhileTheOwnerIsProvedStartsNothing(t *testing.T) {
 		s.sharing.shares[wsID(1)] = nil
 	}
 
-	for name, change := range map[string]func(s *startingWorkspaces){
-		"the share revoked": revoke,
+	move := func(s *startingWorkspaces) {
+		s.fakeWorkspaces.mu.Lock()
+		defer s.fakeWorkspaces.mu.Unlock()
+
+		row := s.rows[wsID(1)]
+		row.CurrentCompute = "c2"
+		s.rows[wsID(1)] = row
+	}
+
+	ownerRefused := func(s *startingWorkspaces) {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+
+		s.proofErr = &api.Refusal{Status: http.StatusForbidden, Code: api.CodeForbidden,
+			Message: "GitHub no longer lets"}
+	}
+
+	for name, c := range map[string]struct {
+		change func(s *startingWorkspaces)
+		want   int
+		says   string
+	}{
+		// A SHARE REVOKED IS NO SUCH WORKSPACE, as for anyone it is not shared with.
+		"the share revoked": {change: revoke, want: http.StatusNotFound, says: "no such workspace"},
 		// GITHUB'S WORD OF THE OWNER IS NOT TOLD A PERSON WHOSE SHARE WAS REVOKED MEANWHILE.
-		"the share revoked, the owner refused": func(s *startingWorkspaces) {
+		"the share revoked, the owner refused": {change: func(s *startingWorkspaces) {
 			revoke(s)
-
-			s.mu.Lock()
-			defer s.mu.Unlock()
-
-			s.proofErr = &api.Refusal{Status: http.StatusForbidden, Code: api.CodeForbidden,
-				Message: "GitHub no longer lets"}
-		},
-		"the workspace moved": func(s *startingWorkspaces) {
-			s.fakeWorkspaces.mu.Lock()
-			defer s.fakeWorkspaces.mu.Unlock()
-
-			row := s.rows[wsID(1)]
-			row.CurrentCompute = "c2"
-			s.rows[wsID(1)] = row
-		},
+			ownerRefused(s)
+		}, want: http.StatusNotFound, says: "no such workspace"},
+		"the workspace moved": {change: move, want: http.StatusConflict,
+			says: "changed while its agent's start was asked"},
+		"the workspace moved, the owner refused": {change: func(s *startingWorkspaces) {
+			move(s)
+			ownerRefused(s)
+		}, want: http.StatusConflict, says: "changed while its agent's start was asked"},
 	} {
+		change := c.change
+
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
 
@@ -256,8 +274,9 @@ func TestAShareRevokedWhileTheOwnerIsProvedStartsNothing(t *testing.T) {
 
 			code, body := send(t, workspacesAPI(t, ws), hubot(t), http.MethodPost, "/api/v1/workspaces/{id}/agent/start",
 				"/api/v1/workspaces/"+wsID(1)+"/agent/start", "")
-			if code == http.StatusAccepted || strings.Contains(string(body), "GitHub no longer lets") {
-				t.Fatalf("a start whose access changed while its owner was proved answered %d: %s", code, body)
+			if code != c.want || !strings.Contains(string(body), c.says) {
+				t.Fatalf("a start whose access changed while its owner was proved answered %d: %s; want %d saying %q",
+					code, body, c.want, c.says)
 			}
 
 			ws.mu.Lock()
