@@ -94,7 +94,7 @@ func TestAnOperatorSetsAWebhookAndSeesItsSecretOnce(t *testing.T) {
 		{"webhook", "show", "whsec_s3cr3tMfKQ9r8GKYqrTwjUPD8ILPZIo2La"},
 		{"webhook", "hooks.example:443/s3cr3t"},
 	} {
-		err, printed := webhookRefusal(t, cfg, args...)
+		printed, err := webhookRefusal(t, cfg, args...)
 		if err == nil || !strings.Contains(err.Error(), "never given as an argument") || leaksAddress(err.Error()) ||
 			leaksAddress(printed) || strings.Contains(err.Error()+printed, "whsec_") {
 			t.Errorf("%v answered %v, printing %q", args, err, printed)
@@ -116,7 +116,7 @@ func TestAnOperatorSetsAWebhookAndSeesItsSecretOnce(t *testing.T) {
 	} {
 		given := slices.DeleteFunc(slices.Clone(args[:]), func(s string) bool { return s == "" })
 
-		err, printed := webhookRefusal(t, cfg, given...)
+		printed, err := webhookRefusal(t, cfg, given...)
 		if err == nil || !strings.Contains(err.Error(), want) || leaksAddress(err.Error()) || leaksAddress(printed) {
 			t.Errorf("%v answered %v, printing %q; want %q, quoting nothing", given, err, printed, want)
 		}
@@ -231,15 +231,15 @@ func TestAnOperatorRotatesTestsAndRemovesAWebhook(t *testing.T) {
 	}
 }
 
-// webhookRefusal runs `billet applications` with args and answers its error and all it
-// printed, stdout and stderr together.
-func webhookRefusal(t *testing.T, cfg string, args ...string) (error, string) {
+// webhookRefusal runs `billet applications` with args and answers all it printed,
+// stdout and stderr together, and its error.
+func webhookRefusal(t *testing.T, cfg string, args ...string) (string, error) {
 	t.Helper()
 
 	env, out, errs := appsEnv("")
 	err := runApplications(t.Context(), env, append(args, "--config", cfg), acmeOwner)
 
-	return err, out.String() + errs.String()
+	return out.String() + errs.String(), err
 }
 
 // webhookHelp runs `billet applications` with args, a request for help, and answers what

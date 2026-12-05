@@ -148,7 +148,7 @@ var hostAndPath = regexp.MustCompile(
 
 // hostAndPort is any host name with a port: an address written without its scheme or
 // its path.
-var hostAndPort = regexp.MustCompile(`^(\[[0-9A-Fa-f:.]+\]|[A-Za-z0-9.-]+):[0-9]{1,5}$`)
+var hostAndPort = regexp.MustCompile(`^(\[[0-9A-Fa-f:.]+\]|[A-Za-z0-9.-]+):\d{1,5}$`)
 
 // webhookApplicationNamed is the application a webhook command names, by its id or its
 // name; one that is not found is said so without quoting what was given, which may be an

@@ -399,7 +399,6 @@ func TestALiveViewsOpenIsToldOnlyOnceItOpened(t *testing.T) {
 		if got := eventsOf(t, r.a, r.app.ID); len(got) != before {
 			t.Errorf("%s: a refused open told %v", name, typesOf(got[before:]))
 		}
-
 	}
 
 	// ADMITTED: nothing recorded and nothing told until the edge records the view open.
