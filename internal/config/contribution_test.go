@@ -294,3 +294,83 @@ func TestAReserveIsNoPartOfACloudNodesOffer(t *testing.T) {
 		t.Fatalf("memory %s, reserved %s; want all 64GiB and nothing reserved", got.Memory, got.Reserved)
 	}
 }
+
+// A NESTED HOST'S OWN SHARE COMES OFF WHAT IT DETECTED, and never off what the operator
+// wrote: a max_vcpu or max_memory is their decision about this host. reserve_memory
+// still comes off beside it, and a docker node is not a Firecracker host.
+func TestAHostTypesReserveComesOffWhatTheNodeDetected(t *testing.T) {
+	t.Parallel()
+	host := HostType{Name: "m8i.xlarge", VCPU: 4, Memory: 16 * GiB, Nested: true, Probed: "2026-12-05",
+		ReserveVCPU: 1, ReserveMemory: 5 * GiB}
+	for name, c := range map[string]struct {
+		node       NodeConfig
+		vcpu       int
+		memory     ByteSize
+		hostVCPU   int
+		hostMemory ByteSize
+	}{
+		"detected":                 {NodeConfig{Provider: ProviderFirecracker}, 3, 11 * GiB, 1, 5 * GiB},
+		"max_vcpu written":         {NodeConfig{Provider: ProviderFirecracker, MaxVCPU: 4}, 4, 11 * GiB, 0, 5 * GiB},
+		"max_memory written":       {NodeConfig{Provider: ProviderFirecracker, MaxMemory: 12 * GiB}, 3, 12 * GiB, 1, 0},
+		"reserve_memory beside it": {NodeConfig{Provider: ProviderFirecracker, ReserveMemory: GiB}, 3, 10 * GiB, 1, 5 * GiB},
+		"docker":                   {NodeConfig{Provider: ProviderDocker}, 4, 16 * GiB, 0, 0},
+	} {
+		got := c.node.ContributionOn(4, 16*GiB, host)
+		if got.VCPU != c.vcpu || got.Memory != c.memory || got.HostVCPU != c.hostVCPU || got.HostMemory != c.hostMemory {
+			t.Errorf("%s: offers %d vCPU and %s, host held %d and %s; want %d, %s, %d, %s", name, got.VCPU, got.Memory,
+				got.HostVCPU, got.HostMemory, c.vcpu, c.memory, c.hostVCPU, c.hostMemory)
+		}
+		if (got.HostVCPU > 0 || got.HostMemory > 0) != (got.HostType == host.Name) {
+			t.Errorf("%s: names host type %q beside a reserve of %d and %s", name, got.HostType, got.HostVCPU,
+				got.HostMemory)
+		}
+	}
+}
+
+// A HOST WHOSE OWN SHARE LEAVES ITS GUESTS NOTHING IS REFUSED, naming the type and its
+// share, rather than registering a node no tier can place on.
+func TestAHostTypesReserveThatLeavesNothingIsRefused(t *testing.T) {
+	t.Parallel()
+	host := HostType{Name: "m8i.large", VCPU: 2, Memory: 8 * GiB, Nested: true, Probed: "2026-12-05",
+		ReserveVCPU: 2, ReserveMemory: 5 * GiB}
+	node := NodeConfig{Provider: ProviderFirecracker}
+	err := node.ContributionOn(2, 8*GiB, host).Offered()
+	if err == nil || !strings.Contains(err.Error(), "m8i.large") {
+		t.Fatalf("offered = %v, want a refusal naming the type", err)
+	}
+	// MEMORY ALONE LEFT AT NOTHING is refused too, though a vCPU is left.
+	memoryOnly := host
+	memoryOnly.ReserveVCPU, memoryOnly.ReserveMemory = 1, 8*GiB
+	if err := node.ContributionOn(2, 8*GiB, memoryOnly).Offered(); err == nil || !strings.Contains(err.Error(), "m8i.large") {
+		t.Fatalf("a host whose share leaves its guests no memory: %v, want a refusal naming the type", err)
+	}
+	roomy := HostType{Name: "m8i.xlarge", VCPU: 4, Memory: 16 * GiB, Nested: true, Probed: "2026-12-05",
+		ReserveVCPU: 1, ReserveMemory: 5 * GiB}
+	if err := node.ContributionOn(4, 16*GiB, roomy).Offered(); err != nil {
+		t.Fatalf("a host with room left is refused: %v", err)
+	}
+}
+
+// THE SHARE IS COUNTED FROM THE TYPE'S OWN SIZE, never taken off what the kernel reports:
+// a kernel reports less memory than its type has, the measured share already holds that
+// part, and taking the share off the report would hold it back twice and disagree with
+// what the pool sizes a host of this type at.
+func TestAHostTypesShareIsCountedFromTheTypesSize(t *testing.T) {
+	t.Parallel()
+	host := HostType{Name: "m8i.xlarge", VCPU: 4, Memory: 16 * GiB, Nested: true, Probed: "2026-12-05",
+		ReserveVCPU: 1, ReserveMemory: 5 * GiB}
+	got := (&NodeConfig{Provider: ProviderFirecracker}).ContributionOn(4, 15*GiB+300*MiB, host)
+	vcpu, memory := host.Offers()
+	if got.VCPU != vcpu || got.Memory != memory {
+		t.Fatalf("offers %d vCPU and %s on a kernel reporting 15.3GiB; want the type's offer, %d and %s",
+			got.VCPU, got.Memory, vcpu, memory)
+	}
+	if got.HostMemory != 15*GiB+300*MiB-memory || got.DetectedMemory != 15*GiB+300*MiB {
+		t.Fatalf("held back %s of a detected %s", got.HostMemory, got.DetectedMemory)
+	}
+	// A HOST SMALLER THAN ITS TYPE'S OFFER (a kernel that reported less again) offers
+	// what it has: the offer is a ceiling, never a floor.
+	if got := (&NodeConfig{Provider: ProviderFirecracker}).ContributionOn(2, 9*GiB, host); got.VCPU != 2 || got.Memory != 9*GiB {
+		t.Fatalf("a host reporting less than its offer offers %d and %s, want 2 and 9GiB", got.VCPU, got.Memory)
+	}
+}

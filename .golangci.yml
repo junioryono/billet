@@ -764,6 +764,21 @@ linters:
           allow:
             - $gostd
 
+        # What this host says it is (#1030): its EC2 type from its own DMI, read by the
+        # node's contribution, `billet init` and `billet check`; a leaf, the standard
+        # library only, and no network and no program, as its doc promises.
+        hosttype:
+          list-mode: strict
+          files:
+            - "${config-path}/internal/hosttype/**"
+          allow:
+            - $gostd
+          deny:
+            - pkg: "net"
+              desc: "internal/hosttype reads the host's own DMI, and reaches no network (#1030)."
+            - pkg: "os/exec"
+              desc: "internal/hosttype reads the host's own DMI, and runs no program (#1030)."
+
         thinpool:
           list-mode: strict
           files:

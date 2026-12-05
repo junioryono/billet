@@ -6,17 +6,18 @@ import "slices"
 type ProviderKind string
 
 const (
-	// ProviderFirecracker runs one Firecracker microVM per job on bare metal.
-	// Requires /dev/kvm.
+	// ProviderFirecracker runs one Firecracker microVM per job, on a host with
+	// /dev/kvm: bare metal, or a virtual machine given nested virtualisation (an EC2
+	// type launched with it, #1030).
 	ProviderFirecracker ProviderKind = "firecracker"
 	// ProviderTart runs macOS and Linux arm64 guests on Apple Silicon. Requires
 	// Tart, which is FSL-licensed and installed separately.
 	ProviderTart ProviderKind = "tart"
 	// ProviderEC2 launches one instance per job — on demand unless node.ec2.spot
 	// says otherwise, because a reclaimed spot instance is a failed build that
-	// GitHub will not requeue. Firecracker is not an option on EC2 outside .metal
-	// instances, so here the instance itself is the isolation boundary, which is
-	// also why this backend may run untrusted work at all.
+	// GitHub will not requeue. It runs the job in the instance itself, with no microVM
+	// inside, so the instance is the isolation boundary, which is also why this backend
+	// may run untrusted work at all.
 	ProviderEC2 ProviderKind = "ec2"
 	// ProviderCodeBuild runs one AWS CodeBuild build per job, started through the
 	// API after billet has already escrowed the job.

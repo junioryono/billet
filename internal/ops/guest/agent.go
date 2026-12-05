@@ -85,7 +85,7 @@ func mountHome(owner agentguest.HomeOwner, log *slog.Logger) func([]byte) guests
 	}
 }
 
-// agent is `billet guest agent start|report|serve|exec|supervise`.
+// agent is `billet guest agent start|report|serve|exec|supervise|trust`.
 func agent(ctx context.Context, env cli.Env, args []string) error {
 	if len(args) > 0 {
 		switch args[0] {
@@ -99,10 +99,12 @@ func agent(ctx context.Context, env cli.Env, args []string) error {
 			return agentExec(ctx, env, args[1:], runAgent(env), rootOnly)
 		case "supervise":
 			return agentSupervise(ctx, env, args[1:])
+		case "trust":
+			return agentTrust(env, args[1:])
 		}
 	}
 
-	return errors.New("usage: billet guest agent <start|report|serve|exec|supervise> [flags] (run inside a " +
+	return errors.New("usage: billet guest agent <start|report|serve|exec|supervise|trust> [flags] (run inside a " +
 		"workspace's VM)")
 }
 
@@ -118,6 +120,9 @@ type agentStartConfig struct {
 	// start leaves the prompt, root's, for the agent's own command to read; billet is this
 	// binary, which reads it.
 	prompt, permissionMode, promptFile, billet string
+	// scheduled is a start whose request is a scheduled run's (#1321), taken from the request
+	// before a restart drops its prompt: nobody is at its terminal (unattended).
+	scheduled bool
 	// owner is a start its workspace's owner asked (#1462), each of whose attempts is named in
 	// lineage, root's, before it is recorded, so the supervisor takes it up as a new lineage.
 	owner                 bool
@@ -421,10 +426,17 @@ func readAgentRequest(path string, c *agentStartConfig) error {
 		return err
 	}
 
-	c.checkout, c.name, c.conversation, c.resume, c.home = req.Checkout, req.Name, req.Conversation, req.Resume, req.Home
-	c.prompt, c.permissionMode, c.task = req.Prompt, req.PermissionMode, req.Prompt
+	takeRequest(c, req)
 
 	return nil
+}
+
+// takeRequest puts req's start in c, and whether req is a scheduled run's, which a restart that
+// drops its prompt keeps.
+func takeRequest(c *agentStartConfig, req agentRequest) {
+	c.checkout, c.name, c.conversation, c.resume, c.home = req.Checkout, req.Name, req.Conversation, req.Resume, req.Home
+	c.prompt, c.permissionMode, c.task = req.Prompt, req.PermissionMode, req.Prompt
+	c.scheduled = req.Prompt != "" || req.PermissionMode != ""
 }
 
 // readRequestFile is the request at path, refusing a file roots does not judge root's alone,
@@ -780,6 +792,14 @@ func startAdmitted(ctx context.Context, env cli.Env, c agentStartConfig, ticket 
 			}); err != nil {
 			return fmt.Errorf("leave the scheduled run's prompt for the agent: %w", err)
 		}
+	}
+
+	// THE CHECKOUT'S FOLDER TRUST (#1520), recorded as the account once, before the start's
+	// attempts, in the owner's home or, with none, the account's own, so the agent never asks its
+	// owner to trust the checkout billet chose; an unattended start that could not record it begins
+	// nothing, and an attended one says why and starts its agent.
+	if err := trustBefore(ctx, c, account, env.Stderr, trustAsAccount); err != nil {
+		return err
 	}
 
 	// EVERY ATTEMPT AN IDENTITY OF ITS OWN, the resume startAndWatch makes of a begin that

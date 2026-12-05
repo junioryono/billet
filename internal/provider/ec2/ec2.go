@@ -165,6 +165,12 @@ func (r Reader) Jobs(ctx context.Context) ([]*provider.Instance, error) { return
 // PoolHosts lists the deployment's pool hosts that are not terminated (Hosts.Live).
 func (r Reader) PoolHosts(ctx context.Context) ([]HostRecord, error) { return r.p.Hosts().Live(ctx) }
 
+// NodeHosts lists the deployment's configured Firecracker nodes' own instances that are
+// not terminated, by their node-owner tag (Hosts.NodeHosts).
+func (r Reader) NodeHosts(ctx context.Context) ([]HostRecord, error) {
+	return r.p.Hosts().NodeHosts(ctx)
+}
+
 // PoolHost describes one of the deployment's pool hosts by its instance id
 // (Hosts.Describe): ErrHostNotFound when EC2 names none, which is not proof it is gone.
 func (r Reader) PoolHost(ctx context.Context, id string) (HostRecord, error) {

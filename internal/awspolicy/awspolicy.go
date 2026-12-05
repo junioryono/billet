@@ -434,11 +434,12 @@ type Inputs struct {
 	Network *Network
 	// Cache, when non-nil, adds the sticky-disk cache statements.
 	Cache *Cache
-	// SelfAttach adds what a node on AWS metal needs to attach its cache volumes to its
-	// own instance (ADR-030): the instance half of AttachVolume and DetachVolume, on an
-	// instance carrying this deployment's pool-owner tag, which every pool host and no
-	// job instance carries. The volume half is the cache's own attach statement. It
-	// needs Cache.
+	// SelfAttach adds what a Firecracker node on EC2 needs to attach its cache volumes
+	// to its own instance (ADR-030): the instance half of AttachVolume and
+	// DetachVolume, on an instance carrying this deployment's pool-owner tag, which
+	// every pool host and no job instance carries, or its node-owner tag, which an
+	// operator puts on a node's own instance that is no pool host (#1030). The volume
+	// half is the cache's own attach statement. It needs Cache.
 	SelfAttach bool
 	// CodeBuild, when non-nil, adds the statements a codebuild NODE needs.
 	//
@@ -658,11 +659,19 @@ func (in Inputs) Build() (Policy, error) {
 		// THE INSTANCE HALF. AttachVolume and DetachVolume authorize the volume and the
 		// instance each, and the cache's attach statement scopes the volume by billet's
 		// owner tag, which a pool host does not carry: it is launched with the pool's.
+		// OR A NODE'S OWN INSTANCE THAT IS NO POOL HOST (#1030): a configured Firecracker
+		// node on EC2, metal or nested, which its operator tags with the node-owner tag,
+		// in a statement of its own, because two keys in one condition must both hold.
 		p.Statement = append(p.Statement, Statement{
 			Sid: "BilletCacheSelfAttach", Effect: "Allow",
 			Action:    ebss3.SelfAttachIAMActions(),
 			Resource:  []string{"arn:" + partition + ":ec2:*:*:instance/*"},
 			Condition: ownerTagCondition("aws:ResourceTag/"+ec2.PoolOwnerTagKey, in.Owner),
+		}, Statement{
+			Sid: "BilletCacheSelfAttachNode", Effect: "Allow",
+			Action:    ebss3.SelfAttachIAMActions(),
+			Resource:  []string{"arn:" + partition + ":ec2:*:*:instance/*"},
+			Condition: ownerTagCondition("aws:ResourceTag/"+ec2.NodeOwnerTagKey, in.Owner),
 		})
 
 		// AND THE TAGS A CREATE CARRIES, which EC2 authorizes as ec2:CreateTags of its

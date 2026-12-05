@@ -1,0 +1,296 @@
+{
+  "RegisterRequest.inventory_known": {
+    "version": 1982211185,
+    "min_version": 1365648989,
+    "release": "RegisterRequest.release",
+    "installed_digest": "RegisterRequest.installed_digest",
+    "node": "RegisterRequest.node",
+    "provider": "RegisterRequest.provider",
+    "guest_os": [
+      "RegisterRequest.guest_os[0]"
+    ],
+    "architectures": [
+      "RegisterRequest.architectures[0]"
+    ],
+    "memory_guard": {
+      "min_available_bytes": 1354857396,
+      "max_full_pressure": 5246.375
+    },
+    "site": "RegisterRequest.site",
+    "site_store": "RegisterRequest.site_store",
+    "vcpu": 1432503943,
+    "memory": 1222113448,
+    "ec2_shapes": [
+      {
+        "type": "RegisterRequest.ec2_shapes[0].type",
+        "vcpu": 84739990,
+        "memory": 530032884,
+        "price_usd_per_hour": 140301506,
+        "arch": "RegisterRequest.ec2_shapes[0].arch"
+      }
+    ],
+    "codebuild_fleet": "RegisterRequest.codebuild_fleet",
+    "codebuild_jit_parameter_path": "RegisterRequest.codebuild_jit_parameter_path",
+    "codebuild_region": "RegisterRequest.codebuild_region",
+    "instances": [
+      "RegisterRequest.instances[0]"
+    ],
+    "inventory_known": true,
+    "workspaces": {
+      "store": "RegisterRequest.workspaces.store",
+      "homes": [
+        {
+          "kind": "RegisterRequest.workspaces.homes[0].kind"
+        }
+      ],
+      "own_address": "RegisterRequest.workspaces.own_address"
+    },
+    "deployment": "RegisterRequest.deployment",
+    "incarnation": "RegisterRequest.incarnation"
+  },
+  "RegisterRequest.workspaces.browsers": {
+    "version": 1982211185,
+    "min_version": 1365648989,
+    "release": "RegisterRequest.release",
+    "installed_digest": "RegisterRequest.installed_digest",
+    "node": "RegisterRequest.node",
+    "provider": "RegisterRequest.provider",
+    "guest_os": [
+      "RegisterRequest.guest_os[0]"
+    ],
+    "architectures": [
+      "RegisterRequest.architectures[0]"
+    ],
+    "memory_guard": {
+      "min_available_bytes": 1354857396,
+      "max_full_pressure": 5246.375
+    },
+    "site": "RegisterRequest.site",
+    "site_store": "RegisterRequest.site_store",
+    "vcpu": 1432503943,
+    "memory": 1222113448,
+    "ec2_shapes": [
+      {
+        "type": "RegisterRequest.ec2_shapes[0].type",
+        "vcpu": 84739990,
+        "memory": 530032884,
+        "price_usd_per_hour": 140301506,
+        "arch": "RegisterRequest.ec2_shapes[0].arch"
+      }
+    ],
+    "codebuild_fleet": "RegisterRequest.codebuild_fleet",
+    "codebuild_jit_parameter_path": "RegisterRequest.codebuild_jit_parameter_path",
+    "codebuild_region": "RegisterRequest.codebuild_region",
+    "instances": [
+      "RegisterRequest.instances[0]"
+    ],
+    "workspaces": {
+      "store": "RegisterRequest.workspaces.store",
+      "browsers": true,
+      "homes": [
+        {
+          "kind": "RegisterRequest.workspaces.homes[0].kind"
+        }
+      ],
+      "own_address": "RegisterRequest.workspaces.own_address"
+    },
+    "deployment": "RegisterRequest.deployment",
+    "incarnation": "RegisterRequest.incarnation"
+  },
+  "RegisterRequest.workspaces.builds": {
+    "version": 1982211185,
+    "min_version": 1365648989,
+    "release": "RegisterRequest.release",
+    "installed_digest": "RegisterRequest.installed_digest",
+    "node": "RegisterRequest.node",
+    "provider": "RegisterRequest.provider",
+    "guest_os": [
+      "RegisterRequest.guest_os[0]"
+    ],
+    "architectures": [
+      "RegisterRequest.architectures[0]"
+    ],
+    "memory_guard": {
+      "min_available_bytes": 1354857396,
+      "max_full_pressure": 5246.375
+    },
+    "site": "RegisterRequest.site",
+    "site_store": "RegisterRequest.site_store",
+    "vcpu": 1432503943,
+    "memory": 1222113448,
+    "ec2_shapes": [
+      {
+        "type": "RegisterRequest.ec2_shapes[0].type",
+        "vcpu": 84739990,
+        "memory": 530032884,
+        "price_usd_per_hour": 140301506,
+        "arch": "RegisterRequest.ec2_shapes[0].arch"
+      }
+    ],
+    "codebuild_fleet": "RegisterRequest.codebuild_fleet",
+    "codebuild_jit_parameter_path": "RegisterRequest.codebuild_jit_parameter_path",
+    "codebuild_region": "RegisterRequest.codebuild_region",
+    "instances": [
+      "RegisterRequest.instances[0]"
+    ],
+    "workspaces": {
+      "builds": true,
+      "store": "RegisterRequest.workspaces.store",
+      "homes": [
+        {
+          "kind": "RegisterRequest.workspaces.homes[0].kind"
+        }
+      ],
+      "own_address": "RegisterRequest.workspaces.own_address"
+    },
+    "deployment": "RegisterRequest.deployment",
+    "incarnation": "RegisterRequest.incarnation"
+  },
+  "RegisterRequest.workspaces.forks": {
+    "version": 1982211185,
+    "min_version": 1365648989,
+    "release": "RegisterRequest.release",
+    "installed_digest": "RegisterRequest.installed_digest",
+    "node": "RegisterRequest.node",
+    "provider": "RegisterRequest.provider",
+    "guest_os": [
+      "RegisterRequest.guest_os[0]"
+    ],
+    "architectures": [
+      "RegisterRequest.architectures[0]"
+    ],
+    "memory_guard": {
+      "min_available_bytes": 1354857396,
+      "max_full_pressure": 5246.375
+    },
+    "site": "RegisterRequest.site",
+    "site_store": "RegisterRequest.site_store",
+    "vcpu": 1432503943,
+    "memory": 1222113448,
+    "ec2_shapes": [
+      {
+        "type": "RegisterRequest.ec2_shapes[0].type",
+        "vcpu": 84739990,
+        "memory": 530032884,
+        "price_usd_per_hour": 140301506,
+        "arch": "RegisterRequest.ec2_shapes[0].arch"
+      }
+    ],
+    "codebuild_fleet": "RegisterRequest.codebuild_fleet",
+    "codebuild_jit_parameter_path": "RegisterRequest.codebuild_jit_parameter_path",
+    "codebuild_region": "RegisterRequest.codebuild_region",
+    "instances": [
+      "RegisterRequest.instances[0]"
+    ],
+    "workspaces": {
+      "store": "RegisterRequest.workspaces.store",
+      "forks": true,
+      "homes": [
+        {
+          "kind": "RegisterRequest.workspaces.homes[0].kind"
+        }
+      ],
+      "own_address": "RegisterRequest.workspaces.own_address"
+    },
+    "deployment": "RegisterRequest.deployment",
+    "incarnation": "RegisterRequest.incarnation"
+  },
+  "RegisterRequest.workspaces.runs": {
+    "version": 1982211185,
+    "min_version": 1365648989,
+    "release": "RegisterRequest.release",
+    "installed_digest": "RegisterRequest.installed_digest",
+    "node": "RegisterRequest.node",
+    "provider": "RegisterRequest.provider",
+    "guest_os": [
+      "RegisterRequest.guest_os[0]"
+    ],
+    "architectures": [
+      "RegisterRequest.architectures[0]"
+    ],
+    "memory_guard": {
+      "min_available_bytes": 1354857396,
+      "max_full_pressure": 5246.375
+    },
+    "site": "RegisterRequest.site",
+    "site_store": "RegisterRequest.site_store",
+    "vcpu": 1432503943,
+    "memory": 1222113448,
+    "ec2_shapes": [
+      {
+        "type": "RegisterRequest.ec2_shapes[0].type",
+        "vcpu": 84739990,
+        "memory": 530032884,
+        "price_usd_per_hour": 140301506,
+        "arch": "RegisterRequest.ec2_shapes[0].arch"
+      }
+    ],
+    "codebuild_fleet": "RegisterRequest.codebuild_fleet",
+    "codebuild_jit_parameter_path": "RegisterRequest.codebuild_jit_parameter_path",
+    "codebuild_region": "RegisterRequest.codebuild_region",
+    "instances": [
+      "RegisterRequest.instances[0]"
+    ],
+    "workspaces": {
+      "runs": true,
+      "store": "RegisterRequest.workspaces.store",
+      "homes": [
+        {
+          "kind": "RegisterRequest.workspaces.homes[0].kind"
+        }
+      ],
+      "own_address": "RegisterRequest.workspaces.own_address"
+    },
+    "deployment": "RegisterRequest.deployment",
+    "incarnation": "RegisterRequest.incarnation"
+  },
+  "RegisterRequest.workspaces.suspends": {
+    "version": 1982211185,
+    "min_version": 1365648989,
+    "release": "RegisterRequest.release",
+    "installed_digest": "RegisterRequest.installed_digest",
+    "node": "RegisterRequest.node",
+    "provider": "RegisterRequest.provider",
+    "guest_os": [
+      "RegisterRequest.guest_os[0]"
+    ],
+    "architectures": [
+      "RegisterRequest.architectures[0]"
+    ],
+    "memory_guard": {
+      "min_available_bytes": 1354857396,
+      "max_full_pressure": 5246.375
+    },
+    "site": "RegisterRequest.site",
+    "site_store": "RegisterRequest.site_store",
+    "vcpu": 1432503943,
+    "memory": 1222113448,
+    "ec2_shapes": [
+      {
+        "type": "RegisterRequest.ec2_shapes[0].type",
+        "vcpu": 84739990,
+        "memory": 530032884,
+        "price_usd_per_hour": 140301506,
+        "arch": "RegisterRequest.ec2_shapes[0].arch"
+      }
+    ],
+    "codebuild_fleet": "RegisterRequest.codebuild_fleet",
+    "codebuild_jit_parameter_path": "RegisterRequest.codebuild_jit_parameter_path",
+    "codebuild_region": "RegisterRequest.codebuild_region",
+    "instances": [
+      "RegisterRequest.instances[0]"
+    ],
+    "workspaces": {
+      "store": "RegisterRequest.workspaces.store",
+      "suspends": true,
+      "homes": [
+        {
+          "kind": "RegisterRequest.workspaces.homes[0].kind"
+        }
+      ],
+      "own_address": "RegisterRequest.workspaces.own_address"
+    },
+    "deployment": "RegisterRequest.deployment",
+    "incarnation": "RegisterRequest.incarnation"
+  }
+}

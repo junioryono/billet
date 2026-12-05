@@ -169,7 +169,7 @@ func newContextHarness(t *testing.T) *contextHarness {
 		Store: config.BrowserContextStore{Directory: "/unused"}, SaveTimeout: "2m"}}
 
 	c, err := New(h.a, h.wire, cfg, nil, WithClock(h.clock), WithAbsence(time.Minute, 2*time.Minute),
-		WithProfiles(profiles))
+		WithProfiles(profiles), WithDeny(harnessDeny))
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}
@@ -218,12 +218,14 @@ func TestAPersistingReleaseSavesBeforeItsStopAndTheNextStartsFromIt(t *testing.T
 
 	h.pass(t)
 
-	// EVEN A FIRST START, which restores nothing, goes only to a node that can save it.
+	// EVEN A FIRST START, which restores nothing, goes only to a node that can save it, and that
+	// refuses it what a workspace is (#1469).
 	launch, firstFence, _ := h.wire.lastOf(nodeapi.CommandBrowserLaunch)
 	if launch.Browser.Profile != nil || !launch.Browser.Learn || launch.Browser.Identity != h.context.Chosen ||
-		firstFence.MinWire != nodeapi.VersionBrowserContexts {
-		t.Fatalf("a context's first start carried %+v, want its own identity, learning, from no profile",
-			launch.Browser)
+		firstFence.MinWire != max(nodeapi.VersionBrowserContexts, nodeapi.VersionBrowserPublic) ||
+		launch.Network == nil || !launch.Network.Public || !slices.Equal(launch.Network.Deny, harnessDeny) {
+		t.Fatalf("a context's first start carried %+v, network %+v, at wire %d; want its own identity, learning, "+
+			"from no profile, refused the deny list", launch.Browser, launch.Network, firstFence.MinWire)
 	}
 
 	if err := h.c.Release(t.Context(), s.ID, browser.ReleaseExplicit, "application"); err != nil {
@@ -297,7 +299,8 @@ func TestAPersistingReleaseSavesBeforeItsStopAndTheNextStartsFromIt(t *testing.T
 
 	launch, fence, _ = h.wire.lastOf(nodeapi.CommandBrowserLaunch)
 	if launch.Browser.Profile == nil || launch.Browser.Profile.Digest != savedDigest || launch.Browser.Learn ||
-		launch.Browser.Identity != v.Context.Pinned || fence.MinWire != nodeapi.VersionBrowserContexts {
+		launch.Browser.Identity != v.Context.Pinned ||
+		fence.MinWire != max(nodeapi.VersionBrowserContexts, nodeapi.VersionBrowserPublic) {
 		t.Errorf("the next start carried %+v", launch.Browser)
 	}
 

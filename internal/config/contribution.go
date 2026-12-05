@@ -13,6 +13,12 @@ type Contribution struct {
 	// DetectedMemory is what the machine has, as Contribution was told; zero
 	// where the guests run elsewhere and nothing was measured.
 	DetectedMemory ByteSize
+	// HostType is the measured EC2 type whose reserve was held back, and HostVCPU and
+	// HostMemory what that reserve took off the detected vCPU and memory; empty and
+	// zero when none was.
+	HostType   string
+	HostVCPU   int
+	HostMemory ByteSize
 
 	// Warnings are things the operator should know but that are not errors —
 	// billet is doing what it was told, and what it was told looks like a typo.
@@ -93,6 +99,40 @@ func (n *NodeConfig) Contribution(detectedVCPU int, detectedMemory ByteSize) Con
 	return c
 }
 
+// ContributionOn is Contribution on a host of a measured type: a Firecracker node takes
+// what the type's host was measured to hold for itself (its kernel, its single-OSD Ceph,
+// the node) off what it detected, beside node.reserve_memory, so a small
+// nested-virtualisation type does not offer its guests the memory its own storage holds
+// (#1030).
+//
+// ONLY OFF A DETECTED NUMBER: a max_vcpu or max_memory the operator wrote is their own
+// decision about this host, which the measurement does not overrule.
+func (n *NodeConfig) ContributionOn(detectedVCPU int, detectedMemory ByteSize, host HostType) Contribution {
+	if n.Provider != ProviderFirecracker || (host.ReserveVCPU == 0 && host.ReserveMemory == 0) {
+		return n.Contribution(detectedVCPU, detectedMemory)
+	}
+	// WHAT THE TYPE OFFERS, counted from its own size as the pool's sizing and init's
+	// ceiling count it, never subtracted from what the kernel reports: the kernel keeps
+	// part of the type's memory for itself before it reports any, and the measured share
+	// already holds that part, so taking the share off the report would hold it back twice.
+	offerVCPU, offerMemory := host.Offers()
+	vcpu, memory := detectedVCPU, detectedMemory
+	if n.MaxVCPU == 0 {
+		vcpu = min(vcpu, offerVCPU)
+	}
+	if n.MaxMemory == 0 {
+		memory = min(memory, offerMemory)
+	}
+	c := n.Contribution(vcpu, memory)
+	c.DetectedMemory = detectedMemory
+	c.HostVCPU, c.HostMemory = detectedVCPU-vcpu, detectedMemory-memory
+	if c.HostVCPU > 0 || c.HostMemory > 0 {
+		c.HostType = host.Name
+	}
+
+	return c
+}
+
 // Offered refuses a contribution whose reserve left the node no memory to offer.
 // A node registered with nothing is one no tier can ever place work on, and it
 // would look healthy; refused, the operator reads the two numbers instead.
@@ -100,6 +140,11 @@ func (c Contribution) Offered() error {
 	if c.Reserved > 0 && c.Memory <= 0 {
 		return fmt.Errorf("node.reserve_memory holds back %s, all the memory this node would "+
 			"offer; lower it, or raise node.max_memory", c.Reserved)
+	}
+	if (c.HostVCPU > 0 && c.VCPU <= 0) || (c.HostMemory > 0 && c.Memory <= 0) {
+		return fmt.Errorf("this host is a %s, whose own share was measured at %d vCPU and %s, and that "+
+			"leaves its guests nothing (%d vCPU, %s); use a larger type, or set node.max_vcpu and "+
+			"node.max_memory to what it should offer", c.HostType, c.HostVCPU, c.HostMemory, c.VCPU, c.Memory)
 	}
 
 	return nil

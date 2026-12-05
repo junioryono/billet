@@ -167,9 +167,10 @@ func TestAnOwnersStartUsesItsCheckedPieces(t *testing.T) {
 	// A SCHEDULED RUN'S TASK IS ITS REQUEST'S PROMPT, AND ITS FILE IS LEFT AT EVERY START OF IT (#1464),
 	// for a fallback that begins it after all; and the start reads whether its finish is latched
 	// under its lock, before it judges any restart.
-	if read := bodyOf(t, "agent.go", "func readAgentRequest("); !strings.Contains(read,
+	// The request is taken through takeRequest (TestAStartRecordsTheTrustBeforeItsFirstAttempt).
+	if read := bodyOf(t, "agent.go", "func takeRequest("); !strings.Contains(read,
 		"c.prompt, c.permissionMode, c.task = req.Prompt, req.PermissionMode, req.Prompt") {
-		t.Errorf("readAgentRequest does not give the start its scheduled run's task:\n%s", read)
+		t.Errorf("takeRequest does not give the start its scheduled run's task:\n%s", read)
 	}
 
 	if !strings.Contains(start, "if c.task != \"\" {\n\t\tif _, err := (durablefile.Installer{}).Install(") ||

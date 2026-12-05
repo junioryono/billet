@@ -29,7 +29,9 @@ func Decommission(ctx context.Context, env cli.Env, args []string) error {
 }
 
 // computeReader lists a deployment's compute EC2 has not terminated, in a region at an
-// endpoint (the region's own when empty): its job instances and its pool's hosts.
+// endpoint (the region's own when empty): its job instances, and the hosts its
+// Firecracker nodes run on, its pool's (each with its order) and its configured nodes'
+// own (tagged with its node-owner tag, with none).
 type computeReader func(
 	ctx context.Context, owner, region, endpoint string, creds awscreds.Source,
 ) ([]*provider.Instance, []ec2.HostRecord, error)
@@ -52,8 +54,14 @@ func liveCompute(
 	if err != nil {
 		return nil, nil, err
 	}
+	// A CONFIGURED NODE'S OWN INSTANCE USES THE SITE'S CACHE as a pool host does, and it
+	// is the operator's: it is listed here so the purge refuses while it is left.
+	nodes, err := reader.NodeHosts(ctx)
+	if err != nil {
+		return nil, nil, err
+	}
 
-	return jobs, hosts, nil
+	return jobs, append(hosts, nodes...), nil
 }
 
 // decommission is Decommission, with the deployment's compute read by compute.
@@ -214,14 +222,24 @@ func refuseLiveCompute(
 	for _, instance := range instances {
 		fmt.Fprintf(env.Stdout, "instance %s (%s)\n", instance.ID, instance.Name)
 	}
+	pool, nodes := 0, 0
 	for _, host := range hosts {
+		if host.Order == "" {
+			nodes++
+			fmt.Fprintf(env.Stdout, "host     %s (%s, a configured node's own, tagged %s)\n", host.ID, host.State,
+				ec2.NodeOwnerTagKey)
+
+			continue
+		}
+		pool++
 		fmt.Fprintf(env.Stdout, "host     %s (%s, order %s)\n", host.ID, host.State, host.Order)
 	}
 
-	return fmt.Errorf("%d job instance(s) and %d pool host(s) of this deployment are not terminated, and a "+
-		"job on one may be using the site's cache; stop the ec2 node so its jobs drain, release the pool's "+
-		"hosts (`billet pool release`), stop the control plane so the pool orders no more, and re-run once "+
-		"they are gone", len(instances), len(hosts))
+	return fmt.Errorf("%d job instance(s), %d pool host(s) and %d configured node host(s) of this deployment "+
+		"are not terminated, and a job on one may be using the site's cache; stop the ec2 node so its jobs "+
+		"drain, release the pool's hosts (`billet pool release`), stop the control plane so the pool orders no "+
+		"more, stop billet on each configured node and terminate its instance or take its %s tag off, and "+
+		"re-run once they are gone", len(instances), pool, nodes, ec2.NodeOwnerTagKey)
 }
 
 // decommissionInstances lists the deployment's instances and, with --yes and

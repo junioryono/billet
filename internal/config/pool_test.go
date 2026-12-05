@@ -155,7 +155,7 @@ func TestAPoolMayHandItsHostsAnEBSSite(t *testing.T) {
 		"a store with no bucket": {"'--ebs-s3-bucket=billet-cache-example', ", "", "server.pool.init_args: "},
 		"a phoenixNAP fallback": {"          - {source: aws-metal, shape: z1d.metal}\n",
 			"          - {source: aws-metal, shape: z1d.metal}\n          - {source: phoenixnap, shape: s2.c2.small, location: PHX}\n",
-			"which only a host on AWS metal can attach"},
+			"which only a host on AWS (aws-metal) can attach"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
@@ -215,7 +215,9 @@ func TestAPoolBlockThatCannotWorkIsRefused(t *testing.T) {
 		"one variable for both":   {"client_secret_env: PNAP_CLIENT_SECRET", "client_secret_env: PNAP_CLIENT_ID", "one variable for both"},
 		"a shape declared twice":  {"        - {type: m7gd.metal, arch: arm64}", "        - {type: m7gd.metal, arch: arm64}\n        - {type: m7gd.metal, arch: arm64}", "declared twice"},
 		"an unknown arch shape":   {"{type: s2.c2.small, arch: x64}", "{type: s2.c2.small, arch: sparc}", "not an architecture billet knows"},
-		"a non-metal aws shape":   {"- {type: z1d.metal, arch: x64}", "- {type: c7i.2xlarge, arch: x64}", "not a bare-metal type"},
+		"an unprobed aws shape":   {"- {type: z1d.metal, arch: x64}", "- {type: c7i.2xlarge, arch: x64}", "nor a nested-virtualisation type a dated probe proved"},
+		"a nested type's arch":    {"- {type: z1d.metal, arch: x64}", "- {type: m8id.xlarge, arch: arm64}", "declares m8id.xlarge arm64, and it is x64"},
+		"a metal type's arch":     {"- {type: z1d.metal, arch: x64}", "- {type: z1d.metal, arch: arm64}", "declares z1d.metal arm64, and it is x64"},
 		"a bad bootstrap addr":    {"    boot_prelude:", "    bootstrap_addr: nowhere\n    boot_prelude:", "bootstrap_addr"},
 		"an init arg over lines":  {"    boot_prelude:", "    init_args: ['--kernel-image', \"a\\nb\"]\n    boot_prelude:", "init_args[1]"},
 		"an empty init arg":       {"    boot_prelude:", "    init_args: ['']\n    boot_prelude:", "init_args[0]"},
@@ -253,6 +255,52 @@ func TestAPoolBlockThatCannotWorkIsRefused(t *testing.T) {
 				t.Fatalf("got %v, want it to say %q", err, c.want)
 			}
 		})
+	}
+}
+
+// A NESTED TYPE A DATED PROBE PROVED IS ORDERED, sized by what it offers once its own
+// share is held back; a metal type is ordered unsized, since its share was never
+// measured. A tier wider than any choice still loads: it may run on the deployment's
+// own hosts, and the pool orders nothing for work no choice holds.
+func TestAProbedNestedShapeLoadsSizedAndAMetalOneUnsized(t *testing.T) {
+	t.Parallel()
+	nested := strings.NewReplacer(
+		"- {type: z1d.metal, arch: x64}", "- {type: m8id.xlarge, arch: x64}",
+		"{source: aws-metal, shape: z1d.metal}", "{source: aws-metal, shape: m8id.xlarge}",
+	).Replace(poolConfig(poolBlock))
+	wide := "tiers:\n  - label: wide\n    provider: firecracker\n    arch: x64\n    vcpu: 64\n    memory: 256GiB\n" +
+		"    image: ubuntu-2404-x64@verified\n"
+	nested = strings.Replace(nested, "max_vcpu: 4\n  max_memory: 8GiB", "max_vcpu: 128\n  max_memory: 512GiB", 1)
+	cfg, err := loadServer(t, nested+wide)
+	if err != nil {
+		t.Fatalf("a probed nested shape beside a tier no pool host holds: %v", err)
+	}
+	pc := cfg.Server.Pool
+	choice := pc.Architectures[ArchX64].Order[0]
+	h, ok := pc.ChoiceHost(choice)
+	if vcpu, memory := h.Offers(); !ok || choice.Shape != "m8id.xlarge" || vcpu != 3 || memory != 10*GiB {
+		t.Fatalf("m8id.xlarge's choice: %s offers %d vCPU and %s (%t), want 3 and 10GiB", choice.Shape, vcpu, memory, ok)
+	}
+	cfg, err = loadServer(t, poolConfig(poolBlock))
+	if err != nil {
+		t.Fatalf("the metal pool: %v", err)
+	}
+	metal := cfg.Server.Pool.Architectures[ArchX64].Order[0]
+	if _, ok := cfg.Server.Pool.ChoiceHost(metal); ok || metal.Shape != "z1d.metal" {
+		t.Fatalf("%s's choice is sized, though its own share was never measured", metal.Shape)
+	}
+	// A .metal TYPE BILLET HAS NOT MEASURED AT ALL still loads, its architecture taken as
+	// declared.
+	unlisted := strings.NewReplacer(
+		"- {type: z1d.metal, arch: x64}", "- {type: m6id.metal, arch: x64}",
+		"{source: aws-metal, shape: z1d.metal}", "{source: aws-metal, shape: m6id.metal}",
+	).Replace(poolConfig(poolBlock))
+	cfg, err = loadServer(t, unlisted)
+	if err != nil {
+		t.Fatalf("a .metal type billet has not measured: %v", err)
+	}
+	if _, known := KnownHostType("m6id.metal"); known || cfg.Server.Pool.Architectures[ArchX64].Order[0].Shape != "m6id.metal" {
+		t.Fatal("the case is not of a .metal type billet does not list")
 	}
 }
 

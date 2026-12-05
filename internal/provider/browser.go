@@ -63,10 +63,13 @@ func CheckBrowser(spec Spec) error {
 			spec.Name)
 	case spec.JITConfig != "":
 		return fmt.Errorf("provider: %s is a browser session and carries a runner registration", spec.Name)
-	case spec.Egress == nil || spec.Egress.Listed():
-		// WATCHED, NEVER UNNAMED AND NEVER A LIST: a list is compiled with GitHub's runner
-		// endpoints added, which a browser session's own list must not carry unseen.
-		return fmt.Errorf("provider: %s is a browser session whose egress is not said open", spec.Name)
+	case !spec.Egress.IsPublic() || len(spec.Egress.Storage()) > 0:
+		// A FULL WORKSPACE'S EGRESS, NEVER OPEN AND NEVER A LIST (#1469): every public
+		// destination, its own chain refusing what a workspace's does; a list is compiled
+		// with GitHub's runner endpoints added, which a session's own list must not carry
+		// unseen, and a session reaches no storage network.
+		return fmt.Errorf("provider: %s is a browser session whose egress is not every public destination",
+			spec.Name)
 	case spec.Workspace.WorkspaceID != spec.Browser.SessionID:
 		// ONE ID FOR THE SESSION AND ITS NAMESPACE, so nothing reads the one as another's.
 		return fmt.Errorf("provider: %s names session %s and a namespace of %s", spec.Name,

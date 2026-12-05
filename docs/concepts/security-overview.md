@@ -55,7 +55,7 @@ On macOS the node and the control plane are launch agents in the operator's logi
 - **Guest images.** A guest image's manifest is signed the same way and verified before it is parsed. A Firecracker tier boots only a verified generation or one it pins exactly. `billet images pull` accepts the same waiver, `--skip-signature-verification`, for a directory an operator built and vouches for. The Docker backend runs whatever image reference its tier names, a mutable tag included, with no signature or digest check ([Guest images](../operating/guest-images.md)).
 - **The node wire.** A control plane on a network address is its own certificate authority. Its fleet listener serves nothing to a caller without a certificate it issued. Certificates renew over the wire and are revoked by serial, and the authority rotates as an overlap ([The node wire](identity-and-security.md#the-node-wire), [CA rotation](../operating/ca-rotation.md)). Three paths differ:
   - `server.bootstrap_listen`, when set, is a second listener that takes callers without a certificate. It serves only the CA and the enrollment request.
-  - A node joins with a bundle copied by hand, or by an enrollment an operator approves after comparing two fingerprints. A host the bare-metal pool ordered joins without a person when the source that placed it vouches for its key ([ADR-030](../reference/decisions/adr-030-rented-bare-metal-pool.md)).
+  - A node joins with a bundle copied by hand, or by an enrollment an operator approves after comparing two fingerprints. A host the pool ordered joins without a person when the source that placed it vouches for its key ([ADR-030](../reference/decisions/adr-030-rented-bare-metal-pool.md)).
   - A control plane and node on one machine talk over loopback in plain HTTP, with no certificates.
 
 ## What data goes where
@@ -97,7 +97,7 @@ billet reports nothing about its use to anyone. Beyond GitHub, it talks only to 
   - with `aws-ssm`, Parameter Store also receives the App key and the node-wire authority;
   - SQS, IAM, STS, Service Quotas and the Price List API receive questions about the deployment's own queue, instance profile, identity, quotas and instance prices;
 - the site's Ceph cluster;
-- a bare-metal pool's host provider, which receives the hosts it is asked to place;
+- a pool's host provider, which receives the hosts it is asked to place;
 - a token broker, which receives each token request;
 - a smart plug `node.monitoring.meter` names, which is asked for the host's power.
 

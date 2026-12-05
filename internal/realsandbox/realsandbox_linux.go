@@ -632,8 +632,11 @@ func build(setup context.Context, t *testing.T) Sandbox {
 	}
 
 	// ITS OWN BLOCK OF JAIL UIDS, from its tag unless an operator named one, apart from a
-	// production node's and, but for a chance of 1 in 16384, another sandbox's.
-	uidMin := DefaultJailUIDMin + (int(raw[1]&0x3f)<<8|int(raw[2]))*DefaultJailUIDCount
+	// production node's and, but for a chance of 1 in about 16000, another sandbox's. Drawn
+	// only from the blocks that end at or below the highest uid billet will use: drawn from
+	// 16384, one tag in about 120 named a block past it, and the sandbox refused itself.
+	blocks := (config.MaxJailUID + 1 - DefaultJailUIDMin) / DefaultJailUIDCount
+	uidMin := DefaultJailUIDMin + (int(raw[1]&0x3f)<<8|int(raw[2]))%blocks*DefaultJailUIDCount
 	if os.Getenv(EnvJailUIDMin) != "" {
 		uidMin = jailUIDMin(t)
 	}
