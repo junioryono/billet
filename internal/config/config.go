@@ -520,6 +520,7 @@ func (c *Config) Validate() error {
 	errs = append(errs, c.validateNodes()...)
 	errs = append(errs, c.validateSites()...)
 	errs = append(errs, c.validatePoolSite()...)
+	errs = append(errs, c.validatePoolSizes()...)
 	errs = append(errs, c.validateCodeBuildTrust()...)
 	errs = append(errs, c.validateTiers()...)
 	errs = append(errs, c.validateCapacity()...)

@@ -51,7 +51,13 @@ func NewPool(cfg *config.Config, ledger *alloc.Allocator, deployment string, log
 	for arch, pa := range pc.Architectures {
 		choices := make([]pool.Choice, 0, len(pa.Order))
 		for _, c := range pa.Order {
-			choices = append(choices, pool.Choice{Source: c.Source, Shape: c.Shape, Location: c.Location})
+			choice := pool.Choice{Source: c.Source, Shape: c.Shape, Location: c.Location}
+			// WHAT A HOST OF THIS CHOICE OFFERS, measured, so a surge is ordered at once;
+			// a size billet never measured stays zero, and grows the pool one at a time.
+			if host, ok := pc.ChoiceHost(c); ok {
+				choice.VCPU, choice.Memory = host.Offers()
+			}
+			choices = append(choices, choice)
 		}
 		archs[arch] = pool.Policy{Floor: pa.Floor, Max: pa.Max, Choices: choices}
 	}
@@ -154,7 +160,10 @@ func poolSources(pc *config.PoolConfig, deployment string) (map[string]hostsourc
 		}
 		shapes := make([]awsmetal.Shape, 0, len(m.Shapes))
 		for _, s := range m.Shapes {
-			shapes = append(shapes, awsmetal.Shape{Type: s.Type, Arch: s.Arch, Image: m.Images[s.Arch]})
+			// A NESTED TYPE ASKS FOR NESTED VIRTUALISATION AT ITS LAUNCH, and only one the
+			// config's validation accepted, on a dated probe, reaches here.
+			_, nested := config.ProbedNestedType(s.Type)
+			shapes = append(shapes, awsmetal.Shape{Type: s.Type, Arch: s.Arch, Image: m.Images[s.Arch], Nested: nested})
 		}
 		region := m.Region
 		account := func(ctx context.Context) (string, error) {

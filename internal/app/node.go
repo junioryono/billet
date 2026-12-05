@@ -23,6 +23,7 @@ import (
 	"github.com/junioryono/billet/internal/config"
 	"github.com/junioryono/billet/internal/containerimage"
 	"github.com/junioryono/billet/internal/durablefile"
+	"github.com/junioryono/billet/internal/hosttype"
 	"github.com/junioryono/billet/internal/hostupgrade"
 	"github.com/junioryono/billet/internal/macoslimit"
 	"github.com/junioryono/billet/internal/metrics"
@@ -480,6 +481,11 @@ func (n *Node) Run(ctx context.Context, host NodeHost) error {
 	for _, w := range contribution.Warnings {
 		slog.Default().Warn(w, "node", cfg.Node.Name)
 	}
+	if contribution.HostType != "" {
+		slog.Default().Info("holding back this host type's measured share", "node", cfg.Node.Name,
+			"type", contribution.HostType, "vcpu", contribution.HostVCPU, "memory", contribution.HostMemory.String(),
+			"offering_vcpu", contribution.VCPU, "offering_memory", contribution.Memory.String())
+	}
 	if err := host.Ready(); err != nil {
 		return fmt.Errorf("node readiness: %w", err)
 	}
@@ -792,8 +798,11 @@ func claimIdentity(
 	return deployment, lock, nil
 }
 
+// readHostType reads what this host's firmware says it is; hosttype.Read outside a test.
+var readHostType = hosttype.Read
+
 // NodeContribution is what this host offers: what it detected, unless its own
-// config said otherwise.
+// config said otherwise, less what a measured host type holds for itself.
 //
 // ONE DEFINITION, because `billet node` is the only way a host joins and `billet
 // check` says what it will offer. Two paths resolving it independently would let
@@ -814,7 +823,17 @@ func NodeContribution(cfg *config.Config) (config.Contribution, error) {
 		return config.Contribution{}, err
 	}
 
-	contribution := cfg.Node.Contribution(vcpu, memory)
+	// A FIRECRACKER HOST OF A MEASURED NESTED TYPE HOLDS BACK ITS OWN SHARE, as its DMI
+	// names the type (#1030). A type never probed, a host that is not EC2's, or a reading
+	// that could not tell holds back nothing, as before: `billet check` says which.
+	var host config.HostType
+	if cfg.Node.Provider == config.ProviderFirecracker {
+		if answer := readHostType(); answer.Kind == hosttype.EC2 {
+			host, _ = config.ProbedNestedType(answer.Type)
+		}
+	}
+
+	contribution := cfg.Node.ContributionOn(vcpu, memory, host)
 	if err := contribution.Offered(); err != nil {
 		return config.Contribution{}, err
 	}

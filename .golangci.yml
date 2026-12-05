@@ -744,6 +744,15 @@ linters:
           allow:
             - $gostd
 
+        # What this host says it is (#1030): its EC2 type from its own DMI, read by the
+        # node's contribution and `billet check`; a leaf, the standard library only.
+        hosttype:
+          list-mode: strict
+          files:
+            - "${config-path}/internal/hosttype/**"
+          allow:
+            - $gostd
+
         thinpool:
           list-mode: strict
           files:

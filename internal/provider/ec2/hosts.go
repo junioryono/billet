@@ -67,6 +67,11 @@ type HostLaunch struct {
 	Order        string
 	InstanceType string
 	Image        string
+	// NestedVirtualization asks EC2 for nested virtualisation on a virtual type, the
+	// only way its guests get /dev/kvm: EC2 turns it on for an instance only when the
+	// launch says so (CpuOptions.NestedVirtualization). Never set for a .metal type,
+	// which has KVM without it.
+	NestedVirtualization bool
 	// UserData is the host's first boot, carrying its join token.
 	UserData []byte
 }
@@ -74,7 +79,8 @@ type HostLaunch struct {
 // A LAUNCH CARRIES THE JOIN TOKEN IN ITS USER DATA, so it redacts itself, on a value
 // receiver, wherever it is rendered.
 func (l HostLaunch) String() string {
-	return "ec2.HostLaunch{order=" + l.Order + " type=" + l.InstanceType + " image=" + l.Image + " user data redacted}"
+	return "ec2.HostLaunch{order=" + l.Order + " type=" + l.InstanceType + " image=" + l.Image +
+		" nested=" + strconv.FormatBool(l.NestedVirtualization) + " user data redacted}"
 }
 
 // GoString covers %#v.
@@ -130,6 +136,9 @@ func (h *Hosts) Launch(ctx context.Context, l HostLaunch) (HostRecord, error) {
 	// token, and a guest's packets leave through the host's NAT one hop further away.
 	params.Set("MetadataOptions.HttpTokens", "required")
 	params.Set("MetadataOptions.HttpPutResponseHopLimit", "1")
+	if l.NestedVirtualization {
+		params.Set("CpuOptions.NestedVirtualization", "enabled")
+	}
 	if p.cfg.InstanceProfile != "" {
 		params.Set("IamInstanceProfile.Name", p.cfg.InstanceProfile)
 	}

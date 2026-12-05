@@ -160,6 +160,48 @@ func TestAPoolsFloorIsWhatABurstDoesNotWait(t *testing.T) {
 	}
 }
 
+// A SIZED POOL ORDERS A BURST AT ONCE (#1030). The same burst from a floor of none, with
+// the scaler told what each host offers, as a probed type's measurement tells it: every
+// host the burst needs is ordered in the step that read the shortage, so the burst waits
+// out one lead time, not one per host.
+func TestASizedPoolOrdersABurstAtOnce(t *testing.T) {
+	t.Parallel()
+	lead := 3 * time.Minute
+	trace := Burst(7, Params{Jobs: 24, Tiers: []string{"billet-4vcpu"}})
+	p99 := map[bool]time.Duration{}
+	for _, sized := range []bool{false, true} {
+		fleet := poolOnlyFleet(0, 6, 0)
+		fleet.Pool.Sized = sized
+		report := Run(t, fleet, trace, Options{DirectAssignment: true})
+		speaks(t, report)
+		joinsAtItsLeadTime(t, report.Pool, lead)
+		pr := report.Pool
+		p := report.QueueWaitBy(func(*Record) string { return "all" })["all"]
+		p99[sized] = p.P99
+		t.Logf("burst of 24 four-vcpu jobs, pool 0..6 of 16-vcpu hosts, lead %s, sized %v: %d orders; queue "+
+			"wait p50 %s p90 %s p99 %s", lead, sized, len(pr.Ordered), p.P50, p.P90, p.P99)
+		if !sized {
+			continue
+		}
+		// SIX HOSTS OF FOUR SLOTS FOR TWENTY-FOUR JOBS, every one ordered before the first
+		// joined: the steps that read the burst as it arrived ordered what it needed then,
+		// never one host per lead time.
+		if len(pr.Ordered) != 6 {
+			t.Fatalf("a sized pool placed %d orders for 24 four-vcpu jobs on 16-vcpu hosts; want 6", len(pr.Ordered))
+		}
+		for _, o := range pr.Ordered[1:] {
+			if !o.Ordered.Before(pr.Ordered[0].Joined) {
+				t.Errorf("order %s was placed at %s, once the first had joined at %s: a sized shortage does not "+
+					"wait for a host on its way", o.Order, o.Ordered, pr.Ordered[0].Joined)
+			}
+		}
+	}
+	if p99[false]-p99[true] < lead {
+		t.Errorf("queue wait p99 is %s growing one at a time and %s sized; ordering the burst at once should "+
+			"save at least a lead time", p99[false], p99[true])
+	}
+}
+
 // A POOL CARRIES A WIDE-SHAPE MIX FROM ITS FLOOR. Jobs from 2 to 32 vcpu, a few of the
 // widest, offered at the load four 64-vcpu hosts would carry, arrive at a pool that
 // keeps one such host and may order three more: every job runs, the pool reaches its

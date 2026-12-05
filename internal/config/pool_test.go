@@ -215,7 +215,7 @@ func TestAPoolBlockThatCannotWorkIsRefused(t *testing.T) {
 		"one variable for both":   {"client_secret_env: PNAP_CLIENT_SECRET", "client_secret_env: PNAP_CLIENT_ID", "one variable for both"},
 		"a shape declared twice":  {"        - {type: m7gd.metal, arch: arm64}", "        - {type: m7gd.metal, arch: arm64}\n        - {type: m7gd.metal, arch: arm64}", "declared twice"},
 		"an unknown arch shape":   {"{type: s2.c2.small, arch: x64}", "{type: s2.c2.small, arch: sparc}", "not an architecture billet knows"},
-		"a non-metal aws shape":   {"- {type: z1d.metal, arch: x64}", "- {type: c7i.2xlarge, arch: x64}", "not a bare-metal type"},
+		"an unprobed aws shape":   {"- {type: z1d.metal, arch: x64}", "- {type: c7i.2xlarge, arch: x64}", "nor a nested-virtualisation type a dated probe proved"},
 		"a bad bootstrap addr":    {"    boot_prelude:", "    bootstrap_addr: nowhere\n    boot_prelude:", "bootstrap_addr"},
 		"an init arg over lines":  {"    boot_prelude:", "    init_args: ['--kernel-image', \"a\\nb\"]\n    boot_prelude:", "init_args[1]"},
 		"an empty init arg":       {"    boot_prelude:", "    init_args: ['']\n    boot_prelude:", "init_args[0]"},
@@ -253,6 +253,30 @@ func TestAPoolBlockThatCannotWorkIsRefused(t *testing.T) {
 				t.Fatalf("got %v, want it to say %q", err, c.want)
 			}
 		})
+	}
+}
+
+// A HOST THAT COULD NEVER HOLD A TIER IT WOULD BE ORDERED FOR IS REFUSED (#1030): a
+// z1d.metal offers 48 vCPU, so a 64-vCPU x64 tier's shortage would order hosts that join
+// and place nothing. A tier of another architecture, or pinned to a node, is no such tier.
+func TestAPoolChoiceThatCannotHoldItsTierIsRefused(t *testing.T) {
+	t.Parallel()
+	tier := func(arch, extra string) string {
+		return "tiers:\n  - label: wide\n    provider: firecracker\n    arch: " + arch + "\n    vcpu: 64\n" +
+			"    memory: 256GiB\n    image: ubuntu-2404-" + arch + "@verified\n" + extra
+	}
+	_, err := loadServer(t, poolConfig(poolBlock)+tier("x64", ""))
+	if err == nil || !strings.Contains(err.Error(), "z1d.metal, which offers 48 vCPU") ||
+		!strings.Contains(err.Error(), "tier wide needs 64 vCPU") {
+		t.Fatalf("a 64-vCPU tier beside a z1d.metal pool: %v", err)
+	}
+	for name, cfg := range map[string]string{
+		"another architecture": poolConfig(poolBlock) + tier("arm64", ""),
+		"pinned to a node":     poolConfig(poolBlock) + tier("x64", "    node: epyc-1\n"),
+	} {
+		if _, err := loadServer(t, cfg); err != nil && strings.Contains(err.Error(), "could never run it") {
+			t.Errorf("%s: refused for its size: %v", name, err)
+		}
 	}
 }
 

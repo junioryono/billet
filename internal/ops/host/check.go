@@ -564,6 +564,16 @@ func runCheck(ctx context.Context, env cli.Env, opts checkOptions) (checkReport,
 				return report, errors.Join(cacheFailure, fmt.Errorf("node memory: %w", err))
 			}
 			printNodeMemory(env, cfg, contribution)
+			// WHAT THIS EC2 TYPE WAS MEASURED TO HOLD FOR ITSELF, or that it never was
+			// (#1030): a warning, never a refusal, since Firecracker runs wherever
+			// /dev/kvm does.
+			if line, warning := app.NodeHostTypeLine(cfg); line != "" {
+				prefix := "host     "
+				if warning {
+					prefix += "warning: "
+				}
+				fmt.Fprintln(env.Stdout, prefix+line)
+			}
 
 			// AND WHAT ITS MEMORY GUARD READS NOW (#754), refused here as the node's
 			// start refuses a host that cannot read it.
@@ -1309,6 +1319,9 @@ func printNodeMemory(env cli.Env, cfg *config.Config, c config.Contribution) {
 	reserved := "nothing reserved"
 	if c.Reserved > 0 {
 		reserved = c.Reserved.String() + " reserved for the host"
+	}
+	if c.HostMemory > 0 {
+		reserved += ", " + c.HostMemory.String() + " held back for this " + c.HostType
 	}
 
 	fmt.Fprintf(env.Stdout, "memory   offers %s to guests: %s detected, node.max_memory %s, %s\n",

@@ -79,6 +79,11 @@ type Choice struct {
 	Source   string
 	Shape    string
 	Location string
+	// VCPU and Memory are what a host of this choice offers its guests: its size less
+	// what its own share was measured at (config.HostType.Offers). Zero is a size billet
+	// has not measured, for which demand grows the pool one host at a time.
+	VCPU   int
+	Memory config.ByteSize
 }
 
 // Policy is one architecture's part of the pool.
@@ -218,18 +223,43 @@ func (p *Pool) Step(ctx context.Context) error {
 		if c.unknown > 0 {
 			continue
 		}
-		want := a.Floor
-		// A HOST LEAVING IS BILLED UNTIL IT IS GONE, so it counts against the maximum,
-		// and serves nothing, so it does not count towards the floor or demand.
-		serving := c.active - c.leaving
-		if demand[arch] && c.onItsWay == 0 {
-			want = serving + 1
-		}
-		if c.active >= a.Max || serving >= want {
+		choice, ok := p.firstChoice(a, orders)
+		if !ok {
+			p.log.Warn("every choice for this architecture was refused recently; ordering nothing until the "+
+				"backoff passes", "arch", arch, "backoff", p.cfg.RefusalBackoff)
+
 			continue
 		}
-		if err := p.order(ctx, arch, a, orders); err != nil {
-			errs = append(errs, err)
+		want := a.Floor
+		// A HOST LEAVING IS BILLED UNTIL IT IS GONE, so it counts against the maximum,
+		// and serves nothing, so it does not count towards the floor or demand. A host on
+		// its way counts as serving: it was ordered for this.
+		serving := c.active - c.leaving
+		if short, ok := demand[arch]; ok {
+			if need, sized := short.hosts(choice); sized {
+				// AS MANY HOSTS AS THE WORK WAITING NEEDS, beside the hosts joined, which
+				// it is waiting for because they are full or cannot place it, and less
+				// those already on their way for it (#1030).
+				want = max(want, serving-c.onItsWay+need)
+			} else if c.onItsWay == 0 {
+				// A SIZE BILLET HAS NOT MEASURED, or work whose count is not in hand: one
+				// host at a time while one is on its way, since a host takes minutes to
+				// join and only then says how much it serves.
+				want = max(want, serving+1)
+			}
+		}
+		for n := min(want-serving, a.Max-c.active); n > 0; n-- {
+			// EVERY ORDER IS COMMITTED BEFORE IT IS SENT, and the next is sent only once
+			// this one's source answered with its host: a refusal passes the choice over
+			// at the next step, and an answer not known makes the next step read it back
+			// before anything more is ordered on this architecture.
+			placed, err := p.order(ctx, arch, choice)
+			if err != nil {
+				errs = append(errs, err)
+			}
+			if err != nil || !placed {
+				break
+			}
 		}
 	}
 	// SHRINKING READS DEMAND, so a reading it could not take shrinks nothing.
@@ -391,8 +421,46 @@ func count(orders []alloc.PoolOrder, arch config.Arch) counts {
 	return c
 }
 
+// shortfall is the work an architecture's Firecracker tiers have waiting that only
+// hosts stand in the way of: each short tier's unstarted jobs at its shape, or uncounted
+// when a short tier's count is not in hand.
+type shortfall struct {
+	work      []waiting
+	uncounted bool
+}
+
+// waiting is one short tier's unstarted jobs and its shape.
+type waiting struct {
+	jobs, vcpu int
+	memory     config.ByteSize
+}
+
+// hosts is how many hosts of a choice the waiting work needs, each tier packed on hosts
+// of its own as placement would fill them, and whether that can be told: a count not in
+// hand, a size billet has not measured, or a shape a host cannot hold says nothing about
+// how many, and the pool then grows one host at a time. At least one, since a shortage
+// is work waiting.
+func (s *shortfall) hosts(c Choice) (int, bool) {
+	if s.uncounted || c.VCPU <= 0 || c.Memory <= 0 {
+		return 0, false
+	}
+	n := 0
+	for _, w := range s.work {
+		if w.vcpu <= 0 || w.memory <= 0 {
+			return 0, false
+		}
+		per := min(c.VCPU/w.vcpu, int(c.Memory/w.memory))
+		if per <= 0 {
+			return 0, false
+		}
+		n += (w.jobs + per - 1) / per
+	}
+
+	return max(n, 1), true
+}
+
 // demand is the architectures a Firecracker tier is short of hosts on (work it could
-// not buy for, and only hosts to blame), and the architectures known to have no demand at
+// not buy for, and only hosts to blame), with that work, and the architectures known to have no demand at
 // all (quiet): every Firecracker tier there counted its unstarted work and found none,
 // is short of nothing, and had its poll answered by GitHub recently enough to say so. A
 // report a listener writes with its count unknown (a session recovered, a launch ended)
@@ -403,12 +471,12 @@ func count(orders []alloc.PoolOrder, arch config.Arch) counts {
 // architecture's demand to grow for. Both are read from reports fresh enough to say so.
 // A Firecracker tier with an architecture whose report is missing, stale or in error makes
 // the whole reading unknown.
-func (p *Pool) demand(ctx context.Context) (map[config.Arch]bool, map[config.Arch]bool, error) {
+func (p *Pool) demand(ctx context.Context) (map[config.Arch]*shortfall, map[config.Arch]bool, error) {
 	reports, err := p.ledger.CapacityReports(ctx)
 	if err != nil {
 		return nil, nil, fmt.Errorf("%w: %w", ErrDemandUnknown, err)
 	}
-	out := map[config.Arch]bool{}
+	out := map[config.Arch]*shortfall{}
 	quiet := map[config.Arch]bool{}
 	for arch := range p.cfg.Archs {
 		quiet[arch] = true
@@ -444,7 +512,16 @@ func (p *Pool) demand(ctx context.Context) (map[config.Arch]bool, map[config.Arc
 			continue
 		}
 		if r.Listener.HostShortage && t.Arch != "" {
-			out[t.Arch] = true
+			s := out[t.Arch]
+			if s == nil {
+				s = &shortfall{}
+				out[t.Arch] = s
+			}
+			if u := r.Listener.Unstarted; u == nil {
+				s.uncounted = true
+			} else {
+				s.work = append(s.work, waiting{jobs: *u, vcpu: t.VCPU, memory: t.Memory})
+			}
 		}
 		answered, answerErr := time.Parse(time.RFC3339Nano, r.Listener.AnsweredAt)
 		if u := r.Listener.Unstarted; u == nil || *u != 0 || r.Listener.HostShortage || answerErr != nil ||
@@ -472,30 +549,23 @@ func servesFirecracker(t *config.Tier) bool {
 	return false
 }
 
-// order places one order for an architecture, from its first choice not passed over
-// for a recent refusal.
-func (p *Pool) order(ctx context.Context, arch config.Arch, a Policy, orders []alloc.PoolOrder) error {
-	choice, ok := p.firstChoice(a, orders)
-	if !ok {
-		p.log.Warn("every choice for this architecture was refused recently; ordering nothing until the backoff passes",
-			"arch", arch, "backoff", p.cfg.RefusalBackoff)
-
-		return nil
-	}
+// order places one order for an architecture from a choice, and answers whether its
+// source placed a host for it.
+func (p *Pool) order(ctx context.Context, arch config.Arch, choice Choice) (bool, error) {
 	scope, err := p.cfg.Sources[choice.Source].Scope(ctx)
 	if err != nil {
-		return fmt.Errorf("pool: where %s orders: %w", choice.Source, err)
+		return false, fmt.Errorf("pool: where %s orders: %w", choice.Source, err)
 	}
 	id, err := p.newID()
 	if err != nil {
-		return err
+		return false, err
 	}
 	o := alloc.PoolOrder{
 		ID: id, Source: choice.Source, Scope: scope,
 		Shape: choice.Shape, Location: choice.Location, Arch: arch,
 	}
 	if err := p.ledger.RecordPoolOrder(ctx, o); err != nil {
-		return err
+		return false, err
 	}
 	p.log.Info("ordering a pool host", "order", id, "arch", arch, "source", choice.Source, "shape", choice.Shape)
 
@@ -527,8 +597,9 @@ func (p *Pool) firstChoice(a Policy, orders []alloc.PoolOrder) (Choice, bool) {
 // records the answer. On the first attempt, a refusal, or a failure before anything
 // was sent, is the order's answer. On a resend it is not: it says nothing about the
 // first attempt, which may have placed a host, so the order is uncertain. Any other
-// answer leaves the order being ordered, for the next step to read back.
-func (p *Pool) send(ctx context.Context, o alloc.PoolOrder, first bool) error {
+// answer leaves the order being ordered, for the next step to read back. It answers
+// whether the source placed a host and the ledger recorded it.
+func (p *Pool) send(ctx context.Context, o alloc.PoolOrder, first bool) (bool, error) {
 	notSent := func(err error) error {
 		if !first {
 			return err
@@ -541,34 +612,38 @@ func (p *Pool) send(ctx context.Context, o alloc.PoolOrder, first bool) error {
 	}
 	token, err := p.ledger.NewPoolJoinToken(ctx, o.ID, p.cfg.TokenLife)
 	if err != nil {
-		return notSent(fmt.Errorf("pool: mint the join token of order %s: %w", o.ID, err))
+		return false, notSent(fmt.Errorf("pool: mint the join token of order %s: %w", o.ID, err))
 	}
 	boot, err := p.cfg.Boot(o.ID, token)
 	if err != nil {
-		return notSent(fmt.Errorf("pool: render the boot of order %s: %w", o.ID, err))
+		return false, notSent(fmt.Errorf("pool: render the boot of order %s: %w", o.ID, err))
 	}
 	host, err := p.cfg.Sources[o.Source].Order(ctx, hostsource.Request{
 		Order: o.ID, Shape: o.Shape, Location: o.Location, Arch: o.Arch, Boot: hostsource.NewSecret(boot),
 	})
 	switch {
 	case err == nil:
-		return p.ledger.PoolOrderPlaced(ctx, o.ID, host.ID)
+		if err := p.ledger.PoolOrderPlaced(ctx, o.ID, host.ID); err != nil {
+			return false, err
+		}
+
+		return true, nil
 	case errors.Is(err, hostsource.ErrNoStock), errors.Is(err, hostsource.ErrQuota), errors.Is(err, hostsource.ErrRefused),
 		errors.Is(err, hostsource.ErrNotSent):
 		if !first {
 			p.log.Warn("a resend was refused, and the first attempt may have placed a host; the order is uncertain",
 				"order", o.ID, "err", err)
 
-			return p.ledger.PoolOrderUncertain(ctx, o.ID,
+			return false, p.ledger.PoolOrderUncertain(ctx, o.ID,
 				"a resend was refused, and the first attempt may have placed a host: "+err.Error())
 		}
 		p.log.Warn("the source refused a pool order", "order", o.ID, "source", o.Source, "err", err)
 
-		return p.ledger.PoolOrderRefused(ctx, o.ID, err.Error())
+		return false, p.ledger.PoolOrderRefused(ctx, o.ID, err.Error())
 	}
 	p.log.Warn("a pool order's answer is not known; the next step reads it back", "order", o.ID, "err", err)
 
-	return nil
+	return false, nil
 }
 
 // resume reads an order back where it was placed. Found, it is placed. Listed as
@@ -607,7 +682,9 @@ func (p *Pool) resume(ctx context.Context, o alloc.PoolOrder) error {
 			"%s lists no host for this order, and its shape %s cannot be sent again: %v", o.Source, o.Shape, err))
 	}
 	if terms.IdempotentFor > 0 && p.now().Sub(o.FirstAttempt) < terms.IdempotentFor {
-		return p.send(ctx, o, false)
+		_, err := p.send(ctx, o, false)
+
+		return err
 	}
 
 	return p.ledger.PoolOrderUncertain(ctx, o.ID, fmt.Sprintf(
