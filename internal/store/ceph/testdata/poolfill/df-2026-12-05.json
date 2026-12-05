@@ -1,0 +1,46 @@
+{
+ "stats": {
+  "total_bytes": 8001566015488,
+  "total_avail_bytes": 4123117445120,
+  "total_used_bytes": 3878448570368,
+  "total_used_raw_bytes": 3878448570368
+ },
+ "stats_by_class": {
+  "ssd": {
+   "total_bytes": 8001566015488,
+   "total_used_raw_bytes": 3878448570368
+  }
+ },
+ "pools": [
+  {
+   "name": ".mgr",
+   "id": 1,
+   "stats": {
+    "stored": 1901088,
+    "bytes_used": 3809280,
+    "percent_used": 1.1397964954085182e-06,
+    "max_avail": 1671033257984
+   }
+  },
+  {
+   "name": "billet-images",
+   "id": 2,
+   "stats": {
+    "stored": 420454901309,
+    "bytes_used": 840903617659,
+    "percent_used": 0.20103026926517487,
+    "max_avail": 1671033257984
+   }
+  },
+  {
+   "name": "billet-cache",
+   "id": 3,
+   "stats": {
+    "stored": 3029303630926,
+    "bytes_used": 3029343530062,
+    "percent_used": 0.47545889019966125,
+    "max_avail": 3342066515968
+   }
+  }
+ ]
+}

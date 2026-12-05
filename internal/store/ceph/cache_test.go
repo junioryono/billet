@@ -113,6 +113,10 @@ type cacheFake struct {
 	poolFill float64
 	dfOut    string
 	dfErr    error
+	// dfAnswer, when set, is what `ceph df` answers instead, asked each time; osdDump
+	// is what `ceph osd dump` answers, "" for an error.
+	dfAnswer func() string
+	osdDump  string
 }
 
 type cacheExitError struct {
@@ -151,10 +155,21 @@ func (f *cacheFake) run(ctx context.Context, _ string, args []string) ([]byte, e
 
 	f.calls = append(f.calls, slices.Clone(args))
 
+	if slices.Contains(args, "osd") && slices.Contains(args, "dump") {
+		if f.osdDump == "" {
+			return nil, cacheExitError{code: 13, message: "Error EACCES: access denied"}
+		}
+
+		return []byte(f.osdDump), nil
+	}
+
 	// `ceph df`, the one ceph command a cache pass asks: the cache pool at poolFill.
 	if slices.Contains(args, "df") {
 		if f.dfErr != nil {
 			return nil, f.dfErr
+		}
+		if f.dfAnswer != nil {
+			return []byte(f.dfAnswer()), nil
 		}
 		if f.dfOut != "" {
 			return []byte(f.dfOut), nil

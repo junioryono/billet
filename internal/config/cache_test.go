@@ -417,3 +417,44 @@ func TestRegistryMirrorsAreRefusedWhereNoManagedGuestConsumesThem(t *testing.T) 
 		t.Fatalf("inert registry mirrors error = %v", err)
 	}
 }
+
+// THE CACHE POOL'S FILL IS THE OPERATOR'S TO SET, within Ceph's default nearfull, and
+// absent is the default (#1524).
+func TestTheCachePoolFillIsSetWithinNearfull(t *testing.T) {
+	t.Parallel()
+
+	for percent, want := range map[string]int{"": DefaultCachePoolFillPercent, "1": 1, "40": 40, "85": 85} {
+		block := nodeCacheBlock
+		if percent != "" {
+			block += "    pool_fill_percent: " + percent + "\n"
+		}
+
+		cfg, err := Load(writeConfig(t, withNodeCache(t, block)))
+		if err != nil {
+			t.Fatalf("pool_fill_percent %q: Load: %v", percent, err)
+		}
+
+		if got := cfg.Node.Cache.EffectivePoolFillPercent(); got != want {
+			t.Errorf("pool_fill_percent %q: effective %d, want %d", percent, got, want)
+		}
+	}
+
+	for _, percent := range []string{"86", "100", "-5"} {
+		_, err := Load(writeConfig(t, withNodeCache(t, nodeCacheBlock+"    pool_fill_percent: "+percent+"\n")))
+		if err == nil || !strings.Contains(err.Error(), "node.cache.pool_fill_percent is "+percent+"; it must be 1 to 85") {
+			t.Errorf("pool_fill_percent %s: Load = %v, want it refused by its range", percent, err)
+		}
+	}
+}
+
+// A FILL ONLY THE CEPH STORE READS IS REFUSED WHERE THERE IS NONE, rather than ignored.
+func TestTheCachePoolFillIsRefusedWithoutCeph(t *testing.T) {
+	t.Parallel()
+
+	body := cloudConfig(t, "  provider: ec2\n", ec2CacheNode+"    pool_fill_percent: 60\n")
+
+	_, err := Load(writeConfig(t, body))
+	if err == nil || !strings.Contains(err.Error(), "node.cache.pool_fill_percent is the Ceph cache pool's fill") {
+		t.Errorf("Load = %v, want the fill refused on a node with no node.ceph", err)
+	}
+}

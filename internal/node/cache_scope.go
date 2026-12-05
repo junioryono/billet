@@ -87,6 +87,24 @@ func (s *CacheService) cacheKeyFor(session *cacheSession, kind config.CacheKind,
 	return key
 }
 
+// CacheKeyRepository is the repository a store key cacheKeyFor scoped names, as
+// `owner/repository`, and false for any other key: a trusted-only tier's, a sticky
+// disk's or Docker store's under the plain namespace, or an Actions cache entry's,
+// whose scope is a digest (#1524).
+func CacheKeyRepository(key string) (string, bool) {
+	parts := strings.SplitN(key, "/", 6)
+	if len(parts) < 6 || !strings.HasSuffix(parts[0], scopedNamespaceSuffix) {
+		return "", false
+	}
+
+	owner, repository := parts[2], parts[3]
+	if owner == "" || owner == "-" || repository == "" || repository == "-" {
+		return "", false
+	}
+
+	return owner + "/" + repository, true
+}
+
 // defaultBranchScope reports whether a cache configuration scopes its caches by
 // the job's proven ref rather than a static workflow.
 func defaultBranchScope(spec *config.CacheSpec) bool {

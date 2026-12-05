@@ -323,6 +323,28 @@ type NodeCacheConfig struct {
 	// the VPC. Firecracker's isolated bridge uses HTTP and refuses these fields.
 	TLSCert string `yaml:"tls_cert,omitempty"`
 	TLSKey  string `yaml:"tls_key,omitempty"`
+	// PoolFillPercent is the site's Ceph cache pool's fill, as Ceph's percent_used
+	// gives it, past which the node evicts the generations unused longest ahead of
+	// their retention, and down to which it evicts (#1524): 1 to MaxCachePoolFillPercent,
+	// zero meaning DefaultCachePoolFillPercent. Ceph's own nearfull may bind it lower.
+	PoolFillPercent int `yaml:"pool_fill_percent,omitempty"`
+}
+
+// DefaultCachePoolFillPercent is the cache pool's fill past which a node evicts when
+// node.cache.pool_fill_percent names none.
+const DefaultCachePoolFillPercent = 75
+
+// MaxCachePoolFillPercent is the most node.cache.pool_fill_percent may name: Ceph's
+// default nearfull ratio, which a pool's share of its OSDs' room approaches from below.
+const MaxCachePoolFillPercent = 85
+
+// EffectivePoolFillPercent is the cache pool's fill past which this node evicts.
+func (c *NodeCacheConfig) EffectivePoolFillPercent() int {
+	if c == nil || c.PoolFillPercent == 0 {
+		return DefaultCachePoolFillPercent
+	}
+
+	return c.PoolFillPercent
 }
 
 // DefaultRegistryMirrorsCA is where the host role installs the authority of the
@@ -979,6 +1001,20 @@ func (c *Config) validateCacheNode() []error {
 
 	cache := c.Node.Cache
 	var errs []error
+
+	// A FILL ONLY THE CEPH STORE READS, so one written for any other store would be
+	// silently ignored.
+	if cache.PoolFillPercent != 0 {
+		switch {
+		case c.Node.Ceph == nil:
+			errs = append(errs, errors.New("node.cache.pool_fill_percent is the Ceph cache pool's fill, "+
+				"and this node has no node.ceph"))
+		case cache.PoolFillPercent < 1 || cache.PoolFillPercent > MaxCachePoolFillPercent:
+			errs = append(errs, fmt.Errorf("node.cache.pool_fill_percent is %d; it must be 1 to %d",
+				cache.PoolFillPercent, MaxCachePoolFillPercent))
+		}
+	}
+
 	if err := validateHostPort("node.cache.listen", cache.Listen); err != nil {
 		errs = append(errs, err)
 	} else {

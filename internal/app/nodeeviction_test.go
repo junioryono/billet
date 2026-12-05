@@ -265,7 +265,14 @@ func TestTheSweepEvictsUnderPressureAfterTheSupersededGo(t *testing.T) {
 		want   []string
 		quiet  bool
 	}{
-		"room":    {report: ceph.PressureReport{Fill: 0.5, Threshold: 0.75}, quiet: true},
+		"room": {report: ceph.PressureReport{Fill: 0.5, Target: 0.75, Ceiling: 0.87, Threshold: 0.75}, quiet: true},
+		// A CEILING CEPH'S NEARFULL PUTS BELOW THE TARGET BINDS, and one it could not tell
+		// leaves the target alone; each is said (#1524).
+		"a lower ceiling": {report: ceph.PressureReport{Fill: 0.5, Target: 0.75, Ceiling: 0.6, Threshold: 0.6},
+			want: []string{"below its configured target", "target=0.75", "ceiling=0.6"}},
+		"no ceiling told": {report: ceph.PressureReport{Fill: 0.5, Target: 0.4, Threshold: 0.4,
+			CeilingUnread: errors.New("two device classes")},
+			want: []string{"configured target alone", "target=0.4", "two device classes"}},
 		"pressed": {report: ceph.PressureReport{Fill: 0.88, Threshold: 0.75, Evicted: 31}, want: []string{"past its fill threshold", "fill=0.88", "evicted=31"}},
 		// PRESSED WITH NOTHING TO TAKE is said too: a pool past its threshold that
 		// pressure cannot relieve is the operator's to look at.

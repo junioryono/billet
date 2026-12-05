@@ -1,0 +1,174 @@
+package cache
+
+import (
+	"cmp"
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"slices"
+	"time"
+
+	"github.com/junioryono/billet/internal/config"
+	"github.com/junioryono/billet/internal/node"
+	"github.com/junioryono/billet/internal/store/ceph"
+)
+
+// poolStatusReader is what `billet cache status --json` asks: the Ceph store, or a test's.
+type poolStatusReader interface {
+	KeyGenerations(ctx context.Context) (ceph.GenerationReport, error)
+	PoolFill(ctx context.Context) (ceph.PoolReading, error)
+	FillTarget() float64
+	Threshold(reading ceph.PoolReading) float64
+}
+
+// openPoolStatus opens the site's store as this node's configuration sets its fill.
+var openPoolStatus = func(cfg *config.Config) (poolStatusReader, error) {
+	client, err := ceph.New(*cfg.Node.Ceph, ceph.WithPoolFillPercent(cfg.Node.Cache.EffectivePoolFillPercent()))
+	if err != nil {
+		// NOT the typed nil: a nil *Client in the interface would pass a nil check.
+		return nil, err
+	}
+
+	return client, nil
+}
+
+// poolStatus is the cache pool as `billet cache status --json` describes it (#1524).
+type poolStatus struct {
+	Pool string `json:"pool"`
+	// Fill is what Ceph says of the pool, absent when FillUnread says why.
+	Fill       *poolFillStatus `json:"fill,omitempty"`
+	FillUnread string          `json:"fill_unread,omitempty"`
+	// Generations is the distinct generations a record names; Unrecorded the candidates
+	// none does; Unreadable the records that could not be read.
+	Generations  int                `json:"generations"`
+	Unrecorded   int                `json:"unrecorded"`
+	Unreadable   int                `json:"unreadable"`
+	Repositories []repositoryStatus `json:"repositories"`
+	Keys         []keyStatus        `json:"keys"`
+}
+
+type poolFillStatus struct {
+	Fill          float64  `json:"fill"`
+	StoredBytes   uint64   `json:"stored_bytes"`
+	Target        float64  `json:"target"`
+	Ceiling       *float64 `json:"ceiling,omitempty"`
+	CeilingUnread string   `json:"ceiling_unread,omitempty"`
+	Threshold     float64  `json:"threshold"`
+}
+
+// repositoryStatus sums the keys of one repository, or, with Repository null, of every
+// key no repository scopes: a trusted-only tier's, a sticky disk's or Docker store's
+// under the plain namespace, and an Actions cache entry's.
+type repositoryStatus struct {
+	Repository  *string    `json:"repository"`
+	Keys        int        `json:"keys"`
+	Generations int        `json:"generations"`
+	Superseded  int        `json:"superseded"`
+	LastUsed    *time.Time `json:"last_used,omitempty"`
+}
+
+type keyStatus struct {
+	Key         string     `json:"key"`
+	Repository  *string    `json:"repository"`
+	Generations int        `json:"generations"`
+	Superseded  int        `json:"superseded"`
+	Fresh       int        `json:"fresh"`
+	Held        int        `json:"held"`
+	Current     string     `json:"current,omitempty"`
+	LastUsed    *time.Time `json:"last_used,omitempty"`
+}
+
+// reportPoolJSON writes the cache pool's status as JSON: its fill and ceiling, every key's
+// generations, and their sums by repository. A read it cannot make of the fill is said in
+// the document; one of the generations fails it, since they are what it is for.
+func reportPoolJSON(ctx context.Context, w io.Writer, cfg *config.Config) error {
+	if cfg.Node == nil || cfg.Node.Ceph == nil {
+		return fmt.Errorf("--json describes the cache pool, which only a node's ceph block names")
+	}
+
+	client, err := openPoolStatus(cfg)
+	if err != nil {
+		return err
+	}
+
+	report, err := client.KeyGenerations(ctx)
+	if err != nil {
+		return err
+	}
+
+	status := poolStatus{Pool: cfg.Node.Ceph.CachePool, Generations: report.Generations,
+		Unrecorded: report.Unrecorded, Unreadable: report.Unreadable,
+		Repositories: []repositoryStatus{}, Keys: make([]keyStatus, 0, len(report.Keys))}
+
+	if reading, err := client.PoolFill(ctx); err != nil {
+		status.FillUnread = err.Error()
+	} else {
+		fill := &poolFillStatus{Fill: reading.Fill, StoredBytes: reading.Stored, Target: client.FillTarget(),
+			Threshold: client.Threshold(reading)}
+		if reading.CeilingUnread != nil {
+			fill.CeilingUnread = reading.CeilingUnread.Error()
+		} else {
+			fill.Ceiling = &reading.Ceiling
+		}
+		status.Fill = fill
+	}
+
+	byRepository := map[string]*repositoryStatus{}
+	for _, k := range report.Keys {
+		key := keyStatus{Key: k.Key, Generations: k.Generations, Superseded: k.Superseded, Fresh: k.Fresh,
+			Held: k.Held, Current: k.Current}
+		if !k.LastUsed.IsZero() {
+			used := k.LastUsed.UTC()
+			key.LastUsed = &used
+		}
+
+		name, scoped := node.CacheKeyRepository(k.Key)
+		if scoped {
+			key.Repository = &name
+		}
+
+		sum := byRepository[name]
+		if sum == nil {
+			sum = &repositoryStatus{Repository: key.Repository}
+			byRepository[name] = sum
+		}
+
+		sum.Keys++
+		sum.Generations += k.Generations
+		sum.Superseded += k.Superseded
+		if key.LastUsed != nil && (sum.LastUsed == nil || key.LastUsed.After(*sum.LastUsed)) {
+			sum.LastUsed = key.LastUsed
+		}
+
+		status.Keys = append(status.Keys, key)
+	}
+
+	for _, sum := range byRepository {
+		status.Repositories = append(status.Repositories, *sum)
+	}
+
+	// MOST GENERATIONS FIRST, as the keys are, the unattributed sum by its null name last
+	// among equals.
+	slices.SortFunc(status.Repositories, func(a, b repositoryStatus) int {
+		if n := cmp.Compare(b.Generations, a.Generations); n != 0 {
+			return n
+		}
+
+		return cmp.Compare(repositoryName(a), repositoryName(b))
+	})
+
+	encoder := json.NewEncoder(w)
+	encoder.SetIndent("", "  ")
+
+	return encoder.Encode(status)
+}
+
+// repositoryName orders a repository's sum, the unattributed one after every name.
+func repositoryName(r repositoryStatus) string {
+	if r.Repository == nil {
+		return "￿"
+	}
+
+	return *r.Repository
+}
