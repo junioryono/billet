@@ -43,9 +43,14 @@ func TestAnAbandonmentThatCannotBeRecordedGivesNothingBack(t *testing.T) {
 	service, token, instance := scopedService(t, provider.TrustUntrusted, defaultBranchCache(), nil, storage)
 	attachAndCommit(t, service, token)
 
-	// EVERY WRITE REFUSED ONCE THE CANDIDATE IS NAMED AND MADE.
+	// EVERY WRITE REFUSED FROM THE MOMENT THE REFUSED PUBLICATION GIVES ITS WRITER BACK,
+	// just before it records its abandonment.
 	var writable func()
-	storage.atSnapshot = func(string) { writable = readOnlyRecords(t, service) }
+	storage.atRelease = func() {
+		if writable == nil {
+			writable = readOnlyRecords(t, service)
+		}
+	}
 
 	// ALLOWED FOR THE SNAPSHOT, BLOCKED ONCE THE WRITER IS TAKEN.
 	service.SetCachePolicy(&switchAfter{allowed: 1})
@@ -75,13 +80,14 @@ func TestAnAbandonmentThatCannotBeRecordedGivesNothingBack(t *testing.T) {
 	}
 	session.mu.Unlock()
 
-	if phase == string(phaseAbandoned) {
-		t.Errorf("an abandonment nothing recorded is %q in memory, want the phase it had", phase)
+	if phase != string(phaseSnapshotted) {
+		t.Errorf("an abandonment nothing recorded is %q in memory, want the phase it had, %q",
+			phase, phaseSnapshotted)
 	}
 
 	// A PASS WHOSE RECORD IS WRITTEN GIVES IT BACK.
 	if writable == nil {
-		t.Fatal("the candidate was never made")
+		t.Fatal("the publication never gave its writer back")
 	}
 	writable()
 
@@ -96,41 +102,54 @@ func TestAnAbandonmentThatCannotBeRecordedGivesNothingBack(t *testing.T) {
 }
 
 // A CLEANUP THAT CANNOT WRITE ITS RECORD GIVES NOTHING BACK: a hold only memory has, its
-// own write having failed, is no proof a restart would not publish the candidate.
+// own write having failed, is no proof a restart would not publish the candidate, and the
+// same write stands before a receipt's candidate too.
 func TestACleanupThatCannotWriteItsRecordGivesNothingBack(t *testing.T) {
 	t.Parallel()
 
-	storage := &namingStore{fakeCacheStore: &fakeCacheStore{}}
-	service, _ := namingCacheService(t, storage)
-	session := service.sessionOf("billet-one")
+	const name = "cache-g-1796000000-000000000000000000000009"
 
-	// A RECEIPT WHOSE WRITER THE CLEANUP GIVES BACK, and which gives no candidate back.
-	session.mu.Lock()
-	session.receipts = map[string]*actionsReceipt{"npm": {StoreKey: "k",
-		Lease: storecontract.WriterLease{ID: "writer-1"}}}
-	session.mu.Unlock()
+	for which, settles := range map[string]bool{"a held candidate": false, "a settled receipt's": true} {
+		t.Run(which, func(t *testing.T) {
+			t.Parallel()
 
-	// THE PASS'S FIRST WRITE IS MADE; THEN A HOLD WHOSE OWN WRITE FAILED, as holdName
-	// leaves one, and no write after it.
-	storage.atRelease = func() {
-		session.candidates = append(session.candidates,
-			&heldCandidate{Key: "k", Name: "cache-g-1796000000-000000000000000000000009"})
-		readOnlyRecords(t, service)
-	}
+			storage := &namingStore{fakeCacheStore: &fakeCacheStore{}}
+			service, _ := namingCacheService(t, storage)
+			session := service.sessionOf("billet-one")
 
-	if err := service.Close(t.Context(), "billet-one"); err != nil {
-		t.Fatalf("Close: %v", err)
-	}
-	if err := service.RetryClosed(t.Context()); err == nil {
-		t.Error("RetryClosed = nil, want the record it could not remove said")
-	}
+			// A RECEIPT WHOSE WRITER THE CLEANUP GIVES BACK; ITS CANDIDATE IS GIVEN BACK
+			// ONLY WHEN IT SETTLES.
+			session.mu.Lock()
+			session.receipts = map[string]*actionsReceipt{"npm": {StoreKey: "k", Settles: settles,
+				Lease:     storecontract.WriterLease{ID: "writer-1"},
+				Candidate: storecontract.Candidate{Handle: "billet-cache/" + name}}}
+			session.mu.Unlock()
 
-	if len(storage.released) == 0 {
-		t.Fatal("the receipt's writer was never given back, so the pass never reached its candidates")
-	}
+			// THE PASS'S FIRST WRITE IS MADE; THEN, FOR A HELD CANDIDATE, A HOLD WHOSE OWN
+			// WRITE FAILED, as holdName leaves one, and no write after it.
+			storage.atRelease = func() {
+				if !settles {
+					session.candidates = append(session.candidates, &heldCandidate{Key: "k", Name: name})
+				}
+				readOnlyRecords(t, service)
+			}
 
-	if len(storage.discards) != 0 {
-		t.Errorf("discards %v, want nothing given back while the record cannot be written", storage.discards)
+			if err := service.Close(t.Context(), "billet-one"); err != nil {
+				t.Fatalf("Close: %v", err)
+			}
+			if err := service.RetryClosed(t.Context()); err == nil {
+				t.Error("RetryClosed = nil, want the record it could not remove said")
+			}
+
+			if len(storage.released) == 0 {
+				t.Fatal("the receipt's writer was never given back, so the pass never reached its candidates")
+			}
+
+			if len(storage.discards) != 0 {
+				t.Errorf("discards %v, want nothing given back while the record cannot be written",
+					storage.discards)
+			}
+		})
 	}
 }
 

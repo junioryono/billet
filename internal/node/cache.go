@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"maps"
 	"net/http"
 	"net/url"
 	"path/filepath"
@@ -1343,14 +1344,20 @@ func (s *CacheService) cleanupSession(
 	defer endDiscards()
 	// ONLY WHAT THE RECORD SAYS TOO: a hold or an abandonment whose own write failed is
 	// in memory alone, and a restart would publish from the record a candidate given
-	// back. This write proves the record says what memory does, or nothing is given back.
-	if err := s.persistSession(session); err != nil {
-		s.log.Warn("could not record a cache session before giving back its candidates; "+
-			"none is given back this pass", "instance", session.instance, "error", err)
-		endDiscards()
+	// back. This write proves the record says what memory does, or nothing is given back,
+	// and the store's eviction takes what this session ends holding.
+	givesBack := func(receipt *actionsReceipt) bool {
+		return receipt.Upload == "" && !receipt.OK && !receipt.CandidateGone && receipt.Settles
+	}
+	if len(session.candidates) > 0 || slices.ContainsFunc(slices.Collect(maps.Values(session.receipts)), givesBack) {
+		if err := s.persistSession(session); err != nil {
+			s.log.Warn("could not record a cache session before giving back its candidates; none is "+
+				"given back now", "instance", session.instance, "error", err)
+			endDiscards()
+		}
 	}
 	for _, receipt := range session.receipts {
-		if receipt.Upload != "" || receipt.OK || receipt.CandidateGone || !receipt.Settles || discardCtx.Err() != nil {
+		if !givesBack(receipt) || discardCtx.Err() != nil {
 			continue
 		}
 
