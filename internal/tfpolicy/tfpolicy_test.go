@@ -121,8 +121,9 @@ func controlPlanePolicyCases() map[string]awspolicy.Inputs {
 }
 
 // sealingPlaceholder is the one key the committed sealing rendering names, which the
-// control-plane children replace with their sealing_kms_key_arns. Uppercase, so no key
-// id a caller passes can contain it.
+// control-plane children replace, quotes and all, with their sealing_kms_key_arns: one
+// literal pass over the committed file, which never reads what it substituted, so a key a
+// caller passes cannot be mistaken for it.
 const sealingPlaceholder = "arn:aws:kms:us-east-1:000000000000:key/TFSEALINGKEYS"
 
 // TestTerraformControlPlanePolicyMatchesGenerator is the node test's sibling.

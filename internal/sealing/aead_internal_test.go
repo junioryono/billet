@@ -11,6 +11,7 @@ import (
 	"encoding/base64"
 	"encoding/binary"
 	"encoding/hex"
+	"maps"
 	"os"
 	"path/filepath"
 	"strings"
@@ -154,6 +155,13 @@ func TestTheSealingAEADIsTheOneTheOperatingPageStates(t *testing.T) {
 		t.Errorf("a key's fingerprint is %s, want the page's HMAC-SHA256 %s", got, want)
 	}
 
+	// THE KMS ENCRYPTION CONTEXT the page names, exactly: its format, then the same bindings.
+	binding := dataKeyBinding(deployment, dkPlace)
+	if want := map[string]string{"billet": "sealed-dek/1", "deployment": deployment, "domain": "workspace-secrets",
+		"owner": "repository:1", "data_key": dataKeyID, "key": keyID}; !maps.Equal(binding, want) {
+		t.Errorf("a data key's KMS encryption context is %v, want the page's %v", binding, want)
+	}
+
 	// A STREAM, opened segment by segment by the page's construction alone.
 	checkStream(t, dek, deployment, place, valueAD)
 
@@ -168,9 +176,16 @@ func TestTheSealingAEADIsTheOneTheOperatingPageStates(t *testing.T) {
 		"AES-256-GCM with a 256-bit key, a fresh random 96-bit nonce for every seal (carried in front of the " +
 			"ciphertext) and a 128-bit tag",
 		"`billet-sealed-value/1`, then `deployment` and the deployment's id, `domain` and the domain, `owner` and " +
-			"the owner, `data_key` and the data key's id, and for each field the feature binds `field:` and its name, " +
-			"then its value",
+			"the owner, `data_key` and the data key's id, and for each field the feature binds the one string " +
+			"`field:<name>` (its name after `field:`), then its value",
 		"each string written as its length (an unsigned varint) and then its bytes",
+		"The varint is LEB128: seven bits a byte, the least significant group first, the high bit set on every " +
+			"byte but the last.",
+		"Every segment but the last carries exactly 65,536 bytes of plaintext and the last 1 to 65,536, each " +
+			"written as its ciphertext and its tag with nothing before it",
+		"written as 64 lowercase hexadecimal digits",
+		"bound as its encryption context to `billet` = `sealed-dek/1`, `deployment`, `domain`, `owner`, `data_key` " +
+			"and `key`",
 		"`billet-sealed-dek/1`, then `deployment`, `domain`, `owner`, `data_key` and `key`, each followed by its " +
 			"value",
 		"`GenerateDataKey`, `KeySpec` `AES_256`",

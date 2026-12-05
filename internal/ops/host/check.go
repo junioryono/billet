@@ -1130,12 +1130,22 @@ func reportSealingKeys(ctx context.Context, env cli.Env, cfg *config.Config, a *
 		fmt.Fprintf(env.Stdout, "secrets  could not list this host's key files beside the ledger's: %v\n", err)
 	}
 
-	unasked := 0
+	// WHAT THE SUMMARY SPEAKS FOR is the keys values wait on (app.WaitedOn): a key retired
+	// that wraps nothing is reported, and never keeps the summary from being said.
+	unasked, waited := 0, 0
+
+	for i := range report.Keys {
+		if app.WaitedOn(report.Keys[i].Key) {
+			waited++
+		}
+	}
 
 	if skipProbes {
 		for i := range report.Keys {
 			if k := &report.Keys[i]; k.Remote {
-				unasked++
+				if app.WaitedOn(k.Key) {
+					unasked++
+				}
 
 				fmt.Fprintf(env.Stdout, "secrets  key %s (%s), held in AWS KMS as %s, not asked: network probes are "+
 					"skipped\n", k.Key.ID, k.Key.State, k.Key.Ref)
@@ -1143,43 +1153,54 @@ func reportSealingKeys(ctx context.Context, env cli.Env, cfg *config.Config, a *
 		}
 	} else {
 		app.ProbeRemoteSealingKeys(ctx, deployment, &report)
-	}
 
-	// A KEY IN KMS RETIRED AND WRAPPING NOTHING IS NOT ASKED: no value waits on it, and its
-	// retirement told you it may be destroyed.
-	idle := 0
-
-	for i := range report.Keys {
-		if k := &report.Keys[i]; k.Remote && !k.Probed && !skipProbes && !app.WaitedOn(k.Key) {
-			idle++
-
-			fmt.Fprintf(env.Stdout, "secrets  key %s (%s), held in AWS KMS as %s, wraps nothing and is not asked: "+
-				"no value waits on it\n", k.Key.ID, k.Key.State, k.Key.Ref)
+		// A KEY IN KMS RETIRED AND WRAPPING NOTHING IS NOT ASKED: no value waits on it, and
+		// its retirement told you it may be destroyed.
+		for i := range report.Keys {
+			if k := &report.Keys[i]; k.Remote && !k.Probed && !app.WaitedOn(k.Key) {
+				fmt.Fprintf(env.Stdout, "secrets  key %s (%s), held in AWS KMS as %s, wraps nothing and is not asked: "+
+					"no value waits on it\n", k.Key.ID, k.Key.State, k.Key.Ref)
+			}
 		}
 	}
 
 	missing := report.Missing()
 	foreign := app.ForeignOwnedKeys(cfg.Server.IdentityDir, report.Keys)
 
-	// EVERY ONE, never counting a key that was not asked.
-	switch {
-	case len(missing) != 0 || len(foreign) != 0 || unasked != 0:
-	case idle == 0:
-		fmt.Fprintf(env.Stdout, "secrets  this host holds every one of the ledger's %d sealing keys\n",
-			len(report.Keys))
-	default:
-		fmt.Fprintf(env.Stdout, "secrets  this host holds every one of the ledger's %d sealing keys that values "+
-			"wait on\n", len(report.Keys)-idle)
+	blocking := 0
+
+	for i := range missing {
+		if app.WaitedOn(missing[i].Key) {
+			blocking++
+		}
 	}
 
-	// EACH KEY FILE THIS HOST HOLDS, BY ITS FINGERPRINT (never the key): what an operator
-	// compares between two controllers before retiring one, since a retirement does not
-	// yet check that the survivor holds them (#1531). A file is listed only once it was
-	// read and proved the key the ledger fingerprinted.
+	// EVERY ONE, never counting a key that was not asked.
+	switch {
+	case blocking != 0 || len(foreign) != 0 || unasked != 0:
+	case waited == len(report.Keys):
+		fmt.Fprintf(env.Stdout, "secrets  this host holds every one of the ledger's %d sealing keys\n",
+			len(report.Keys))
+	case waited == 0:
+		fmt.Fprintf(env.Stdout, "secrets  no value waits on any of the ledger's %d sealing keys\n", len(report.Keys))
+	default:
+		fmt.Fprintf(env.Stdout, "secrets  this host holds every one of the %d sealing keys values wait on, of the "+
+			"ledger's %d\n", waited, len(report.Keys))
+	}
+
+	// EACH KEY FILE THIS HOST HOLDS, BY ITS FINGERPRINT (never the key), and whether values
+	// wait on it: what an operator compares between two controllers before retiring one,
+	// since a retirement does not yet check that the survivor holds them (#1531). A file is
+	// listed only once it was read and proved the key the ledger fingerprinted.
 	for i := range report.Keys {
 		if k := &report.Keys[i]; !k.Remote && k.Held == nil {
-			fmt.Fprintf(env.Stdout, "secrets  holds key %s (%s), fingerprint %s\n", k.Key.ID, k.Key.State,
-				k.Key.Fingerprint)
+			use := "values wait on it"
+			if !app.WaitedOn(k.Key) {
+				use = "it wraps nothing"
+			}
+
+			fmt.Fprintf(env.Stdout, "secrets  holds key %s (%s), fingerprint %s; %s\n", k.Key.ID, k.Key.State,
+				k.Key.Fingerprint, use)
 		}
 	}
 

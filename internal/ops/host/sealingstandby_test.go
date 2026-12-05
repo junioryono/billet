@@ -118,6 +118,18 @@ func TestAPromotedStandbyOpensWhatItsPredecessorSealedOnceItHoldsTheKeys(t *test
 		t.Fatalf("a standby without the keys opened the value: %v", err)
 	}
 
+	// `billet check` ON THE STANDBY NAMES THE KEY IT LACKS, and lists none it holds: what an
+	// operator compares before retiring the other controller (#1531).
+	standbyLoaded, err := config.Load(standbyCfg)
+	if err != nil {
+		t.Fatalf("load: %v", err)
+	}
+
+	if said := checkSays(t, standbyLoaded, true); !strings.Contains(said, "WARN key "+keyID) ||
+		strings.Contains(said, "holds key "+keyID) {
+		t.Errorf("check on a standby without the key said:\n%s", said)
+	}
+
 	// HOST A GOES: its session ends, and with it the claim.
 	closeActive()
 
@@ -145,6 +157,10 @@ func TestAPromotedStandbyOpensWhatItsPredecessorSealedOnceItHoldsTheKeys(t *test
 
 	if got, err := controllerOpen(t, standbyCfg, f.deployment, standby, v); err != nil || got != "promoted-value" {
 		t.Fatalf("the promoted standby, holding the keys, opened %q, %v", got, err)
+	}
+
+	if said := checkSays(t, standbyLoaded, true); !strings.Contains(said, "holds key "+keyID+" (current), fingerprint ") {
+		t.Errorf("check on the promoted standby holding the key said:\n%s", said)
 	}
 
 	closeStandby()

@@ -785,6 +785,13 @@ func TestAnUnaskedKeyInKMSIsNotSaidToAnswer(t *testing.T) {
 	if got := remoteWords(nil, true, true, "arn"); !strings.Contains(got, "answers from this host") {
 		t.Errorf("an asked key in KMS that answered: %q", got)
 	}
+
+	// A KEY NO VALUE WAITS ON IS SAID TO HAVE BEEN PASSED OVER FOR THAT, never as one this
+	// host could not ask.
+	if got := remoteWords(nil, false, false, "arn"); !strings.Contains(got, "retired and wraps nothing, so not asked") ||
+		strings.Contains(got, "answers") || strings.Contains(got, "not asked here") {
+		t.Errorf("a retired key in KMS that wraps nothing: %q", got)
+	}
 }
 
 // KEY STATUS FAILS ON WHAT VALUES WAIT ON AND SAYS WHICH: a key proved unusable, a key

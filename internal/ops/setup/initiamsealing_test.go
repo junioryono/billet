@@ -298,8 +298,9 @@ func TestInitIAMSealingGrantHoldsItsKeysToOnePartition(t *testing.T) {
 				return
 			}
 
-			if err == nil || out != "" {
-				t.Errorf("keys in two partitions printed a grant: %v\n%s", err, out)
+			if err == nil || !strings.Contains(err.Error(), "is in partition") || out != "" {
+				t.Errorf("keys in two partitions = %v, want refused as in another partition, with nothing printed:\n%s",
+					err, out)
 			}
 		})
 	}
@@ -324,5 +325,54 @@ func TestInitIAMSealingGrantThatCouldNotBeWrittenFails(t *testing.T) {
 	if err := printControlPlaneSealingIAM(t.Context(), cli.Env{Stdout: failingWriter{}, Stderr: failingWriter{}},
 		cfg); err == nil || !strings.Contains(err.Error(), "write the policy") {
 		t.Errorf("a grant written to a failing stdout = %v, want the write's failure", err)
+	}
+}
+
+// A LEDGER WHOSE KEYS ARE ALL IN ANOTHER PARTITION is granted in that partition: the
+// grant's partition is its keys', never the commercial one's by default.
+func TestInitIAMSealingGrantIsInItsKeysPartition(t *testing.T) {
+	path := controllerConfig(t)
+
+	key := "arn:aws-cn:kms:cn-north-1:123456789012:key/3333cccc-33cc-33cc-33cc-333333333333"
+
+	withLedger(t, path, func(a *alloc.Allocator, _ *state.DB) {
+		if err := a.RegisterKMSSealingKey(t.Context(), strings.Repeat("a", 32), key, "test"); err != nil {
+			t.Fatalf("RegisterKMSSealingKey: %v", err)
+		}
+	})
+
+	want, err := awspolicy.Inputs{Partition: "aws-cn", NoCompute: true,
+		Sealing: &awspolicy.Sealing{KMSKeyARNs: []string{key}}}.Build()
+	if err != nil {
+		t.Fatalf("Build: %v", err)
+	}
+
+	body, err := want.JSON()
+	if err != nil {
+		t.Fatalf("JSON: %v", err)
+	}
+
+	if out, err := sealingGrant(t, path); err != nil || out != string(body)+"\n" {
+		t.Errorf("the grant for a key in aws-cn = %v:\n%s\nwant:\n%s", err, out, body)
+	}
+}
+
+// --control-plane-sealing TAKES NO OTHER FLAG, each of them refused by name: a flag beside
+// it that changed what it printed would print a grant the ledger did not decide.
+func TestInitIAMSealingGrantTakesNoOtherFlag(t *testing.T) {
+	path := controllerConfig(t)
+
+	for _, extra := range [][]string{
+		{"--control-plane-homes"}, {"--homes-client"}, {"--without-homes"}, {"--pool"}, {"--builder"},
+		{"--payload-bucket", "b"}, {"--builder-subnet", "subnet-1"}, {"--builder-security-group", "sg-1"},
+		{"--role-arn", "arn:aws:iam::123456789012:role/r"}, {"--kms-key-arn", sealingKeyA},
+		{"--deployment", testDeployID}, {"--account-wide"}, {"--account", "123456789012"}, {"--build-role"},
+		{"--controller-sweep"},
+	} {
+		args := append([]string{"iam", "--config", path, "--control-plane-sealing"}, extra...)
+		if err := Init(t.Context(), processEnv(), args); err == nil || !strings.Contains(err.Error(),
+			"takes no other flag") {
+			t.Errorf("--control-plane-sealing beside %s = %v, want a refusal", extra[0], err)
+		}
 	}
 }

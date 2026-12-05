@@ -354,16 +354,17 @@ variable "backup_kms_key_arn" {
 }
 
 variable "sealing_kms_key_arns" {
-  description = "The ARNs of the AWS KMS keys the control plane's sealing keys are held in (`billet sealing key init --kms`), granted kms:GenerateDataKey, kms:Encrypt and kms:Decrypt on the role the controller runs with, and nothing else. Empty grants nothing. List the keys `billet init iam --control-plane-sealing` names; the list's length must be known at plan, since the grant's count is."
+  description = "The ARNs of the AWS KMS keys the control plane's sealing keys are held in (`billet sealing key init --kms`), granted kms:GenerateDataKey, kms:Encrypt and kms:Decrypt on the role the controller runs with, and nothing else. In this root that is the fleet's node role, so any host carrying it could open every value sealed under the keys: attach the fleet's instance profile to the controller alone. Empty grants nothing. List the keys `billet init iam --control-plane-sealing` names; the list's length must be known at plan, since the grant's count is."
   type        = list(string)
   default     = []
+  nullable    = false
 
   # THE RULE BILLET NAMES A KEY BY (config.ValidKMSKeyARN): a literal ARN of at most 2048
   # bytes, a region of AWS's shape outside the ISO partitions and the European Sovereign
   # Cloud, and the partition that region's endpoint is in.
   validation {
     condition = alltrue([for arn in var.sealing_kms_key_arns :
-      length(arn) <= 2048 &&
+      try(length(arn) <= 2048, false) &&
       can(regex("^arn:(aws|aws-cn|aws-us-gov):kms:[a-z]{2,}(-[a-z]+)+-[0-9]+:[0-9]{12}:key/[A-Za-z0-9-]+$", arn)) &&
       !strcontains(try(split(":", arn)[3], ""), "-iso") && !startswith(try(split(":", arn)[3], ""), "eusc-") &&
       try(split(":", arn)[1], "") == (startswith(try(split(":", arn)[3], ""), "cn-") ? "aws-cn" :
@@ -372,9 +373,10 @@ variable "sealing_kms_key_arns" {
   }
 
   validation {
-    condition = (length(distinct(var.sealing_kms_key_arns)) == length(var.sealing_kms_key_arns) &&
+    condition = (length(var.sealing_kms_key_arns) <= 16 &&
+      length(distinct(var.sealing_kms_key_arns)) == length(var.sealing_kms_key_arns) &&
     length(distinct([for arn in var.sealing_kms_key_arns : try(split(":", arn)[1], "")])) <= 1)
-    error_message = "sealing_kms_key_arns names each key once, and all of them in one partition, which one role is in."
+    error_message = "sealing_kms_key_arns names at most 16 keys (the role's inline policies share IAM's 10,240 characters), each once, and all of them in one partition, which one role is in."
   }
 }
 

@@ -576,3 +576,46 @@ run "postgres_sealing_keys_beside_a_supplied_profile_are_refused" {
 
   expect_failures = [var.sealing_kms_key_arns]
 }
+
+# A KEY IN ANOTHER PARTITION IS GRANTED AS GIVEN, in its own region's partition, and one
+# outside its region's partition is refused (#1060).
+run "postgres_a_sealing_key_in_aws_cn_is_granted" {
+  command = plan
+
+  module {
+    source = "./modules/control-plane-postgres"
+  }
+
+  variables {
+    name                 = "billet-test"
+    vpc_id               = "vpc-0f0f0f0f0f0f0f0f0"
+    subnet_id            = "subnet-0e0e0e0e0e0e0e0e0"
+    vpc_cidr             = "10.0.0.0/16"
+    subnet_in_vpc_ok     = true
+    sealing_kms_key_arns = ["arn:aws-cn:kms:cn-north-1:123456789012:key/11111111-2222-3333-4444-555555555555"]
+  }
+
+  assert {
+    condition     = jsondecode(aws_iam_role_policy.sealing[0].policy).Statement[0].Resource == ["arn:aws-cn:kms:cn-north-1:123456789012:key/11111111-2222-3333-4444-555555555555"]
+    error_message = "a key in aws-cn must be granted as given"
+  }
+}
+
+run "postgres_a_sealing_key_outside_its_regions_partition_is_refused" {
+  command = plan
+
+  module {
+    source = "./modules/control-plane-postgres"
+  }
+
+  variables {
+    name                 = "billet-test"
+    vpc_id               = "vpc-0f0f0f0f0f0f0f0f0"
+    subnet_id            = "subnet-0e0e0e0e0e0e0e0e0"
+    vpc_cidr             = "10.0.0.0/16"
+    subnet_in_vpc_ok     = true
+    sealing_kms_key_arns = ["arn:aws:kms:cn-north-1:123456789012:key/11111111-2222-3333-4444-555555555555"]
+  }
+
+  expect_failures = [var.sealing_kms_key_arns]
+}

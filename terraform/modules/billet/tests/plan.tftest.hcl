@@ -748,3 +748,17 @@ run "root_refuses_a_sealing_key_in_an_iso_region" {
 
   expect_failures = [var.sealing_kms_key_arns]
 }
+
+run "root_refuses_sealing_keys_in_two_partitions" {
+  command = plan
+
+  variables {
+    name = "billet-test"
+    sealing_kms_key_arns = [
+      "arn:aws:kms:us-east-1:123456789012:key/11111111-2222-3333-4444-555555555555",
+      "arn:aws-cn:kms:cn-north-1:123456789012:key/11111111-2222-3333-4444-555555555555",
+    ]
+  }
+
+  expect_failures = [var.sealing_kms_key_arns]
+}

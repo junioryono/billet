@@ -1980,12 +1980,40 @@ func TestCheckSaysWhatItDidNotAskAndWhatItCouldNotRead(t *testing.T) {
 		'arn:aws:kms:us-west-2:000000000000:key/1234abcd', '', 'retired', 'test', '2026-12-01T00:00:00Z',
 		'2026-12-01T00:00:00Z')`)
 
+	// A KEY IN KMS RETIRED AND WRAPPING NOTHING is not one values wait on: unasked, it keeps
+	// the summary of the keys they do wait on from nothing.
+	const idle = "key cccccccccccccccccccccccccccccccc (retired), held in AWS KMS as " +
+		"arn:aws:kms:us-west-2:000000000000:key/1234abcd"
+
+	waitedOn := "this host holds every one of the 1 sealing keys values wait on, of the ledger's 2"
+
 	said := checkSays(t, cfg, true)
-	if !strings.Contains(said, "key cccccccccccccccccccccccccccccccc (retired), held in AWS KMS as "+
-		"arn:aws:kms:us-west-2:000000000000:key/1234abcd, not asked: network probes are skipped") ||
-		strings.Contains(said, "holds every one") || strings.Contains(said, "could not be asked") {
+	if !strings.Contains(said, idle+", not asked: network probes are skipped") || !strings.Contains(said, waitedOn) ||
+		strings.Contains(said, "could not be asked") {
 		t.Errorf("check with network probes skipped said:\n%s", said)
 	}
+
+	// ASKED, IT IS STILL NOT ASKED: nothing waits on it, and its retirement said it may be
+	// destroyed. Nothing here can reach KMS, so an ask would be could-not-tell.
+	said = checkSays(t, cfg, false)
+	if !strings.Contains(said, idle+", wraps nothing and is not asked: no value waits on it") ||
+		!strings.Contains(said, waitedOn) || strings.Contains(said, "could not be asked") ||
+		!strings.Contains(said, "holds key "+keyID+" (current), fingerprint ") ||
+		!strings.Contains(said, "; values wait on it") {
+		t.Errorf("check of a retired key in KMS that wraps nothing said:\n%s", said)
+	}
+
+	// A DATA KEY PUT BACK UNDER IT makes it one values wait on: it is asked, and the summary
+	// is withheld until it answers.
+	stageKeys(t, cfg, `INSERT INTO sealing_data_keys (id, domain, owner, key_id, wrapped, created_at) VALUES
+		('eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee', 'workspace-secrets', 'repository:8', 'cccccccccccccccccccccccccccccccc',
+		'x', '2026-12-01T00:00:00Z')`)
+
+	if said := checkSays(t, cfg, true); strings.Contains(said, "holds every one") {
+		t.Errorf("check with a waited-on key in KMS unasked claimed every key:\n%s", said)
+	}
+
+	stageKeys(t, cfg, `DELETE FROM sealing_data_keys WHERE id = 'eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee'`)
 
 	if err := os.Chmod(filepath.Join(sealing.Dir(f.stateDir), sealing.FileName(keyID)), 0o640); err != nil {
 		t.Fatalf("chmod: %v", err)
