@@ -629,10 +629,21 @@ func TestARunOfOlderSettingsChangesNothingOfTheNewer(t *testing.T) {
 			}
 		}
 
-		set, err := f.a.SetKeepAlive(t.Context(), KeepAliveSet{ApplicationID: f.app.ID, ContextID: c.ID,
+		// ANOTHER INTERVAL ALONE KEEPS THE SETTINGS: it says nothing of what a probe answers.
+		every, err := f.a.SetKeepAlive(t.Context(), KeepAliveSet{ApplicationID: f.app.ID, ContextID: c.ID,
 			Every: 7 * time.Hour, Probe: k.Probe, NextAt: f.clock.Now().Add(time.Hour), By: "application"})
+		if !tc.clear && (err != nil || every.Settings != k.Settings) {
+			t.Fatalf("%s: another interval replaced the settings %q with %q (%v)", tc.name, k.Settings,
+				every.Settings, err)
+		}
+
+		probe := k.Probe
+		probe.SignedOut = "form#sign-in"
+
+		set, err := f.a.SetKeepAlive(t.Context(), KeepAliveSet{ApplicationID: f.app.ID, ContextID: c.ID,
+			Every: 7 * time.Hour, Probe: probe, NextAt: f.clock.Now().Add(time.Hour), By: "application"})
 		if err != nil || set.Settings == k.Settings || set.Settings == "" {
-			t.Fatalf("%s: setting another interval kept its settings %q (%v)", tc.name, set.Settings, err)
+			t.Fatalf("%s: another probe kept its settings %q (%v)", tc.name, set.Settings, err)
 		}
 
 		raised, err := f.a.RecordKeepAliveProbe(t.Context(), run.ID, tc.signIn, tc.reason)

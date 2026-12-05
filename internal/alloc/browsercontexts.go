@@ -1174,6 +1174,27 @@ func (a *Allocator) DeclineKeepAliveSave(ctx context.Context, sessionID string) 
 // KeepAliveNoSaveDetail is what a keep-alive session whose probe proved no sign-in says.
 const KeepAliveNoSaveDetail = "not saved: its keep-alive's probe proved no sign-in"
 
+// keepAliveNoSaveDetailTx is what keep-alive session s, which began no save, says it saved:
+// nothing because its probe proved no sign-in, or nothing for why when its probe proved one
+// and its session ended before the save began. Neither is told the application, whose READY
+// version stands either way.
+func (a *Allocator) keepAliveNoSaveDetailTx(ctx context.Context, q state.WriteOps, s *browser.Session,
+	why string,
+) (string, error) {
+	run, err := q.ReadBrowserKeepAliveRun(ctx, s.KeepAliveRun)
+
+	switch {
+	case errors.Is(err, sql.ErrNoRows):
+		return KeepAliveNoSaveDetail, nil
+	case err != nil:
+		return "", fmt.Errorf("alloc: read keep-alive run %s: %w", s.KeepAliveRun, err)
+	case browser.SignIn(run.Answer) == browser.SignInSignedIn:
+		return browser.SaveLostDetail + why, nil
+	}
+
+	return KeepAliveNoSaveDetail, nil
+}
+
 // saveFailedTx tells session s's application that s, which ran, was released without its
 // save (#1028), in the transaction that ended its persisting: the session, its context and
 // the version that failed, never why, which may quote what a node or a store said.
@@ -1300,7 +1321,9 @@ func (a *Allocator) endPersistingTx(ctx context.Context, q state.WriteOps, s *br
 	case lost:
 		s.Detail = browser.SaveLostDetail + why
 	default:
-		s.Detail = KeepAliveNoSaveDetail
+		if s.Detail, err = a.keepAliveNoSaveDetailTx(ctx, q, s, why); err != nil {
+			return err
+		}
 	}
 
 	return nil

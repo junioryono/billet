@@ -20,8 +20,14 @@ import (
 	"github.com/junioryono/billet/internal/wirecert"
 )
 
-// logReadsAtOnce bounds the log reads a node serves beside its loop.
-const logReadsAtOnce = 4
+// logReadsAtOnce bounds the log reads a node serves beside its loop, and probesAtOnce the
+// browser sessions' signed-in probes (#1032), which take slots of their own: one holds its
+// slot for its whole bound on a page that never decides, and should leave a terminal or a
+// log read its own.
+const (
+	logReadsAtOnce = 4
+	probesAtOnce   = 4
+)
 
 // LogReader is a Compute that keeps its jobs' logs.
 type LogReader interface {
@@ -1594,6 +1600,9 @@ func serve(ctx context.Context, c *Client, compute Compute, log *slog.Logger, op
 	reads := newLaunchSet(logReadsAtOnce)
 	defer reads.wait()
 
+	probes := newLaunchSet(probesAtOnce)
+	defer probes.wait()
+
 	defer func() {
 		launches.wait()
 		destroys.wait()
@@ -1808,10 +1817,19 @@ func serve(ctx context.Context, c *Client, compute Compute, log *slog.Logger, op
 		// stop or save on this node should wait out.
 		if cmd.Kind == nodeapi.CommandReadLog || cmd.Kind == nodeapi.CommandHomesProbe ||
 			cmd.Kind == nodeapi.CommandBrowserProbe {
-			if !reads.tryStart(run) {
+			slots := reads
+			if cmd.Kind == nodeapi.CommandBrowserProbe {
+				slots = probes
+			}
+
+			if !slots.tryStart(run) {
 				busy := "this node is reading as many logs as it may; ask again"
-				if cmd.Kind != nodeapi.CommandReadLog {
+
+				switch cmd.Kind {
+				case nodeapi.CommandHomesProbe:
 					busy = "this node is reading as many logs and probes as it may; ask again"
+				case nodeapi.CommandBrowserProbe:
+					busy = "this node is running as many browser probes as it may; ask again"
 				}
 
 				err := reportOutcome(ctx, launchCtx, c, compute, log, &custody, cmd, nodeapi.CommandResult{

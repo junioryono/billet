@@ -201,7 +201,8 @@ func (c *Controller) fire(ctx context.Context, k browser.KeepAlive, set config.K
 		// ROOM OR A QUOTA COMES BACK SOONER THAN AN INTERVAL: the slot is tried again after
 		// the keep-alive's back-off, so a context near the end of its sign-in is not left a
 		// whole interval for a moment's crowding.
-		next = c.now().Add(browser.RetryAfter(k.Attempts, k.Every))
+		retry := browser.RetryAfter(k.Attempts, k.Every)
+		next = c.now().Add(retry + jitter(min(set.Window, retry)/4))
 	case "":
 		// ANY OTHER ANSWER is not run this slot, and tried again after the keep-alive's own
 		// back-off rather than next pass, so a context that cannot start never holds the head
@@ -225,18 +226,18 @@ func (c *Controller) fire(ctx context.Context, k browser.KeepAlive, set config.K
 // skipReason is the reason a slot is skipped for an answer no asking again this slot
 // changes, or empty for one a later pass may find otherwise.
 func skipReason(err error) browser.RunReason {
-	var skip *alloc.KeepAliveSkip
+	if skip, ok := errors.AsType[*alloc.KeepAliveSkip](err); ok && skip != nil {
+		return skip.Reason
+	}
 
 	switch {
-	case errors.As(err, &skip):
-		return skip.Reason
 	case errors.Is(err, alloc.ErrContextLocked), errors.Is(err, alloc.ErrContextNotReady):
 		return browser.RunLocked
 	case errors.Is(err, alloc.ErrNoCapacity), errors.Is(err, ErrNoGolden):
 		return browser.RunNoCapacity
 	}
 
-	if _, ok := errors.AsType[*application.Exceeded](err); ok {
+	if exceeded, ok := errors.AsType[*application.Exceeded](err); ok && exceeded != nil {
 		return browser.RunQuota
 	}
 

@@ -189,7 +189,9 @@ func TestAProbesSelectorsAreQuotedNeverSpliced(t *testing.T) {
 				t.Fatalf("evaluate's params are %T", call.params)
 			}
 
-			expr, _ = params["expression"].(string)
+			if e, ok := params["expression"].(string); ok {
+				expr = e
+			}
 		}
 	}
 
@@ -318,10 +320,16 @@ func TestAnEngineOlderThanTheProbeIsTooOld(t *testing.T) {
 	node, guest := pipe(t)
 
 	go func() {
-		br := bufio.NewReader(guest)
-		_, _ = br.ReadString('\n')
-		_, _ = guest.Write([]byte(`{"ok":false,"error":"request_invalid"}` + "\n"))
-		_ = guest.Close()
+		defer guest.Close()
+
+		// AN ENGINE OLDER THAN THE PROBE reads the request and refuses it as malformed.
+		if _, err := bufio.NewReader(guest).ReadString('\n'); err != nil {
+			return
+		}
+
+		if _, err := guest.Write([]byte(`{"ok":false,"error":"request_invalid"}` + "\n")); err != nil {
+			return
+		}
 	}()
 
 	if _, err := ProbeOn(t.Context(), node, testLaunch, validProbe()); !errors.Is(err, ErrEngineTooOld) {
@@ -375,7 +383,10 @@ func TestAProbeReadsItsPageFromAnIsolatedWorld(t *testing.T) {
 		worlds, evaluations := 0, 0
 
 		for _, call := range c.calls {
-			params, _ := call.params.(map[string]any)
+			params, ok := call.params.(map[string]any)
+			if !ok {
+				params = map[string]any{}
+			}
 
 			switch call.method {
 			case "Page.createIsolatedWorld":

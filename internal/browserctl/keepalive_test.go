@@ -163,7 +163,7 @@ func TestAKeepAliveSavesAProvedSignIn(t *testing.T) {
 		*probe.Browser.Probe != (nodeapi.BrowserProbe{URL: keepAliveProbe.URL, SignedIn: keepAliveProbe.SignedIn,
 			SignedOut: keepAliveProbe.SignedOut, Within: config.DefaultKeepAliveProbeTimeout.Milliseconds()}) ||
 		fence.MinWire != nodeapi.VersionBrowserProbe ||
-		fence.ProbeBy.Sub(h.clock()) < time.Duration(probe.Browser.Probe.Within)*time.Millisecond+probeDispatch ||
+		fence.ProbeBy.Sub(h.clock()) != time.Duration(probe.Browser.Probe.Within)*time.Millisecond+30*time.Second ||
 		launchFence.MinWire != nodeapi.VersionBrowserProbe {
 		t.Fatalf("the probe asked %+v at %+v, its launch at wire %d", probe.Browser, fence, launchFence.MinWire)
 	}
@@ -281,8 +281,11 @@ func TestAKeepAliveProbeThatNeverAnswersEndsUnknown(t *testing.T) {
 
 	h.advance(2 * config.DefaultKeepAliveProbeTimeout)
 
+	// EACH PASS MAY ANSWER THE PROBE'S REFUSAL until the session is released.
 	for range 4 {
-		_ = h.passed(t)
+		if err := h.passed(t); err != nil {
+			t.Logf("a pass past the probe's bound: %v", err)
+		}
 	}
 
 	_, run = h.keepAlive(t)
@@ -359,5 +362,33 @@ func TestTheProbeTimeoutsBoundIsTheEngines(t *testing.T) {
 		t.Errorf("the configuration bounds a probe at %s (default %s), the engine at %s to %s",
 			config.MaxBrowserProbeTimeout, config.DefaultKeepAliveProbeTimeout, guestbrowser.MinProbeWithin,
 			guestbrowser.MaxProbeWithin)
+	}
+}
+
+// A SLOT A QUOTA REFUSED IS TRIED AGAIN AFTER THE BACK-OFF, not a whole interval later, and
+// counts toward it: the application's concurrent sessions taken, its keep-alive's slot is
+// skipped for the quota, its next slot ten minutes on and a jitter's quarter of it at most.
+func TestAKeepAliveSlotAQuotaRefusedIsTriedAgainSoon(t *testing.T) {
+	t.Parallel()
+
+	h := newKeepAliveHarness(t)
+
+	for range 3 {
+		if _, err := h.c.Start(t.Context(), StartRequest{ApplicationID: h.app.ID}); err != nil {
+			t.Fatalf("Start: %v", err)
+		}
+	}
+
+	k, _ := h.keepAlive(t)
+	h.advance(k.NextAt.Sub(h.clock()))
+	h.pass(t)
+
+	after, run := h.keepAlive(t)
+	retry := browser.RetryAfter(0, k.Every)
+
+	if run == nil || run.SessionID != "" || run.Reason != browser.RunQuota || after.Attempts != 1 ||
+		after.NextAt.Before(h.clock().Add(retry)) || after.NextAt.After(h.clock().Add(retry+retry/4)) {
+		t.Errorf("a slot the quota refused ran %+v; the keep-alive is %+v, want its next slot %s on", run, after,
+			retry)
 	}
 }

@@ -11,11 +11,11 @@ import (
 	"github.com/junioryono/billet/internal/nodeapi"
 )
 
-// aProbeBody is a probe of the test session, bounded by within.
-func aProbeBody(within time.Duration) nodeapi.WorkspaceCommand {
+// aProbeBody is a probe of the test session, bounded by thirty seconds.
+func aProbeBody() nodeapi.WorkspaceCommand {
 	return nodeapi.WorkspaceCommand{Compute: aCompute, Browser: &nodeapi.BrowserStart{Session: aSession,
 		Launch: "launch-1", Probe: &nodeapi.BrowserProbe{URL: "https://example.com/account", SignedIn: "#account",
-			SignedOut: "form#login", Within: within.Milliseconds()}}}
+			SignedOut: "form#login", Within: (30 * time.Second).Milliseconds()}}}
 }
 
 // probePlane is a plane with one Firecracker node registered at version, and a clock a
@@ -81,7 +81,7 @@ func TestAProbeGoesOnlyToANodeThatRunsOne(t *testing.T) {
 	t.Parallel()
 
 	older, _, _ := probePlane(t, nodeapi.VersionBrowserProbe-1)
-	answered := sendProbe(t, older, aProbeBody(30*time.Second), WorkspaceDispatch{})
+	answered := sendProbe(t, older, aProbeBody(), WorkspaceDispatch{})
 
 	if cmd, took, err := older.Poll(t.Context(), "n1", "current"); err != nil || took {
 		t.Fatalf("a process below the probe's wire was handed %s, %t, %v", cmd.Kind, took, err)
@@ -93,11 +93,11 @@ func TestAProbeGoesOnlyToANodeThatRunsOne(t *testing.T) {
 	}
 
 	current, _, _ := probePlane(t, nodeapi.VersionBrowserProbe)
-	answered = sendProbe(t, current, aProbeBody(30*time.Second), WorkspaceDispatch{})
+	answered = sendProbe(t, current, aProbeBody(), WorkspaceDispatch{})
 
 	cmd, took, err := current.Poll(t.Context(), "n1", "current")
 	if err != nil || !took || cmd.Kind != nodeapi.CommandBrowserProbe || cmd.Workspace.Browser.Probe == nil ||
-		*cmd.Workspace.Browser.Probe != *aProbeBody(30 * time.Second).Browser.Probe {
+		*cmd.Workspace.Browser.Probe != *aProbeBody().Browser.Probe {
 		t.Fatalf("a process at the probe's wire polled %+v, %t, %v, want the probe", cmd, took, err)
 	}
 
@@ -121,14 +121,14 @@ func TestAProbeThatIsNotOneIsRefusedBeforeItIsQueued(t *testing.T) {
 	p := New(slog.New(slog.DiscardHandler), deployment, time.Minute, WithRegistrar(&recordingRegistrar{}))
 
 	with := func(change func(*nodeapi.BrowserStart)) nodeapi.WorkspaceCommand {
-		b := aProbeBody(30 * time.Second)
+		b := aProbeBody()
 		change(b.Browser)
 
 		return b
 	}
 
 	launchWithProbe := aBrowserStart()
-	launchWithProbe.Browser.Probe = aProbeBody(30 * time.Second).Browser.Probe
+	launchWithProbe.Browser.Probe = aProbeBody().Browser.Probe
 
 	for name, c := range map[string]struct {
 		kind nodeapi.CommandKind
@@ -162,7 +162,7 @@ func TestAProbeIsGivenNoMoreThanTheTimeLeftWhenItIsTaken(t *testing.T) {
 
 	// QUEUED WITH 40 SECONDS TO ITS PLANE'S BOUND, THEN TAKEN 25 SECONDS LATER: its 30-second
 	// probe is cut to the 15 seconds left.
-	answered := sendProbe(t, p, aProbeBody(30*time.Second), WorkspaceDispatch{ProbeBy: clock().Add(40 * time.Second)})
+	answered := sendProbe(t, p, aProbeBody(), WorkspaceDispatch{ProbeBy: clock().Add(40 * time.Second)})
 	advance(25 * time.Second)
 
 	cmd, took, err := p.Poll(t.Context(), "n1", "current")
@@ -177,7 +177,7 @@ func TestAProbeIsGivenNoMoreThanTheTimeLeftWhenItIsTaken(t *testing.T) {
 	<-answered
 
 	// A BOUND WITH ROOM TO SPARE LEAVES THE PROBE'S OWN.
-	answered = sendProbe(t, p, aProbeBody(30*time.Second), WorkspaceDispatch{ProbeBy: clock().Add(time.Hour)})
+	answered = sendProbe(t, p, aProbeBody(), WorkspaceDispatch{ProbeBy: clock().Add(time.Hour)})
 
 	cmd, took, err = p.Poll(t.Context(), "n1", "current")
 	if err != nil || !took || cmd.Workspace.Browser.Probe.Within != (30*time.Second).Milliseconds() {
@@ -192,7 +192,7 @@ func TestAProbeIsGivenNoMoreThanTheTimeLeftWhenItIsTaken(t *testing.T) {
 	<-answered
 
 	// TAKEN WITH LESS THAN A SECOND LEFT: never handed over.
-	answered = sendProbe(t, p, aProbeBody(30*time.Second), WorkspaceDispatch{ProbeBy: clock().Add(10 * time.Second)})
+	answered = sendProbe(t, p, aProbeBody(), WorkspaceDispatch{ProbeBy: clock().Add(10 * time.Second)})
 	advance(9*time.Second + 500*time.Millisecond)
 
 	if cmd, took, err := p.Poll(t.Context(), "n1", "current"); err != nil || took {

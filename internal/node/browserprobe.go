@@ -32,12 +32,6 @@ func (r *Runner) browserProbe(ctx context.Context, cmd nodeapi.WorkspaceCommand,
 
 	w := cmd.Browser.Probe
 
-	// A PROBE WHOSE BOUND PASSED WHILE IT WAITED behind the node's other commands is not
-	// run: its plane has moved on, and it would hold the loop for nothing.
-	if w.Within < 0 {
-		return errors.New("the probe's bound passed while it waited to run")
-	}
-
 	p := guestbrowser.Probe{URL: w.URL, SignedIn: w.SignedIn, SignedOut: w.SignedOut,
 		Within: time.Duration(w.Within) * time.Millisecond}
 

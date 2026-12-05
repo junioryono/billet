@@ -81,9 +81,13 @@ func TestAProbeThatIsNotOneReachesNoEngine(t *testing.T) {
 		t.Fatalf("the launch failed: %s", res.Error)
 	}
 
-	spent := r.WorkspaceCommand(t.Context(), nodeapi.CommandBrowserProbe, probeOf(launch, -1), false)
-	if spent.OK || !strings.Contains(spent.Error, "bound passed") {
-		t.Errorf("a spent probe answered %+v (%s), want refused", spent.Workspace.Probed, spent.Error)
+	// A BOUND UNDER THE ENGINE'S LEAST, a spent one included, is refused before any page opens.
+	for _, within := range []int64{-1, 9_999} {
+		short := r.WorkspaceCommand(t.Context(), nodeapi.CommandBrowserProbe, probeOf(launch, within), false)
+		if short.OK || !strings.Contains(short.Error, "it is bounded by 10s") {
+			t.Errorf("a probe bounded by %d ms answered %+v (%s), want refused", within, short.Workspace.Probed,
+				short.Error)
+		}
 	}
 
 	invalid := probeOf(launch, 30_000)
