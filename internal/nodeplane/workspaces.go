@@ -271,9 +271,10 @@ func (p *Plane) WorkspaceCommand(
 		pend.needsForks = true
 	}
 
-	// A WORKSPACE'S START ONLY TO A PROCESS THAT SAID IT REFUSES ITS OWN ADDRESS, where the
-	// deployment requires it (#1437): placement read the process registered then.
-	pend.needsOwnAddress = p.requireOwnAddress && nodeapi.LaunchesWorkspace(kind)
+	// A WORKSPACE'S START, A BROWSER SESSION'S AND A GOLDEN BUILD'S ONLY TO A PROCESS THAT SAID
+	// IT REFUSES ITS OWN ADDRESS, where the deployment requires it (#1437, #1511): placement
+	// read the process registered then.
+	pend.needsOwnAddress = p.requireOwnAddress && startsDrivenGuest(kind)
 
 	// A BROWSER SESSION'S START ONLY AT A SITE server.browsers.sites NAMES, as placement chose.
 	pend.needsBrowserSite = kind == nodeapi.CommandBrowserLaunch
@@ -603,9 +604,14 @@ func (h *handler) openWorkspaceComputes(w http.ResponseWriter, r *http.Request) 
 	writeJSON(w, http.StatusOK, out)
 }
 
-// negotiatedWorkspaces is the workspace capability a registration may carry at the
-// version it negotiated: none below VersionWorkspaces, so a pairing that negotiated
-// lower is placed no workspace, whatever it sent.
+// startsDrivenGuest says whether kind starts a guest a person or a repository drives: a
+// workspace's VMM, a browser session's or a golden build's, which require_own_address holds
+// to a host that refuses its own address (#1511).
+func startsDrivenGuest(kind nodeapi.CommandKind) bool {
+	return nodeapi.LaunchesWorkspace(kind) || kind == nodeapi.CommandBrowserLaunch ||
+		kind == nodeapi.CommandGoldenBuild
+}
+
 // ownAddressSaid is what req says of its node's own address, as negotiated: A REGISTRATION NAMING
 // NO PROCESS NEVER SAYS YES (#1437). It keeps the name's process, and can vouch for nothing that
 // process enforces, so its yes is recorded as could-not-tell, for placement and delivery alike.
@@ -617,6 +623,9 @@ func ownAddressSaid(req nodeapi.RegisterRequest, negotiated nodeapi.WorkspaceCap
 	return negotiated.OwnAddress
 }
 
+// negotiatedWorkspaces is the workspace capability a registration may carry at the
+// version it negotiated: none below VersionWorkspaces, so a pairing that negotiated
+// lower is placed no workspace, whatever it sent.
 func negotiatedWorkspaces(capability *nodeapi.WorkspaceCapability, negotiated int) nodeapi.WorkspaceCapability {
 	if capability == nil || negotiated < nodeapi.VersionWorkspaces {
 		return nodeapi.WorkspaceCapability{}

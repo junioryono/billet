@@ -38,10 +38,10 @@ type WorkspaceNetwork struct {
 	// list, at most MaxEgressDeny, never a request's or a golden's to change. A node behind
 	// NAT lists its own public address and its router's here.
 	Deny []string `yaml:"-"`
-	// RequireOwnAddress is egress.require_own_address (#1437): a workspace is placed only on
-	// a node whose registration says it learned its own public address and refuses it
-	// (node.egress.own_address). A node that says no or could not tell, or is too old to say,
-	// is placed none.
+	// RequireOwnAddress is egress.require_own_address (#1437): a workspace, a browser session
+	// and a golden build (#1511) are placed only on a node whose registration says it learned
+	// its own public address and refuses it (node.egress.own_address). A node that says no or
+	// could not tell, or is too old to say, is placed none.
 	RequireOwnAddress bool `yaml:"-"`
 }
 

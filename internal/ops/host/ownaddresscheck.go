@@ -22,7 +22,7 @@ type ownAddressSource interface {
 
 // reportOwnAddress says what a node with node.egress.own_address refuses to every workspace
 // (#1437): how many own addresses it holds and when the newest was learned, that more than one
-// is held, or that none is and a full workspace does not start; and, unless the network is
+// is held, or that none is and no workspace or browser session starts; and, unless the network is
 // skipped, whether its probe answers now and whether that answer is held. NEVER THE ADDRESS,
 // which on a node at home is its owner's, unless show asks for it on this terminal. Advisory:
 // what the node itself learns at its sweeps is what it refuses.
@@ -45,9 +45,9 @@ func reportOwnAddressFrom(ctx context.Context, env cli.Env, own ownAddressSource
 		printFinding(env, label, []string{fmt.Sprintf("COULD NOT TELL what this node's record holds of its own "+
 			"address: %v; the running node refuses what it learns, and the record is not written over", err)})
 	case len(recorded) == 0:
-		printFinding(env, label, []string{"NONE RECORDED: a node that has learned none starts no workspace whose " +
-			"egress is full until its probe answers one public IPv4 address (the running node may hold one not " +
-			"yet written)"})
+		printFinding(env, label, []string{"NONE RECORDED: a node that has learned none starts no workspace, at " +
+			"any level, and no browser session until its probe answers one public IPv4 address (the running node " +
+			"may hold one not yet written)"})
 	default:
 		line := fmt.Sprintf("%d in the node's record, the newest recorded at %s", len(recorded),
 			recorded[0].LastSeen.UTC().Format(time.RFC3339))
