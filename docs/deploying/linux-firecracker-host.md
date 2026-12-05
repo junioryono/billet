@@ -1,14 +1,30 @@
 # A Linux Firecracker host
 
-One job, one microVM, on bare metal. Every guest boots its own kernel under the jailer (chrooted, dropped to its own unprivileged uid, in a cgroup, under seccomp), from a copy-on-write clone of a golden image that lives in a Ceph pool on the host's own disks, and is destroyed with the job. A guest boots, takes its registration and runs a container in about ten seconds.
+One job, one microVM, on a host with `/dev/kvm`: bare metal, or a virtual machine given nested virtualisation, such as an EC2 type launched with it. Every guest boots its own kernel under the jailer (chrooted, dropped to its own unprivileged uid, in a cgroup, under seccomp), from a copy-on-write clone of a golden image that lives in a Ceph pool on the host's own disks, and is destroyed with the job. A guest boots, takes its registration and runs a container in about ten seconds.
 
 ## What the host needs
 
-- Linux with `/dev/kvm`, on hardware you control. The [reference host](../reference/reference-hardware.md) is what every number in these docs is measured against.
+- Linux with `/dev/kvm`: hardware you control, an EC2 `.metal` instance, or an EC2 nested-virtualisation type (C, M or R 7i or 8i and their variants, Intel only) launched with `--cpu-options NestedVirtualization=enabled`, without which it has no `/dev/kvm`. [Bare metal or a nested type](#bare-metal-or-a-nested-type) below says how to choose. The [reference host](../reference/reference-hardware.md) is what every other number in these docs is measured against.
 - Firecracker and the jailer, installed as a versioned binary behind a stable symlink.
 - A Ceph cluster the node can map RBD images from, with two pools (images and caches) and clone v2 enabled: `ceph osd set-require-min-compat-client mimic`. `billet check` refuses a cluster still cloning the old way, because a cache generation any running job holds would be undeletable there ([ADR-003](../reference/decisions/adr-003-ceph-rbd.md)).
 - Two bridges: one for trusted guests, and a separate `untrusted_bridge` for fork pull requests that cannot reach the host, private networks, link-local addresses or the Ceph cluster. A microVM isolates the kernel, not the network.
 - A guest kernel and a pulled guest image ([Guest images](../operating/guest-images.md)).
+
+## Bare metal or a nested type
+
+A nested-virtualisation EC2 type runs Firecracker as a metal host does: the jailer, the restore, the uniqueness barrier and every guest port behave the same. Launch it with `--cpu-options NestedVirtualization=enabled`, or it has no `/dev/kvm`.
+
+- **The node reads its type from its own firmware tables.** For a type a dated probe measured, it holds back what that type's host was measured to hold for itself (its single-OSD Ceph, the node, the kernel's own). `billet init` writes the same numbers into the node's config.
+- **An unprobed nested type is not refused:** `billet check` warns that its overhead is not known.
+
+Measured on 2026-12-05 on one CPU, nested against metal ([the record](../reference/records/bare-metal-hosts.md), and [ADR-030](../reference/decisions/adr-030-rented-bare-metal-pool.md#choosing-metal-or-a-probed-nested-type) for the choice):
+- **A CI job:** a Docker build and a Go test run in a 2 vCPU guest took about 14% longer on a nested `m8id.4xlarge` than on an `m8id.metal-48xl`, and a fifth to a third longer on a nested `xlarge`, where the host's own Ceph shares its 4 vCPU.
+- **A browser session:** it reached a usable CDP endpoint in 7.1 to 7.4 s on a quiet nested `m8id.4xlarge`.
+- **The smallest size** is an `xlarge`: it offers 3 vCPU and 10 GiB once its host's share is held back, one 2 vCPU, 8 GiB job.
+
+Choose a nested type for a small host, or one rented and released with demand; choose `.metal` for many steady jobs, the fastest job, or arm64.
+
+**Give a nested host fast disks** for its OSD and the image staging. Its `d` variant's instance store is best. At gp3's default 125 MB/s the guest image's first pull ran past an hour.
 
 ## Use the Ansible role
 

@@ -13,7 +13,7 @@ import (
 // nested type no probe measured, or one whose reading could not tell. A node that is not
 // a Firecracker node, or a host that is not EC2's, says nothing. A warning never stops
 // the node: an operator may run Firecracker on any type with /dev/kvm.
-func NodeHostTypeLine(cfg *config.Config) (line string, warning bool) {
+func NodeHostTypeLine(cfg *config.Config) (string, bool) {
 	if cfg.Node == nil || cfg.Node.Provider != config.ProviderFirecracker {
 		return "", false
 	}
@@ -31,7 +31,7 @@ func NodeHostTypeLine(cfg *config.Config) (line string, warning bool) {
 		return fmt.Sprintf("%s, nested virtualisation, probed %s: holds back %d vCPU and %s for itself (%s)",
 			h.Name, h.Probed, h.ReserveVCPU, h.ReserveMemory, config.HostTypesRecord), false
 	}
-	line = fmt.Sprintf("%s is a nested-virtualisation EC2 type no dated probe measured: Firecracker may run "+
+	line := fmt.Sprintf("%s is a nested-virtualisation EC2 type no dated probe measured: Firecracker may run "+
 		"here, and what the host holds for itself is not known, so nothing is held back (%s)",
 		answer.Type, config.HostTypesRecord)
 	if near, ok := probedSibling(answer.Type); ok {

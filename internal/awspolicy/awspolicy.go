@@ -659,17 +659,15 @@ func (in Inputs) Build() (Policy, error) {
 		// THE INSTANCE HALF. AttachVolume and DetachVolume authorize the volume and the
 		// instance each, and the cache's attach statement scopes the volume by billet's
 		// owner tag, which a pool host does not carry: it is launched with the pool's.
+		// OR A NODE'S OWN INSTANCE THAT IS NO POOL HOST (#1030): a configured Firecracker
+		// node on EC2, metal or nested, which its operator tags with the node-owner tag,
+		// in a statement of its own, because two keys in one condition must both hold.
 		p.Statement = append(p.Statement, Statement{
 			Sid: "BilletCacheSelfAttach", Effect: "Allow",
 			Action:    ebss3.SelfAttachIAMActions(),
 			Resource:  []string{"arn:" + partition + ":ec2:*:*:instance/*"},
 			Condition: ownerTagCondition("aws:ResourceTag/"+ec2.PoolOwnerTagKey, in.Owner),
-		})
-
-		// OR A NODE'S OWN INSTANCE THAT IS NO POOL HOST (#1030): a configured Firecracker
-		// node on EC2, metal or nested, which its operator tags with the node-owner tag.
-		// A statement of its own, because two keys in one condition must both hold.
-		p.Statement = append(p.Statement, Statement{
+		}, Statement{
 			Sid: "BilletCacheSelfAttachNode", Effect: "Allow",
 			Action:    ebss3.SelfAttachIAMActions(),
 			Resource:  []string{"arn:" + partition + ":ec2:*:*:instance/*"},

@@ -1,6 +1,6 @@
 # A Firecracker host, converged with Ansible
 
-One bare-metal machine running billet with real kernel isolation: every job gets its own microVM, and the cache is an RBD image in a Ceph cluster on that machine's NVMe.
+One machine with `/dev/kvm` (bare metal, or an EC2 nested-virtualisation type) running billet with real kernel isolation: every job gets its own microVM, and the cache is an RBD image in a Ceph cluster on that machine's NVMe.
 
 **Read the prerequisites before anything else.** They are most of the work, billet cannot do them for you, and none of them is a default you can accept.
 
@@ -8,7 +8,7 @@ One bare-metal machine running billet with real kernel isolation: every job gets
 
 | | |
 |---|---|
-| **`/dev/kvm`** | Bare metal, or a machine with nested virtualisation. Firecracker is a VMM; there is no software fallback. |
+| **`/dev/kvm`** | Bare metal, or a machine with nested virtualisation: on EC2 an Intel type launched with `--cpu-options NestedVirtualization=enabled`, without which it has none. The types billet has probed, and what each one's host holds for itself, are in `docs/reference/records/bare-metal-hosts.md`; on one of them `billet init` and the node hold that share back, and `billet check` warns on a nested type no probe measured. Give such a host fast disks for the OSD and the image staging: gp3 at its default 125 MB/s made the guest image's first pull take over an hour (2026-12-05). Firecracker is a VMM; there is no software fallback. |
 | **A guest kernel** | An uncompressed kernel *you* build and place at `node.firecracker.kernel_image`. Neither this role nor `billet images pull` creates it. `docs/reference/reference-hardware.md` records how the measured host builds one. |
 | **A Ceph cluster** | Two pools, and a non-`admin` identity for billet. The role can bootstrap a single-host cluster, but only when you name every disk it may consume — that path is destructive by definition and is never inferred. |
 | **Two bridges** | `billet0` for trusted guests, `billet1` for untrusted. The role creates both from `billet_networks`, whose defaults already match what `billet init` generates. |

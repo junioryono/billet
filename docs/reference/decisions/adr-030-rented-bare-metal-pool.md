@@ -137,4 +137,14 @@ Growth for demand was one host at a time while any placed host had not joined, b
 
 ### Choosing .metal or a probed nested type
 
-⟨overhead for a CI job, start time, smallest size, measured⟩
+Measured on one CPU, the Xeon 6975P-C, on 2026-12-05 ([the record](../records/bare-metal-hosts.md)):
+
+- **A CI job costs about 14% more time nested, on a host with room.** A Docker build and a Go test run in a 2 vCPU guest took 66 to 68 s on an `m8id.metal-48xl` and 76 to 77 s on a nested `m8id.4xlarge`. The tests' system time doubled, which is where nesting costs: every exit to the hypervisor crosses two.
+- **On the smallest size the host's own share decides more than nesting does.** An `xlarge` (4 vCPU, 16 GiB) holds 1 vCPU and 6 GiB for its single-OSD Ceph and its node, and offers 3 vCPU and 10 GiB, one 2 vCPU, 8 GiB job. That job took a fifth to a third longer than on metal, its Ceph sharing the host's 4 vCPU. An `xlarge` is the smallest size probed, and the smallest that holds such a job.
+- **A browser session starts as fast nested as the restore allows.** On a quiet `m8id.4xlarge`, 7.1 to 7.4 s from the launch to a usable CDP endpoint, about 3.8 s of it the restore and 3.1 s Chrome's start. ⟨metal⟩
+- **What a host costs per job-slot**, on demand in us-west-2:
+  - an `m8id.xlarge` is $0.26 an hour for one 2 vCPU, 8 GiB slot;
+  - an `m8id.4xlarge` is $1.04 an hour for six;
+  - an `m8id.metal-48xl` is $12.53 an hour for 192 vCPU and 768 GiB, about ninety by memory before its own share, which was not measured.
+- **Choose a nested type** for a small or elastic pool: it comes in sizes down to one job and bills by the second, and it costs a job about a seventh more time.
+- **Choose `.metal`** where jobs are many and steady enough to fill one, where a job's time matters more than a host's size, or for arm64, which has no nested virtualisation on EC2.

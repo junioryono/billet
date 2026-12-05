@@ -47,14 +47,14 @@ func speaks(t *testing.T, report *Report) {
 }
 
 // joinsAtItsLeadTime fails the test when an order's host did not join exactly its lead
-// time after it was ordered: a join the harness held back would be measured as the
-// pool's.
-func joinsAtItsLeadTime(t *testing.T, pr *PoolReport, lead time.Duration) {
+// time, poolLead, after it was ordered: a join the harness held back would be measured
+// as the pool's.
+func joinsAtItsLeadTime(t *testing.T, pr *PoolReport) {
 	t.Helper()
 	for i := range pr.Ordered {
 		o := &pr.Ordered[i]
-		if got := o.Joined.Sub(o.Ordered); got < lead || got > lead+time.Millisecond {
-			t.Errorf("order %s joined %s after it was ordered; want its lead time, %s", o.Order, got, lead)
+		if got := o.Joined.Sub(o.Ordered); got < poolLead || got > poolLead+time.Millisecond {
+			t.Errorf("order %s joined %s after it was ordered; want its lead time, %s", o.Order, got, poolLead)
 		}
 	}
 }
@@ -114,7 +114,7 @@ func TestAPoolGrowsFromItsFloorForABurstAndAsksToShrink(t *testing.T) {
 		t.Fatalf("the pool placed %d orders and joined at most %d x64 hosts at once; a burst of 24 four-vcpu "+
 			"jobs on 16-vcpu hosts wants its maximum, 3, of each", len(pr.Ordered), got)
 	}
-	joinsAtItsLeadTime(t, pr, lead)
+	joinsAtItsLeadTime(t, pr)
 	// ONE HOST AT A TIME, AND NO LATER THAN THAT: each next order is placed at the step
 	// the one before joined at, so nothing of the harness's stands between them.
 	for i := 1; i < len(pr.Ordered); i++ {
@@ -146,7 +146,7 @@ func TestAPoolsFloorIsWhatABurstDoesNotWait(t *testing.T) {
 	for _, floor := range []int{0, 3} {
 		report := Run(t, poolOnlyFleet(floor, 3, 0), trace, Options{DirectAssignment: true})
 		speaks(t, report)
-		joinsAtItsLeadTime(t, report.Pool, lead)
+		joinsAtItsLeadTime(t, report.Pool)
 		p := report.QueueWaitBy(func(*Record) string { return "all" })["all"]
 		p99[floor] = p.P99
 		t.Logf("burst of 24 four-vcpu jobs, pool floor %d of 3 16-vcpu hosts, lead %s: queue wait p50 %s "+
@@ -174,7 +174,7 @@ func TestASizedPoolOrdersABurstAtOnce(t *testing.T) {
 		fleet.Pool.Sized = sized
 		report := Run(t, fleet, trace, Options{DirectAssignment: true})
 		speaks(t, report)
-		joinsAtItsLeadTime(t, report.Pool, lead)
+		joinsAtItsLeadTime(t, report.Pool)
 		pr := report.Pool
 		p := report.QueueWaitBy(func(*Record) string { return "all" })["all"]
 		p99[sized] = p.P99
@@ -234,7 +234,7 @@ func TestAPoolCarriesAWideShapeMixFromItsFloor(t *testing.T) {
 	if got := pr.MostJoined[config.ArchX64]; got != 4 {
 		t.Errorf("the pool joined at most %d hosts at once; the mix offers the load of its maximum, 4", got)
 	}
-	joinsAtItsLeadTime(t, pr, lead)
+	joinsAtItsLeadTime(t, pr)
 	if len(pr.ReleasesAsked) != 3 {
 		t.Errorf("the pool asked to release %v once quiet; want the three beyond its floor of one, and no "+
 			"more", pr.ReleasesAsked)

@@ -1,5 +1,6 @@
 ---
-# One bare-metal machine. The group is `linux` so the generated block in
+# One machine with /dev/kvm (bare metal, or an EC2 nested-virtualisation type launched
+# with it). The group is `linux` so the generated block in
 # group_vars/linux.yml reaches it.
 #
 # NOTHING billet-specific belongs here — see the note in the Docker example's

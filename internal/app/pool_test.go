@@ -397,3 +397,39 @@ func TestAPoolHostsBootDialsTheEnrollmentListener(t *testing.T) {
 		t.Fatalf("join ran as %q, want it to dial the enrollment listener", args)
 	}
 }
+
+// EVERY CHOICE THE ASSEMBLY BUILDS CARRIES WHAT A HOST OF IT OFFERS, from the measured
+// type's size less its share (#1030), so the pool orders a surge at once; a size billet
+// never measured, phoenixNAP's among them, stays zero, and the pool grows one at a time.
+func TestEveryPoolChoiceCarriesItsMeasuredOffer(t *testing.T) {
+	t.Parallel()
+	pc := &config.PoolConfig{
+		Architectures: map[config.Arch]config.PoolArch{config.ArchX64: {Floor: 1, Max: 4, Order: []config.PoolChoice{
+			{Source: config.PoolSourceAWSMetal, Shape: "m8id.xlarge"},
+			{Source: config.PoolSourceAWSMetal, Shape: "z1d.metal"},
+			{Source: config.PoolSourcePhoenixNAP, Shape: "s2.c2.small", Location: "PHX"},
+		}}},
+		AWSMetal:   &config.PoolAWSMetal{},
+		PhoenixNAP: &config.PoolPhoenixNAP{},
+	}
+	got := poolPolicies(pc)[config.ArchX64]
+	nested, _ := config.KnownHostType("m8id.xlarge")
+	metal, _ := config.KnownHostType("z1d.metal")
+	nestedVCPU, nestedMemory := nested.Offers()
+	metalVCPU, metalMemory := metal.Offers()
+	if got.Floor != 1 || got.Max != 4 || len(got.Choices) != 3 {
+		t.Fatalf("policy = %+v", got)
+	}
+	for i, want := range []struct {
+		vcpu   int
+		memory config.ByteSize
+	}{{nestedVCPU, nestedMemory}, {metalVCPU, metalMemory}, {0, 0}} {
+		if c := got.Choices[i]; c.VCPU != want.vcpu || c.Memory != want.memory {
+			t.Errorf("choice %d (%s) offers %d vCPU and %s, want %d and %s", i, c.Shape, c.VCPU, c.Memory,
+				want.vcpu, want.memory)
+		}
+	}
+	if nestedVCPU != 3 || nestedMemory != 10*config.GiB {
+		t.Errorf("an m8id.xlarge offers %d vCPU and %s, the record says 3 and 10GiB", nestedVCPU, nestedMemory)
+	}
+}

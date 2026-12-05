@@ -244,13 +244,58 @@ ADR-030 puts a metal pool's caches on the site's ebs-s3 store: the Actions, Go a
 - **The reserve: 1 vCPU and 6 GiB.** That is the 4.2 GB, the OSD's growth to its target, and the 0.67 GiB the kernel never reports, rounded up.
 - **What it offers: 3 vCPU and 10 GiB**, one 2 vCPU, 8 GiB guest. init's nominal headroom (2 vCPU, 4 GiB) generated 2 vCPU and 11 GiB, a gigabyte more than a host with its own OSD can give.
 
+**The other three types.**
+- **`m8i.xlarge`:**
+  - prepared in about 30 minutes, its staging and OSD on EBS;
+  - probed at 09:37: a 2 vCPU launch in 0.90 s, a capture in 26.2 s and a restore in 3.63 s;
+  - its host held about 4.0 GB with a CI guest running, the same share as the `m8id.xlarge`'s.
+- **`m8id.4xlarge`:**
+  - probed at 16:26: a 2 vCPU launch in 0.84 s, a capture in 11.7 s and a restore in 3.82 s;
+  - the kernel reported 61.77 GiB of its 64;
+  - with a browser session running its host held about 4.9 GB, the OSD at 2.1 GB of its 4 GiB target, so its reserve is 1 vCPU and 9 GiB (that, the OSD's growth, and the 2.23 GiB the kernel never reports), and it offers 15 vCPU and 55 GiB.
+- **`c8id.4xlarge`** (16 vCPU, 32 GiB):
+  - probed at 09:23: a 2 vCPU launch in 0.71 s, a capture in 11.6 s and a restore in 3.49 s;
+  - it is not in the table, because its 2 GiB per vCPU is below ADR-030's shape and its host's share was not measured before it was released.
+
+**A typical CI job, nested against metal on the same CPU.** One workflow, run three times on each host from the test organization, each run a 2 vCPU, 8 GiB guest on a tier pinned to that host, with the host otherwise idle (nothing billet placed beside it). It holds two steps, timed in the job:
+- **a Docker build:** `prometheus/client_golang` v1.20.5 on `golang:1.25-bookworm`, `--no-cache`, its modules downloaded and the module built;
+- **a Go test run:** `klauspost/compress` v1.18.0's `zstd`, `flate` and `s2` packages with `-short`, after `go clean -cache`, its modules fetched in a step before it.
+
+| Host | Docker build | Go test (user, sys) | The whole job |
+|---|---|---|---|
+| `m8id.metal-48xl` | 19.8, 20.0, 21.2 s | 29.4, 29.5, 29.6 s (40 s, 8.6 s) | 66, 66, 68 s |
+| `m8id.4xlarge`, nested | 22.1, 22.0, 22.3 s | 33.8, 33.5, 33.7 s (43 s, 16.5 s) | 76, 77, 77 s |
+| `m8id.xlarge`, nested, its OSD on the same 4 vCPU | 26.8, 27.1, 27.0 s | 36.0, 35.3, 34.2 s (45 s, 16 s) | 90, 93, 89 s |
+| `m8i.xlarge`, nested, EBS (a configured node with an ebs-s3 site) | 23.4, 23.0 s | 35.8, 35.1 s (44 s, 17 s) | 86, 79 s |
+
+- **At 4xlarge, the nested job took 14% longer than on metal:** the build 9% and the tests 14%. The tests' system time doubled (16.5 s against 8.6 s), which is where nested virtualisation costs: every exit to the hypervisor crosses two.
+- **At xlarge, a job took a fifth to a third longer than on metal**, the host's own Ceph sharing the 4 vCPU the guest's 2 run on.
+  - Both xlarge hosts' OSDs were on EBS.
+  - The `m8i.xlarge`'s volumes had been raised to 1000 MB/s and 16,000 IOPS, and the `m8id.xlarge`'s OSD was a default gp3 volume (125 MB/s, 3,000 IOPS).
+  - Its build took 23 s against 27 s; whether the volume accounts for that was not separated.
+- **The first `m8id.xlarge` run (`47499298103`) was discarded:** its build's `go vet` compiled tests that do not build under Go 1.25, and the default shell's pipe into `tail` hid the failure.
+
+**Browser sessions, nested against metal.** `TestRealFirecrackerRunsABrowserSession`, five sessions one after another from one browser golden of 2 vCPU and 4 GiB, Chrome 158.0.8127.107, each host quiet:
+
+| Host | The golden built | Launch to a usable CDP endpoint | Of it, the restore | Chrome's start |
+|---|---|---|---|---|
+| `m8id.4xlarge`, nested | 22.3 s | 7.06 to 7.43 s | 3.56 to 4.04 s | 3.09 to 3.42 s |
+| `m8id.xlarge`, nested | 77.7 s | 6.54 to 11.96 s (four of five under 9.4 s) | 3.31 to 8.76 s | 2.93 to 5.32 s |
+| `m8id.metal-48xl` | ⟨metal⟩ | ⟨metal⟩ | ⟨metal⟩ | ⟨metal⟩ |
+
+**The pool surged on nested hosts.** A control plane with `server.pool` naming `m8id.xlarge` (floor 0, maximum 3, `idle_after` 5m) and exactly `billet init iam --pool`'s policy as its instance profile was given four 2 vCPU, 8 GiB jobs at once on a tier no host served. Its first report said no live host could place the shape (16:32:47), and it ordered three hosts, its maximum, at 16:32:54, :55 and :56, each placed within a second of its order and launched with nested virtualisation enabled. ⟨join, jobs, release, gone⟩
+
+**A test-only arrangement, and what it cost.** That control plane held no App key: its installation tokens came from a token broker on the shared test host (ADR-025), through two SSH tunnels carried by a Mac. When the Mac slept and its public address changed (09:30 to 16:24), both tunnels died, the control plane could mint no token, and every tier's message session failed until they were reopened. A deployment's broker belongs on a network its control plane reaches directly. The day's AWS spend was about $60, most of it two metal hours and hosts left running through those seven hours.
+
 ## Nested-virtualisation types a probe proved
 
 Each row is a type the pool may order and a node's detection holds back for, by its exact name (`config.hostTypes`, which `TestEveryProbedTypeIsRecorded` holds to this table both ways), with the day its probe proved Firecracker runs there: `/dev/kvm` opened, a guest booted, and a snapshot taken and restored, through billet's own real tests in their sandbox (`TestRealFirecrackerLaunchAndDestroy`, `TestRealFirecrackerDestroyLeavesNothing`, `TestRealFirecrackerRestoresACapturedMicroVM`), and what its host was measured to hold for itself with a guest running. How each was measured is in the sections after it.
 
 | Type | Probed | vCPU, memory | Its host holds | It offers | A 2 vCPU, 1 GiB launch | A 1 GiB guest captured, then restored |
 |---|---|---|---|---|---|---|
+| `m8i.xlarge` | 2026-12-05 | 4, 16 GiB | 1 vCPU, 6 GiB | 3 vCPU, 10 GiB | 0.90 s | 26.2 s, then 3.63 s |
 | `m8id.xlarge` | 2026-12-05 | 4, 16 GiB | 1 vCPU, 6 GiB | 3 vCPU, 10 GiB | 2.25 s | 25.7 s, then 3.40 s |
+| `m8id.4xlarge` | 2026-12-05 | 16, 64 GiB | 1 vCPU, 9 GiB | 15 vCPU, 55 GiB | 0.84 s | 11.7 s, then 3.82 s |
 
 ## Still to measure
 

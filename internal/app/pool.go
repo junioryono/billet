@@ -23,6 +23,26 @@ import (
 	"github.com/junioryono/billet/internal/wirecert"
 )
 
+// poolPolicies is each architecture's floor, maximum and choices, each choice carrying
+// what a host of it offers, measured (config.HostType.Offers), so a surge is ordered at
+// once (#1030); a size billet never measured stays zero, and grows the pool one at a time.
+func poolPolicies(pc *config.PoolConfig) map[config.Arch]pool.Policy {
+	archs := make(map[config.Arch]pool.Policy, len(pc.Architectures))
+	for arch, pa := range pc.Architectures {
+		choices := make([]pool.Choice, 0, len(pa.Order))
+		for _, c := range pa.Order {
+			choice := pool.Choice{Source: c.Source, Shape: c.Shape, Location: c.Location}
+			if host, ok := pc.ChoiceHost(c); ok {
+				choice.VCPU, choice.Memory = host.Offers()
+			}
+			choices = append(choices, choice)
+		}
+		archs[arch] = pool.Policy{Floor: pa.Floor, Max: pa.Max, Choices: choices}
+	}
+
+	return archs
+}
+
 // maxBootPayload is EC2's user-data limit, which bounds every source's boot.
 const maxBootPayload = 16384
 
@@ -47,22 +67,8 @@ func NewPool(cfg *config.Config, ledger *alloc.Allocator, deployment string, log
 	if _, err := PoolBoot(cfg, string(prelude), "SHA256:"+strings.Repeat("a", 64), "p000000000000", tokenStandIn); err != nil {
 		return nil, 0, err
 	}
-	archs := make(map[config.Arch]pool.Policy, len(pc.Architectures))
-	for arch, pa := range pc.Architectures {
-		choices := make([]pool.Choice, 0, len(pa.Order))
-		for _, c := range pa.Order {
-			choice := pool.Choice{Source: c.Source, Shape: c.Shape, Location: c.Location}
-			// WHAT A HOST OF THIS CHOICE OFFERS, measured, so a surge is ordered at once;
-			// a size billet never measured stays zero, and grows the pool one at a time.
-			if host, ok := pc.ChoiceHost(c); ok {
-				choice.VCPU, choice.Memory = host.Offers()
-			}
-			choices = append(choices, choice)
-		}
-		archs[arch] = pool.Policy{Floor: pa.Floor, Max: pa.Max, Choices: choices}
-	}
 	p, err := pool.New(ledger, pool.Config{
-		Archs:          archs,
+		Archs:          poolPolicies(pc),
 		Sources:        sources,
 		RefusalBackoff: pc.PoolRefusalBackoff(),
 		IdleAfter:      idleAfter(pc),

@@ -259,7 +259,8 @@ func (c *Config) validatePoolSizes() []error {
 				continue
 			}
 			vcpu, memory := size.Offers()
-			for _, t := range c.Tiers {
+			for j := range c.Tiers {
+				t := &c.Tiers[j]
 				if t.Arch != a || t.Node != "" || !t.AcceptsProvider(ProviderFirecracker) {
 					continue
 				}
@@ -274,16 +275,6 @@ func (c *Config) validatePoolSizes() []error {
 	}
 
 	return errs
-}
-
-// ChoiceHost is the measured type a choice orders, and whether billet measured it. Only
-// an AWS host's size is known to billet.
-func (p *PoolConfig) ChoiceHost(choice PoolChoice) (HostType, bool) {
-	if p == nil || choice.Source != PoolSourceAWSMetal {
-		return HostType{}, false
-	}
-
-	return KnownHostType(choice.Shape)
 }
 
 // PoolConfig is server.pool: a pool of rented hosts the control plane orders
@@ -320,6 +311,16 @@ type PoolConfig struct {
 	AWSMetal *PoolAWSMetal `yaml:"aws_metal,omitempty"`
 	// PhoenixNAP is the phoenixNAP Bare Metal Cloud source.
 	PhoenixNAP *PoolPhoenixNAP `yaml:"phoenixnap,omitempty"`
+}
+
+// ChoiceHost is the measured type a choice orders, and whether billet measured it. Only
+// an AWS host's size is known to billet.
+func (p *PoolConfig) ChoiceHost(choice PoolChoice) (HostType, bool) {
+	if p == nil || choice.Source != PoolSourceAWSMetal {
+		return HostType{}, false
+	}
+
+	return KnownHostType(choice.Shape)
 }
 
 // InitArgValues are server.pool.init_args by flag, each flag's value as init will read
