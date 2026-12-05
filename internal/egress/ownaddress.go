@@ -44,12 +44,10 @@ const (
 // answered nothing. Nothing the probe answered is quoted.
 var ErrOwnAddressUnknown = errors.New("egress: the probe did not answer one public IPv4 address")
 
-// ErrOwnAddressUnlearned refuses a full workspace's or a browser session's start on a node that
-// learns its own address and has learned none (#1437): every public address would be reached,
-// its router's among them.
+// ErrOwnAddressUnlearned refuses a workspace's or a browser session's start on a node that
+// learns its own address and has learned none (#1437, #1511): it could not be refused it.
 var ErrOwnAddressUnlearned = errors.New("egress: this node learns its own public address " +
-	"(node.egress.own_address) and has learned none yet, so it starts no workspace whose egress is full " +
-	"and no browser session")
+	"(node.egress.own_address) and has learned none yet, so it starts no workspace and no browser session")
 
 // OwnAddresses is a node's own public IPv4 addresses, as its probe answered them
 // (node.egress.own_address, #1437): every one answered within OwnAddressKeep of the newest,
