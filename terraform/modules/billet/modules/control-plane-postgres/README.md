@@ -29,6 +29,7 @@ That catches the accident. It is not high availability: nothing here decides tha
 | `aws_iam_role_policy.state_secrets` | `create_state_secret_policy` **and** this child owns the role | — |
 | `aws_s3_bucket.backups` and its configuration | `create_backup_bucket` | `backup_bucket` set (granted, not configured) |
 | `aws_iam_role_policy.backups` | a bucket is created **or** adopted, and this child owns the role | — |
+| `aws_iam_role_policy.sealing` | `sealing_kms_key_arns` names a key, and this child owns the role (beside a supplied profile the variable is refused: attach `billet init iam --control-plane-sealing`'s output to its role yourself) | — |
 
 The two `create_*` bools are explicit rather than inferred from whether a string is empty, because `count` cannot depend on a value known only at apply — a policy document naming a secret ARN that does not exist yet could otherwise never plan.
 
