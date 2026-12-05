@@ -502,8 +502,11 @@ func TestRealFirecrackerWorkspacesMountTheirOwnersHomesAndNoOneElses(t *testing.
 		t.Errorf("the owner's second workspace reads %q from the shared home, want from-a", out)
 	}
 
-	if out, status := shells["home-b"].run(t, "cat /var/lib/billet/home/claude/probe"); status == "0" {
-		t.Errorf("another owner's workspace reads the first owner's home: %q", out)
+	// BY THE FILESYSTEM'S OWN ANSWER, so a home B could not read at all is not taken for one
+	// holding nothing of A's.
+	if out, status := shells["home-b"].run(t, "cat /var/lib/billet/home/claude/probe"); status == "0" ||
+		!strings.Contains(out, "No such file or directory") {
+		t.Errorf("another owner's workspace reads the first owner's home, or cannot tell (%s): %q", status, out)
 	}
 
 	// A TOOL'S SIGN-IN IN ONE WORKSPACE IS IN ITS OWNER'S OTHER, THROUGH THE HOME, AND NOT IN
