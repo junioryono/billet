@@ -209,8 +209,9 @@ func (c *Client) poolCeiling(ctx context.Context, df cephDF, i int) (float64, er
 	}
 
 	// THE TOTAL IS THE OSDS THE RULE SPREADS OVER: on the reference cluster the in OSDs'
-	// devices summed to `ceph df`'s total to the byte, and a stray OSD, one under another
-	// root or one in at no weight would put bytes in the total and in no pool's room.
+	// devices summed to `ceph df`'s total to the byte, and an OSD whose bytes are counted
+	// apart from its device's (a dedicated DB device's) would not. An OSD under a second
+	// root is in both and is osdsShareByBytes' to refuse.
 	if total := float64(*df.Stats.TotalBytes); math.Abs(counted-total) > total*weightAgreement {
 		return 0, errors.New("the OSDs that take data do not hold `ceph df`'s total bytes")
 	}
@@ -286,8 +287,12 @@ func (c *Client) osdsShareByBytes(ctx context.Context) (float64, error) {
 		}
 	}
 
-	lowest, highest, counted, in := math.Inf(1), 0.0, 0.0, 0
+	lowest, highest, counted, in, roots := math.Inf(1), 0.0, 0.0, 0, 0
 	for _, osd := range tree.Nodes {
+		if osd.Type == "root" {
+			roots++
+		}
+
 		if osd.Type != "osd" {
 			continue
 		}
@@ -319,6 +324,12 @@ func (c *Client) osdsShareByBytes(ctx context.Context) (float64, error) {
 
 		perByte := *osd.CrushWeight / sizes[osd.ID]
 		lowest, highest, counted, in = min(lowest, perByte), max(highest, perByte), counted+sizes[osd.ID], in+1
+	}
+
+	// ONE ROOT, as measured: an OSD under a second is counted in the total and in no pool's
+	// room, and its device holds its share of the total, so no other check would see it.
+	if roots != 1 {
+		return 0, fmt.Errorf("`ceph osd tree` has %d CRUSH roots, and the ceiling is worked for one", roots)
 	}
 
 	if in == 0 {
@@ -358,7 +369,7 @@ func (c *Client) placementSettled(ctx context.Context) error {
 
 	clean := 0
 	for _, state := range status.PGMap.PGsByState {
-		if state.Name == "active+clean" {
+		if pgSettled(state.Name) {
 			clean += state.Count
 		}
 	}
@@ -369,6 +380,30 @@ func (c *Client) placementSettled(ctx context.Context) error {
 	}
 
 	return nil
+}
+
+// pgSettledStates are the parts of a placement group's state that leave its data where
+// it is: active and clean, and the scrubs and snapshot trims that run while it is.
+var pgSettledStates = map[string]bool{
+	"active": true, "clean": true, "scrubbing": true, "deep": true, "snaptrim": true, "snaptrim_wait": true,
+	"laggy": true,
+}
+
+// pgSettled says a state Ceph names, such as active+clean+scrubbing+deep, is active and
+// clean with nothing in it that moves data: every part is one of pgSettledStates.
+func pgSettled(state string) bool {
+	parts := strings.Split(state, "+")
+	if !slices.Contains(parts, "active") || !slices.Contains(parts, "clean") {
+		return false
+	}
+
+	for _, part := range parts {
+		if !pgSettledStates[part] {
+			return false
+		}
+	}
+
+	return true
 }
 
 // FillTarget is the fill this client's pressure evicts past when no lower ceiling binds.
@@ -455,17 +490,26 @@ func (c *Client) EvictTo(ctx context.Context, goal EvictGoal) (EvictToReport, er
 		return report, errors.New("ceph: `ceph df` gave the cache pool no bytes stored, so a goal of bytes cannot be told")
 	}
 
-	// EVERY STEP'S ANSWER IS KEPT WHOLE, once each: a step's own stop reason comes first in
-	// it and must survive (errors.Is), and its failures are already capped by the step.
-	var failures []error
+	// EVERY STEP'S FAILURES ARE KEPT ONCE EACH, leaf by leaf and capped as a pass's are; a
+	// stop that ends the eviction is returned beside them whole.
+	var failures evictionFailures
 	seen := map[string]bool{}
-	keep := func(err error) {
+	var keep func(err error)
+	keep = func(err error) {
+		if joined, ok := err.(interface{ Unwrap() []error }); ok {
+			for _, leaf := range joined.Unwrap() {
+				keep(leaf)
+			}
+
+			return
+		}
+
 		if err != nil && !seen[err.Error()] {
 			seen[err.Error()] = true
-			failures = append(failures, err)
+			failures.add(err)
 		}
 	}
-	failed := func() error { return errors.Join(failures...) }
+	failed := failures.err
 
 	for range evictToSteps {
 		if goal.Met(reading) {
@@ -486,9 +530,9 @@ func (c *Client) EvictTo(ctx context.Context, goal EvictGoal) (EvictToReport, er
 		// A RELEASE THAT FAILED MAY LEAVE THE LOCK HELD, and every writer waits on it, so no
 		// further step takes it; its stale age recovers it.
 		if errors.Is(err, errCacheLockMayBeHeld) {
-			report.Stopped = "the cache lock may still be held"
+			report.Stopped = "the cache lock may still be held, so the pool was not read after its last step"
 
-			return report, failed()
+			return report, errors.Join(err, failed())
 		}
 
 		// THE TRASHED WRITERS A STEP'S GENERATIONS LEAVE HOLD MOST OF THEIR BYTES, and a

@@ -69,11 +69,11 @@ const (
 // unequalTree and unequalMetadata are an OSD of 250 bytes and one of 750, each weighted
 // for its size, and offTree has the first 1.5% off its size's weight.
 const (
-	unequalTree = `{"nodes":[` +
+	unequalTree = `{"nodes":[{"id":-1,"type":"root"},` +
 		`{"id":0,"type":"osd","crush_weight":0.5,"reweight":1,"status":"up"},` +
 		`{"id":1,"type":"osd","crush_weight":1.5,"reweight":1,"status":"up"}]}`
 	unequalMetadata = `[{"id":0,"bluestore_bdev_size":"250"},{"id":1,"bluestore_bdev_size":"750"}]`
-	offTree         = `{"nodes":[` +
+	offTree         = `{"nodes":[{"id":-1,"type":"root"},` +
 		`{"id":0,"type":"osd","crush_weight":0.5075,"reweight":1,"status":"up"},` +
 		`{"id":1,"type":"osd","crush_weight":1.5,"reweight":1,"status":"up"}]}`
 )
@@ -147,8 +147,21 @@ func TestACeilingItCannotTellIsSaidAndTheTargetStands(t *testing.T) {
 			dump: strings.Replace(syntheticDump, `"type":1`, `"type":3`, 1),
 			want: "does not say pool billet-cache is replicated"},
 		"no OSD in": {df: syntheticDF(300, 300, 1), dump: syntheticDump,
-			tree: `{"nodes":[{"id":2,"type":"osd","crush_weight":0,"reweight":0,"status":"down"}]}`,
+			tree: `{"nodes":[{"id":-1,"type":"root"},{"id":2,"type":"osd","crush_weight":0,"reweight":0,"status":"down"}]}`,
 			want: "lists no OSD in"},
+		// A SECOND ROOT, as a staged migration's: its OSDs are in the total and in no room.
+		"two CRUSH roots": {df: syntheticDF(300, 300, 1), dump: syntheticDump,
+			tree: strings.Replace(syntheticTree, `{"id":-1,"type":"root"},`,
+				`{"id":-1,"type":"root"},{"id":-9,"type":"root"},`, 1),
+			want: "`ceph osd tree` has 2 CRUSH roots"},
+		// MORE BYTES THAN THE TOTAL, past the 1% the sum is held to.
+		"OSDs holding more than the total": {df: syntheticDF(300, 300, 1), dump: syntheticDump,
+			metadata: `[{"id":0,"bluestore_bdev_size":"506"},{"id":1,"bluestore_bdev_size":"506"}]`,
+			want:     "the OSDs that take data do not hold `ceph df`'s total bytes"},
+		"no placement groups": {df: syntheticDF(300, 300, 1), dump: syntheticDump,
+			status: `{"pgmap":{"num_pgs":0,"pgs_by_state":[]}}`, want: "0 of 0 placement groups"},
+		"no count of placement groups": {df: syntheticDF(300, 300, 1), dump: syntheticDump,
+			status: `{"pgmap":{"pgs_by_state":[]}}`, want: "did not say how many placement groups there are"},
 		// STAGED AT NO WEIGHT, OR DRAINING TO NONE: in, its bytes in the total and in no room.
 		"an OSD in at no weight": {df: syntheticDF(300, 300, 1), dump: syntheticDump,
 			tree: strings.Replace(syntheticTree, `"crush_weight":0,"reweight":0,"status":"down"`,
@@ -706,8 +719,48 @@ func TestAnEvictionStopsWhenItsLockMayStillBeHeld(t *testing.T) {
 	}
 
 	report, err := c.EvictTo(t.Context(), EvictGoal{Fill: 0})
-	if !errors.Is(err, errCacheLockMayBeHeld) || report.Stopped != "the cache lock may still be held" ||
+	if !errors.Is(err, errCacheLockMayBeHeld) ||
+		report.Stopped != "the cache lock may still be held, so the pool was not read after its last step" ||
 		report.Evicted != evictToStepLimit {
 		t.Errorf("EvictTo = %+v, %v; want one step, then a stop that says the lock may still be held", report, err)
+	}
+}
+
+// A PLACEMENT GROUP SCRUBBING OR TRIMMING SNAPSHOTS IS SETTLED, and one whose data moves,
+// or whose state is anything else, is not.
+func TestOnlyPlacementGroupsWhoseDataStaysAreSettled(t *testing.T) {
+	t.Parallel()
+
+	for state, want := range map[string]bool{
+		"active+clean": true, "active+clean+scrubbing": true, "active+clean+scrubbing+deep": true,
+		"active+clean+snaptrim": true, "active+clean+snaptrim_wait": true, "active+clean+laggy": true,
+		"active+clean+remapped": false, "active+remapped+backfilling": false, "active+recovering": false,
+		"active+undersized+degraded": false, "active+clean+inconsistent": false, "clean": false, "active": false,
+		"peering": false, "": false,
+	} {
+		if got := pgSettled(state); got != want {
+			t.Errorf("pgSettled(%q) = %t, want %t", state, got, want)
+		}
+	}
+}
+
+// A SUM OF DEVICES WITHIN 1% OF THE TOTAL IS THE TOTAL, as rounding and BlueStore's own
+// reservations leave it.
+func TestDevicesWithinAPercentOfTheTotalGiveACeiling(t *testing.T) {
+	t.Parallel()
+
+	f := newCacheFake()
+	f.dfOut, f.osdDump, f.cephStatus = syntheticDF(300, 300, 1), syntheticDump, syntheticStatus
+	f.osdTree = syntheticTree
+	f.osdMetadata = `[{"id":0,"bluestore_bdev_size":"496"},{"id":1,"bluestore_bdev_size":"496"}]`
+	c := evictingClient(t, f, f.run)
+
+	reading, err := c.PoolFill(t.Context())
+	if err != nil {
+		t.Fatalf("PoolFill: %v", err)
+	}
+
+	if !reading.CeilingRead {
+		t.Errorf("reading %+v, want the ceiling read on devices within 1%% of the total", reading)
 	}
 }
