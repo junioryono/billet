@@ -305,10 +305,13 @@ func TestTheCheckSaysHowFullTheCachePoolIs(t *testing.T) {
 type fixedFill struct {
 	fill, ceiling, target float64
 	ceilingErr, err       error
+	// unread is a ceiling not read with no reason given, as a zero reading's.
+	unread bool
 }
 
 func (f fixedFill) PoolFill(context.Context) (ceph.PoolReading, error) {
-	return ceph.PoolReading{Fill: f.fill, Ceiling: f.ceiling, CeilingUnread: f.ceilingErr}, f.err
+	return ceph.PoolReading{Fill: f.fill, Ceiling: f.ceiling, CeilingRead: f.ceilingErr == nil && !f.unread,
+		CeilingUnread: f.ceilingErr}, f.err
 }
 
 func (f fixedFill) FillTarget() float64 {
@@ -320,7 +323,7 @@ func (f fixedFill) FillTarget() float64 {
 }
 
 func (f fixedFill) Threshold(reading ceph.PoolReading) float64 {
-	if reading.CeilingUnread == nil && reading.Ceiling < f.FillTarget() {
+	if reading.CeilingRead && reading.Ceiling < f.FillTarget() {
 		return reading.Ceiling
 	}
 
@@ -353,6 +356,9 @@ func TestTheCachePoolFillIsSaidAgainstWhereEvictionStarts(t *testing.T) {
 			"ceiling  UNCHECKED: could not tell the fill at which billet-cache reaches Ceph's nearfull " +
 				"(two device classes); the node evicts at its configured 75% alone\n" +
 				"pool     billet-cache is 50% full (eviction under pressure starts at 75%)\n"},
+		{"a ceiling not read", fixedFill{fill: 0.5, unread: true},
+			"ceiling  UNCHECKED: could not tell the fill at which billet-cache reaches Ceph's nearfull (it was not " +
+				"read); the node evicts at its configured 75% alone\n"},
 		{"unreadable", fixedFill{err: errors.New("ceph df refused")}, "pool     UNCHECKED: "},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

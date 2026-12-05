@@ -85,8 +85,8 @@ func TestAnEvictionsGoalIsAPercentageOrASize(t *testing.T) {
 
 	for to, want := range map[string]string{
 		"": "--to is required", "100%": "is not a percentage", "-1%": "is not a percentage",
-		"NaN%": "is not a percentage", "forty%": "is not a percentage", "0": "is neither", "1.5": "is neither",
-		"lots": "is neither",
+		"NaN%": "is not a percentage", "forty%": "is not a percentage", "0B": "is neither", "1.5B": "is neither",
+		"lotsB": "is neither", "40": "has no unit", "1024": "has no unit", "75.5": "has no unit", "1.5": "has no unit",
 	} {
 		if got, err := parseEvictGoal(to); err == nil || !strings.Contains(err.Error(), want) {
 			t.Errorf("--to %q = %+v, %v; want it refused: %q", to, got, err, want)
@@ -220,8 +220,9 @@ func TestADryRunNamesWhatWouldGoAndWhatIsKept(t *testing.T) {
 func TestAnEvictionSaysWhereThePoolIsAndWhyItStopped(t *testing.T) {
 	t.Parallel()
 
-	report := ceph.EvictToReport{Before: ceph.PoolReading{Fill: 0.6, Stored: 3 << 40},
-		After: ceph.PoolReading{Fill: 0.45, Stored: 2 << 40}, Evicted: 40, Stopped: "nothing more could be taken"}
+	report := ceph.EvictToReport{Before: ceph.PoolReading{Fill: 0.6, Stored: 3 << 40, StoredRead: true},
+		After: ceph.PoolReading{Fill: 0.45, Stored: 2 << 40, StoredRead: true}, Evicted: 40,
+		Stopped: "nothing more could be taken"}
 
 	var out bytes.Buffer
 	printEviction(&out, "billet-cache", ceph.EvictGoal{Fill: 0.4}, report)
@@ -233,6 +234,22 @@ func TestAnEvictionSaysWhereThePoolIsAndWhyItStopped(t *testing.T) {
 		if !strings.Contains(out.String(), want) {
 			t.Errorf("said:\n%s\nwant it to say %q", out.String(), want)
 		}
+	}
+
+	// BYTES `ceph df` DID NOT GIVE ARE SAID SO, never as none.
+	out.Reset()
+	printEviction(&out, "billet-cache", ceph.EvictGoal{Fill: 0.4}, ceph.EvictToReport{
+		Before: ceph.PoolReading{Fill: 0.6}, After: ceph.PoolReading{Fill: 0.4}, Met: true})
+	if !strings.Contains(out.String(), "was 60.0% full storing what `ceph df` did not say") ||
+		strings.Contains(out.String(), "0 B") {
+		t.Errorf("said:\n%s\nwant the bytes not given said so", out.String())
+	}
+
+	// AND A DRY RUN TOWARD A GOAL OF BYTES THEY CANNOT TELL REFUSES, as the eviction does.
+	if err := planEviction(t.Context(), &out, poolFake{reading: ceph.PoolReading{Fill: 0.6}},
+		ceph.EvictGoal{Stored: 1 << 40}, "billet-cache"); err == nil ||
+		!strings.Contains(err.Error(), "did not say how many bytes the cache pool stores") {
+		t.Errorf("planEviction = %v, want a goal of bytes refused without them", err)
 	}
 }
 
@@ -296,7 +313,7 @@ func (s statusFake) PoolFill(context.Context) (ceph.PoolReading, error) {
 func (s statusFake) FillTarget() float64 { return 0.6 }
 
 func (s statusFake) Threshold(r ceph.PoolReading) float64 {
-	if r.CeilingUnread == nil && r.Ceiling < 0.6 {
+	if r.CeilingRead && r.Ceiling < 0.6 {
 		return r.Ceiling
 	}
 
@@ -381,11 +398,11 @@ func TestThePoolsDocumentSumsItsKeysByRepository(t *testing.T) {
 		check        func(t *testing.T, doc poolStatus)
 	}{
 		"a fill and its ceiling": {fake: statusFake{report: report,
-			reading: ceph.PoolReading{Fill: 0.5, Stored: 1 << 40, StoredRead: true, Ceiling: 0.55}},
+			reading: ceph.PoolReading{Fill: 0.5, Stored: 1 << 40, StoredRead: true, Ceiling: 0.55, CeilingRead: true}},
 			check: func(t *testing.T, doc poolStatus) {
 				t.Helper()
 				if f := doc.Fill; f == nil || f.Fill != 0.5 || f.Ceiling == nil || *f.Ceiling != 0.55 || f.Target != 0.6 ||
-					f.Threshold != 0.55 || f.StoredBytes != 1<<40 || f.CeilingUnread != "" {
+					f.Threshold != 0.55 || f.StoredBytes == nil || *f.StoredBytes != 1<<40 || f.CeilingUnread != "" {
 					t.Errorf("fill %+v, want 0.5 of a ceiling of 0.55 binding a target of 0.6", f)
 				}
 			}},
@@ -393,7 +410,8 @@ func TestThePoolsDocumentSumsItsKeysByRepository(t *testing.T) {
 			reading: ceph.PoolReading{Fill: 0.5, CeilingUnread: errors.New("two device classes")}},
 			check: func(t *testing.T, doc poolStatus) {
 				t.Helper()
-				if f := doc.Fill; f == nil || f.Ceiling != nil || f.CeilingUnread != "two device classes" || f.Threshold != 0.6 {
+				if f := doc.Fill; f == nil || f.Ceiling != nil || f.CeilingUnread != "two device classes" ||
+					f.Threshold != 0.6 || f.StoredBytes != nil {
 					t.Errorf("fill %+v, want no ceiling and why", f)
 				}
 			}},

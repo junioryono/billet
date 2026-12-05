@@ -590,10 +590,13 @@ func sweepSuperseded(ctx context.Context, storage cacheEvictor, log *slog.Logger
 	// THE CEILING CEPH'S NEARFULL PUTS ON THE TARGET (#1524): one it could not tell leaves
 	// the target alone, and one below it binds; either is said.
 	switch {
-	case report.CeilingUnread != nil && err == nil:
+	case !report.CeilingRead && err == nil:
 		log.Info("could not tell the fill at which the site's cache pool reaches Ceph's nearfull, so it is "+
 			"evicted at its configured target alone", "target", report.Target, "reason", report.CeilingUnread)
-	case report.CeilingUnread == nil && report.Threshold < report.Target:
+	case report.CeilingRead && report.Ceiling == 0:
+		log.Warn("the fullest OSD the site's cache pool maps to is past Ceph's nearfull already, so the pool is "+
+			"evicted at any fill", "target", report.Target)
+	case report.CeilingRead && report.Threshold < report.Target:
 		log.Warn("the site's cache pool would reach Ceph's nearfull below its configured target, so it is "+
 			"evicted from there", "target", report.Target, "ceiling", report.Ceiling)
 	}

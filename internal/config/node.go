@@ -324,9 +324,9 @@ type NodeCacheConfig struct {
 	TLSCert string `yaml:"tls_cert,omitempty"`
 	TLSKey  string `yaml:"tls_key,omitempty"`
 	// PoolFillPercent is the site's Ceph cache pool's fill, as Ceph's percent_used
-	// gives it, past which the node evicts the generations unused longest ahead of
-	// their retention, and down to which it evicts (#1524): 1 to MaxCachePoolFillPercent,
-	// zero meaning DefaultCachePoolFillPercent. Ceph's own nearfull may bind it lower.
+	// gives it, past which each sweep evicts the generations unused longest ahead of
+	// their retention (#1524): 1 to MaxCachePoolFillPercent, zero meaning
+	// DefaultCachePoolFillPercent. Ceph's own nearfull may bind it lower.
 	PoolFillPercent int `yaml:"pool_fill_percent,omitempty"`
 }
 
@@ -1006,9 +1006,9 @@ func (c *Config) validateCacheNode() []error {
 	// silently ignored.
 	if cache.PoolFillPercent != 0 {
 		switch {
-		case c.Node.Ceph == nil:
+		case c.Node.Ceph == nil || c.Node.EBSS3 != nil:
 			errs = append(errs, errors.New("node.cache.pool_fill_percent is the Ceph cache pool's fill, "+
-				"and this node has no node.ceph"))
+				"and this node keeps its caches in no Ceph cache pool"))
 		case cache.PoolFillPercent < 1 || cache.PoolFillPercent > MaxCachePoolFillPercent:
 			errs = append(errs, fmt.Errorf("node.cache.pool_fill_percent is %d; it must be 1 to %d",
 				cache.PoolFillPercent, MaxCachePoolFillPercent))

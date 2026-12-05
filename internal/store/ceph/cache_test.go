@@ -117,6 +117,10 @@ type cacheFake struct {
 	// is what `ceph osd dump` answers, "" for an error.
 	dfAnswer func() string
 	osdDump  string
+	// osdTree and osdMetadata are what `ceph osd tree` and `ceph osd metadata` answer,
+	// "" for a refusal.
+	osdTree     string
+	osdMetadata string
 }
 
 type cacheExitError struct {
@@ -158,6 +162,22 @@ func (f *cacheFake) run(ctx context.Context, _ string, args []string) ([]byte, e
 	// THE CEPH COMMAND ANSWERS JSON ONLY WHEN IT IS ASKED FOR, and plain text otherwise.
 	if (slices.Contains(args, "df") || slices.Contains(args, "dump")) && !slices.Contains(args, "json") {
 		return []byte("--- RAW STORAGE ---\nCLASS  SIZE  AVAIL\n"), nil
+	}
+
+	if slices.Contains(args, "osd") && (slices.Contains(args, "tree") || slices.Contains(args, "metadata")) {
+		if !slices.Contains(args, "json") {
+			return []byte("ID  CLASS  WEIGHT\n"), nil
+		}
+
+		answer := f.osdTree
+		if slices.Contains(args, "metadata") {
+			answer = f.osdMetadata
+		}
+		if answer == "" {
+			return nil, cacheExitError{code: 13, message: "Error EACCES: access denied"}
+		}
+
+		return []byte(answer), nil
 	}
 
 	if slices.Contains(args, "osd") && slices.Contains(args, "dump") {

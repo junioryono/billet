@@ -69,7 +69,7 @@ type poolStatus struct {
 
 type poolFillStatus struct {
 	Fill          float64  `json:"fill"`
-	StoredBytes   uint64   `json:"stored_bytes"`
+	StoredBytes   *uint64  `json:"stored_bytes,omitempty"`
 	Target        float64  `json:"target"`
 	Ceiling       *float64 `json:"ceiling,omitempty"`
 	CeilingUnread string   `json:"ceiling_unread,omitempty"`
@@ -123,12 +123,17 @@ func reportPoolJSON(ctx context.Context, w io.Writer, cfg *config.Config) error 
 	if reading, err := client.PoolFill(ctx); err != nil {
 		status.FillUnread = err.Error()
 	} else {
-		fill := &poolFillStatus{Fill: reading.Fill, StoredBytes: reading.Stored, Target: client.FillTarget(),
-			Threshold: client.Threshold(reading)}
-		if reading.CeilingUnread != nil {
-			fill.CeilingUnread = reading.CeilingUnread.Error()
-		} else {
+		fill := &poolFillStatus{Fill: reading.Fill, Target: client.FillTarget(), Threshold: client.Threshold(reading)}
+		if reading.StoredRead {
+			fill.StoredBytes = &reading.Stored
+		}
+		switch {
+		case reading.CeilingRead:
 			fill.Ceiling = &reading.Ceiling
+		case reading.CeilingUnread != nil:
+			fill.CeilingUnread = reading.CeilingUnread.Error()
+		default:
+			fill.CeilingUnread = "not read"
 		}
 		status.Fill = fill
 	}

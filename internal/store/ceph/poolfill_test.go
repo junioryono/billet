@@ -43,11 +43,24 @@ func syntheticDF(used, room uint64, classes int) string {
 		total, strings.Join(byClass, ","), used, used, room, float64(used)/float64(used+room))
 }
 
-// syntheticDump is a `ceph osd dump` of Ceph's default ratios, a replicated cache pool of
-// size 1, and two OSDs in at their own weight.
+// syntheticDump is a `ceph osd dump` of Ceph's default ratios and a replicated cache pool
+// of size 1.
 const syntheticDump = `{"full_ratio":0.95,"nearfull_ratio":0.85,` +
-	`"pools":[{"pool_name":"billet-cache","type":1,"size":1}],` +
-	`"osds":[{"osd":0,"up":1,"in":1,"weight":1},{"osd":1,"up":1,"in":1,"weight":1}]}`
+	`"pools":[{"pool_name":"billet-cache","type":1,"size":1}]}`
+
+// refused is a case's answer for a command the node's identity is refused.
+const refused = "refused"
+
+// syntheticTree and syntheticMetadata are two OSDs, up and in at a reweight of 1, of one
+// size and one CRUSH weight, and a third out.
+const (
+	syntheticTree = `{"nodes":[{"id":-1,"type":"root"},` +
+		`{"id":0,"type":"osd","crush_weight":3.6386871337890625,"reweight":1,"status":"up"},` +
+		`{"id":1,"type":"osd","crush_weight":3.6386871337890625,"reweight":1,"status":"up"},` +
+		`{"id":2,"type":"osd","crush_weight":1.8,"reweight":0,"status":"down"}]}`
+	syntheticMetadata = `[{"id":0,"bluestore_bdev_size":"4000783007744"},` +
+		`{"id":1,"bluestore_bdev_size":"4000783007744"},{"id":2,"bluestore_bdev_size":"2000000000000"}]`
+)
 
 // THE CEILING IS THE FILL AT WHICH THE FULLEST OSD WOULD REACH NEARFULL, from `ceph df`
 // and `ceph osd dump` alone, which the node's own identity may read where `ceph osd df`
@@ -58,6 +71,8 @@ func TestTheCeilingIsTheFillAtWhichTheFullestOSDReachesNearfull(t *testing.T) {
 	f := newCacheFake()
 	f.dfOut = readFixture(t, "df-2026-12-05.json")
 	f.osdDump = readFixture(t, "osd-dump-2026-12-05.json")
+	f.osdTree = readFixture(t, "osd-tree-2026-12-05.json")
+	f.osdMetadata = readFixture(t, "osd-metadata-2026-12-05.json")
 	c := evictingClient(t, f, f.run)
 
 	reading, err := c.PoolFill(t.Context())
@@ -86,37 +101,58 @@ func TestACeilingItCannotTellIsSaidAndTheTargetStands(t *testing.T) {
 	t.Parallel()
 
 	for name, tc := range map[string]struct {
-		df, dump, want string
+		df, dump, tree, metadata, want string
 	}{
-		"the dump refused": {syntheticDF(300, 300, 1), "", "could not read the cluster's ratios"},
-		"two device classes": {syntheticDF(300, 300, 2), syntheticDump,
-			"`ceph df` names 2 device classes"},
-		"no device class": {syntheticDF(300, 300, 0), syntheticDump, "`ceph df` names 0 device classes"},
+		"the dump refused": {df: syntheticDF(300, 300, 1), want: "could not read the cluster's ratios"},
+		"two device classes": {df: syntheticDF(300, 300, 2), dump: syntheticDump,
+			want: "`ceph df` names 2 device classes"},
+		"no device class": {df: syntheticDF(300, 300, 0), dump: syntheticDump, want: "`ceph df` names 0 device classes"},
 		// REWEIGHTED BY UTILIZATION, as `ceph osd reweight-by-utilization` does to the
 		// fullest, whose share of the data is then not its share of the bytes.
-		"a reweighted OSD": {syntheticDF(300, 300, 1),
-			strings.Replace(syntheticDump, `"osd":1,"up":1,"in":1,"weight":1`, `"osd":1,"up":1,"in":1,"weight":0.7`, 1),
-			"osd.1 is reweighted from 1"},
-		"an erasure-coded pool": {syntheticDF(300, 300, 1), strings.Replace(syntheticDump, `"type":1`, `"type":3`, 1),
-			"does not say pool billet-cache is replicated"},
-		"no OSDs": {syntheticDF(300, 300, 1),
-			`{"full_ratio":0.95,"nearfull_ratio":0.85,"pools":[{"pool_name":"billet-cache","type":1,"size":1}]}`,
-			"lists no OSDs"},
-		"a fill the bytes do not give": {strings.Replace(syntheticDF(300, 300, 1), `"percent_used":0.5`,
-			`"percent_used":0.45`, 1), syntheticDump, "do not give pool billet-cache the fill it reports"},
-		"no size": {syntheticDF(300, 300, 1), strings.Replace(syntheticDump, `"size":1`, `"size":0`, 1),
-			"gives pool billet-cache no size"},
-		"no nearfull below full": {syntheticDF(300, 300, 1),
-			strings.Replace(syntheticDump, `"nearfull_ratio":0.85`, `"nearfull_ratio":0.97`, 1),
-			"no nearfull ratio below a full ratio"},
-		"no bytes": {`{"stats":{"total_bytes":1000},"pools":[{"name":"billet-cache","stats":{"percent_used":0.5}}]}`,
-			syntheticDump, "gave no total, used or available bytes"},
+		"a reweighted OSD": {df: syntheticDF(300, 300, 1), dump: syntheticDump,
+			tree: strings.Replace(syntheticTree, `"id":1,"type":"osd","crush_weight":3.6386871337890625,"reweight":1`,
+				`"id":1,"type":"osd","crush_weight":3.6386871337890625,"reweight":0.7`, 1),
+			want: "osd.1 is reweighted from 1"},
+		"a CRUSH weight not its size's": {df: syntheticDF(300, 300, 1), dump: syntheticDump,
+			tree: strings.Replace(syntheticTree, `"id":1,"type":"osd","crush_weight":3.6386871337890625`,
+				`"id":1,"type":"osd","crush_weight":1.2`, 1),
+			want: "CRUSH weights are not in proportion to their sizes"},
+		"an OSD in and down": {df: syntheticDF(300, 300, 1), dump: syntheticDump,
+			tree: strings.Replace(syntheticTree, `"reweight":1,"status":"up"},{"id":2`, `"reweight":1,"status":"down"},{"id":2`, 1),
+			want: "is in and not up"},
+		"an OSD with no size": {df: syntheticDF(300, 300, 1), dump: syntheticDump,
+			metadata: `[{"id":0,"bluestore_bdev_size":"4000783007744"}]`, want: "gives osd.1 no size"},
+		"the tree refused": {df: syntheticDF(300, 300, 1), dump: syntheticDump, tree: refused,
+			want: "could not read the OSDs' weights"},
+		"the metadata refused": {df: syntheticDF(300, 300, 1), dump: syntheticDump, metadata: refused,
+			want: "could not read the OSDs' sizes"},
+		"an erasure-coded pool": {df: syntheticDF(300, 300, 1),
+			dump: strings.Replace(syntheticDump, `"type":1`, `"type":3`, 1),
+			want: "does not say pool billet-cache is replicated"},
+		"no OSD in": {df: syntheticDF(300, 300, 1), dump: syntheticDump,
+			tree: `{"nodes":[{"id":2,"type":"osd","crush_weight":1.8,"reweight":0,"status":"down"}]}`,
+			want: "lists no OSD in"},
+		"a fill the bytes do not give": {df: strings.Replace(syntheticDF(300, 300, 1), `"percent_used":0.5`,
+			`"percent_used":0.45`, 1), dump: syntheticDump, want: "do not give pool billet-cache the fill it reports"},
+		"no size": {df: syntheticDF(300, 300, 1), dump: strings.Replace(syntheticDump, `"size":1`, `"size":0`, 1),
+			want: "gives pool billet-cache no size"},
+		"no nearfull below full": {df: syntheticDF(300, 300, 1),
+			dump: strings.Replace(syntheticDump, `"nearfull_ratio":0.85`, `"nearfull_ratio":0.97`, 1),
+			want: "no nearfull ratio below a full ratio"},
+		"no bytes": {df: `{"stats":{"total_bytes":1000},"pools":[{"name":"billet-cache","stats":{"percent_used":0.5}}]}`,
+			dump: syntheticDump, want: "gave no total, used or available bytes"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
 
 			f := newCacheFake()
-			f.dfOut, f.osdDump = tc.df, tc.dump
+			f.dfOut, f.osdDump, f.osdTree, f.osdMetadata = tc.df, tc.dump, syntheticTree, syntheticMetadata
+			if tc.tree != "" {
+				f.osdTree = strings.TrimPrefix(tc.tree, refused)
+			}
+			if tc.metadata != "" {
+				f.osdMetadata = strings.TrimPrefix(tc.metadata, refused)
+			}
 			c := evictingClient(t, f, f.run)
 
 			report, err := c.EvictUnderPressure(t.Context())
@@ -163,7 +199,7 @@ func TestPressureEvictsPastTheTargetOrALowerCeiling(t *testing.T) {
 			t.Parallel()
 
 			f := newCacheFake()
-			f.dfOut, f.osdDump = tc.df, syntheticDump
+			f.dfOut, f.osdDump, f.osdTree, f.osdMetadata = tc.df, syntheticDump, syntheticTree, syntheticMetadata
 			if tc.size > 0 {
 				f.osdDump = strings.Replace(syntheticDump, `"size":1`, fmt.Sprintf(`"size":%d`, tc.size), 1)
 			}
@@ -452,13 +488,15 @@ func TestAnEvictionWaitsForThePoolsReadingToCountAStep(t *testing.T) {
 	f, c, handles := evictToFake(t, 12)
 	c.evictSettle = 50 * time.Millisecond
 
-	// THE MANAGER'S STATISTICS LAG: until the settle has passed since the last removal,
-	// `ceph df` still says what it said before it.
-	var lastRemoval time.Time
+	// THE MANAGER'S STATISTICS LAG: until 40 ms after the purge that follows a step's
+	// removals has answered, `ceph df` still says what it said before the step. Counted
+	// from the purge's answer, the last command before the settle, so a slow host only
+	// makes the reading later, never fresher.
+	var purged time.Time
 	stale := ""
 	answer := f.dfAnswer
 	f.dfAnswer = func() string {
-		if !lastRemoval.IsZero() && time.Since(lastRemoval) < 40*time.Millisecond {
+		if !purged.IsZero() && time.Since(purged) < 40*time.Millisecond {
 			return stale
 		}
 
@@ -468,11 +506,12 @@ func TestAnEvictionWaitsForThePoolsReadingToCountAStep(t *testing.T) {
 	}
 	run := c.run
 	c.run = func(ctx context.Context, bin string, args []string) ([]byte, error) {
-		if slices.Contains(args, "rm") && !slices.Contains(args, "lock") {
-			lastRemoval = time.Now()
+		out, err := run(ctx, bin, args)
+		if slices.Contains(args, "trash") && slices.Contains(args, "list") {
+			purged = time.Now()
 		}
 
-		return run(ctx, bin, args)
+		return out, err
 	}
 
 	report, err := c.EvictTo(t.Context(), EvictGoal{Fill: 0.3})
@@ -517,7 +556,7 @@ func TestAnEvictionSaysWhatItCouldNotRemove(t *testing.T) {
 
 	report, err := c.EvictTo(t.Context(), EvictGoal{Fill: 0})
 	if err == nil || !strings.Contains(err.Error(), "injected remove failure") || report.Met || report.Evicted != 0 ||
-		!strings.Contains(report.Stopped, "nothing more could be taken") {
+		report.Stopped != "its last step took nothing and failed" {
 		t.Errorf("EvictTo = %+v, %v; want the removal's failure said and nothing taken", report, err)
 	}
 }

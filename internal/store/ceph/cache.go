@@ -2200,10 +2200,12 @@ type PressureReport struct {
 	// Fill is the cache pool's `percent_used`, 0 to 1, as Ceph answered it.
 	Fill float64
 	// Target is the configured fill (node.cache.pool_fill_percent, else pressureFill);
-	// Ceiling the fill at which Ceph's nearfull would be reached, zero when
-	// CeilingUnread says why it could not be told.
+	// Ceiling the fill at which Ceph's nearfull would be reached, zero when it is
+	// reached already, counted only when CeilingRead says it was read and CeilingUnread
+	// says why it was not.
 	Target        float64
 	Ceiling       float64
+	CeilingRead   bool
 	CeilingUnread error
 	// Threshold is the fill past which the sweep evicts: the target, or a lower
 	// ceiling that was read, zero when the fullest OSD is past nearfull already.
@@ -2235,6 +2237,7 @@ func (c *Client) EvictUnderPressure(ctx context.Context) (PressureReport, error)
 
 	report.Read = true
 	report.Fill, report.Ceiling, report.CeilingUnread = reading.Fill, reading.Ceiling, reading.CeilingUnread
+	report.CeilingRead = reading.CeilingRead
 	report.Threshold = c.threshold(reading)
 	if !report.Pressed() {
 		return report, nil

@@ -265,10 +265,14 @@ func TestTheSweepEvictsUnderPressureAfterTheSupersededGo(t *testing.T) {
 		want   []string
 		quiet  bool
 	}{
-		"room": {report: ceph.PressureReport{Fill: 0.5, Target: 0.75, Ceiling: 0.87, Threshold: 0.75}, quiet: true},
+		"room": {report: ceph.PressureReport{Read: true, Fill: 0.5, Target: 0.75, Ceiling: 0.87, CeilingRead: true,
+			Threshold: 0.75}, quiet: true},
+		"past nearfull already": {report: ceph.PressureReport{Read: true, Fill: 0.3, Target: 0.75, CeilingRead: true},
+			want: []string{"past Ceph's nearfull already", "evicted at any fill", "past its fill threshold"}},
 		// A CEILING CEPH'S NEARFULL PUTS BELOW THE TARGET BINDS, and one it could not tell
 		// leaves the target alone; each is said (#1524).
-		"a lower ceiling": {report: ceph.PressureReport{Fill: 0.5, Target: 0.75, Ceiling: 0.6, Threshold: 0.6},
+		"a lower ceiling": {report: ceph.PressureReport{Fill: 0.5, Target: 0.75, Ceiling: 0.6, CeilingRead: true,
+			Threshold: 0.6},
 			want: []string{"below its configured target", "target=0.75", "ceiling=0.6"}},
 		"no ceiling told": {report: ceph.PressureReport{Fill: 0.5, Target: 0.4, Threshold: 0.4,
 			CeilingUnread: errors.New("two device classes")},

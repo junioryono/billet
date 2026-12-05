@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"math"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -40,8 +41,10 @@ type PoolReading struct {
 	StoredRead bool
 	// Ceiling is the fill at which the fullest OSD the pool maps to would reach Ceph's
 	// nearfull ratio, were the pool alone to grow, zero when that OSD is past it
-	// already; zero too when CeilingUnread says why it could not be told.
+	// already; it counts only when CeilingRead says it was read, and CeilingUnread
+	// says why it was not.
 	Ceiling       float64
+	CeilingRead   bool
 	CeilingUnread error
 }
 
@@ -70,12 +73,31 @@ type cephOSDDump struct {
 	FullRatio     *float64       `json:"full_ratio"`
 	NearfullRatio *float64       `json:"nearfull_ratio"`
 	Pools         []cephDumpPool `json:"pools"`
-	OSDs          []struct {
-		ID     int      `json:"osd"`
-		In     int      `json:"in"`
-		Weight *float64 `json:"weight"`
-	} `json:"osds"`
 }
+
+// cephOSDTree is the part of `ceph osd tree --format json` a ceiling uses: each OSD's
+// CRUSH weight, its reweight (zero when it is out) and whether it is up.
+type cephOSDTree struct {
+	Nodes []struct {
+		ID          int      `json:"id"`
+		Type        string   `json:"type"`
+		CrushWeight *float64 `json:"crush_weight"`
+		Reweight    *float64 `json:"reweight"`
+		Status      string   `json:"status"`
+	} `json:"nodes"`
+}
+
+// cephOSDMetadata is one OSD of `ceph osd metadata --format json`, its device's size in
+// bytes as a decimal string.
+type cephOSDMetadata struct {
+	ID       int    `json:"id"`
+	BdevSize string `json:"bluestore_bdev_size"`
+}
+
+// weightAgreement is how far apart two OSDs' CRUSH weights per byte may be before the
+// ceiling is could-not-tell: Ceph's default weight is the device's size in TiB, and the
+// reference cluster's matched it exactly (2026-12-05).
+const weightAgreement = 0.01
 
 // cephDumpPool is one pool of `ceph osd dump`.
 type cephDumpPool struct {
@@ -116,7 +138,7 @@ func (c *Client) PoolFill(ctx context.Context) (PoolReading, error) {
 	}
 
 	reading.Ceiling, reading.CeilingUnread = c.poolCeiling(ctx, df, i)
-	if reading.CeilingUnread != nil {
+	if reading.CeilingRead = reading.CeilingUnread == nil; !reading.CeilingRead {
 		reading.Ceiling = 0
 	}
 
@@ -143,12 +165,14 @@ const fillAgreement = 0.01
 // and what the pool uses is the rest of what it uses and has room for now.
 //
 // THE ROOM IS THE TOTAL'S SHARE OF THE FULLEST OSD only while each OSD's share of the
-// data is its share of the bytes: CRUSH weights equal to sizes, Ceph's default and what
-// the reference cluster has, which `ceph osd dump` cannot show, and no OSD reweighted
-// from 1, which it can and is checked, since `ceph osd reweight-by-utilization` lowers
-// the fullest OSD's and would put the ceiling too high. More than one device class or
-// none named, an erasure-coded pool, a reweighted OSD, or a fill this arithmetic does
-// not reproduce, is could-not-tell.
+// data is its share of the bytes, so it is checked from what the node's identity may
+// read (measured the same day): `ceph osd tree`'s CRUSH weights proportional to `ceph
+// osd metadata`'s device sizes (Ceph's default, a weight of the size in TiB, and the
+// reference cluster's to the byte), every OSD in at a reweight of 1, since `ceph osd
+// reweight-by-utilization` lowers the fullest OSD's and would put the ceiling too high,
+// and every OSD in up, since a down one's statistics are stale and its recovery to
+// come is counted nowhere. Not exactly one device class, an erasure-coded pool, any of
+// those, or a fill this arithmetic does not reproduce, is could-not-tell.
 func (c *Client) poolCeiling(ctx context.Context, df cephDF, i int) (float64, error) {
 	pool := df.Pools[i].Stats
 	if pool.BytesUsed == nil || pool.MaxAvail == nil || df.Stats.TotalBytes == nil || *df.Stats.TotalBytes == 0 {
@@ -179,15 +203,8 @@ func (c *Client) poolCeiling(ctx context.Context, df cephDF, i int) (float64, er
 		return 0, fmt.Errorf("`ceph osd dump` does not say pool %s is replicated", c.cfg.CachePool)
 	}
 
-	if len(dump.OSDs) == 0 {
-		return 0, errors.New("`ceph osd dump` lists no OSDs")
-	}
-
-	for _, osd := range dump.OSDs {
-		if osd.In == 1 && (osd.Weight == nil || *osd.Weight != 1) {
-			return 0, fmt.Errorf("osd.%d is reweighted from 1, so its share of the data is not its share of "+
-				"the bytes", osd.ID)
-		}
+	if err := c.osdsShareByBytes(ctx); err != nil {
+		return 0, err
 	}
 
 	if dump.FullRatio == nil || dump.NearfullRatio == nil ||
@@ -214,6 +231,74 @@ func (c *Client) poolCeiling(ctx context.Context, df cephDF, i int) (float64, er
 	return usedAtNearfull / (usedAtNearfull + roomAtNearfull), nil
 }
 
+// osdsShareByBytes says every OSD in takes data in proportion to its bytes: up, at a
+// reweight of 1, its CRUSH weight per byte the others'. An answer it cannot read, or an
+// OSD it cannot judge, is an error.
+func (c *Client) osdsShareByBytes(ctx context.Context) error {
+	out, err := c.cephCmd(ctx, true, "osd", "tree")
+	if err != nil {
+		return fmt.Errorf("could not read the OSDs' weights: %w", err)
+	}
+
+	var tree cephOSDTree
+	if err := json.Unmarshal(out, &tree); err != nil {
+		return errors.New("`ceph osd tree` did not answer as json")
+	}
+
+	out, err = c.cephCmd(ctx, true, "osd", "metadata")
+	if err != nil {
+		return fmt.Errorf("could not read the OSDs' sizes: %w", err)
+	}
+
+	var metadata []cephOSDMetadata
+	if err := json.Unmarshal(out, &metadata); err != nil {
+		return errors.New("`ceph osd metadata` did not answer as json")
+	}
+
+	sizes := make(map[int]float64, len(metadata))
+	for _, m := range metadata {
+		if size, err := strconv.ParseUint(m.BdevSize, 10, 64); err == nil && size > 0 {
+			sizes[m.ID] = float64(size)
+		}
+	}
+
+	lowest, highest, in := math.Inf(1), 0.0, 0
+	for _, osd := range tree.Nodes {
+		if osd.Type != "osd" {
+			continue
+		}
+
+		switch {
+		case osd.Reweight == nil || osd.CrushWeight == nil:
+			return fmt.Errorf("`ceph osd tree` gives osd.%d no weight", osd.ID)
+		case *osd.Reweight == 0:
+			// OUT: it takes no data.
+			continue
+		case *osd.Reweight != 1:
+			return fmt.Errorf("osd.%d is reweighted from 1, so its share of the data is not its share of "+
+				"the bytes", osd.ID)
+		case osd.Status != "up":
+			return fmt.Errorf("osd.%d is in and not up, so its statistics are not its own now", osd.ID)
+		case sizes[osd.ID] == 0:
+			return fmt.Errorf("`ceph osd metadata` gives osd.%d no size", osd.ID)
+		}
+
+		perByte := *osd.CrushWeight / sizes[osd.ID]
+		lowest, highest, in = min(lowest, perByte), max(highest, perByte), in+1
+	}
+
+	if in == 0 {
+		return errors.New("`ceph osd tree` lists no OSD in")
+	}
+
+	if highest > lowest*(1+weightAgreement) {
+		return errors.New("the OSDs' CRUSH weights are not in proportion to their sizes, so each one's share of " +
+			"the data is not its share of the bytes")
+	}
+
+	return nil
+}
+
 // FillTarget is the fill this client's pressure evicts past when no lower ceiling binds.
 func (c *Client) FillTarget() float64 { return c.fillTarget() }
 
@@ -225,7 +310,7 @@ func (c *Client) Threshold(reading PoolReading) float64 { return c.threshold(rea
 // was read and is lower.
 func (c *Client) threshold(reading PoolReading) float64 {
 	target := c.fillTarget()
-	if reading.CeilingUnread == nil && reading.Ceiling < target {
+	if reading.CeilingRead && reading.Ceiling < target {
 		return reading.Ceiling
 	}
 
@@ -296,12 +381,21 @@ func (c *Client) EvictTo(ctx context.Context, goal EvictGoal) (EvictToReport, er
 		return report, errors.New("ceph: `ceph df` gave the cache pool no bytes stored, so a goal of bytes cannot be told")
 	}
 
-	var failures error
+	// EVERY STEP'S FAILURES ARE KEPT, once each, as a pass's are.
+	var failures evictionFailures
+	seen := map[string]bool{}
+	keep := func(err error) {
+		if err != nil && !seen[err.Error()] {
+			seen[err.Error()] = true
+			failures.add(err)
+		}
+	}
+
 	for range evictToSteps {
 		if goal.Met(reading) {
 			report.Met = true
 
-			return report, failures
+			return report, failures.err()
 		}
 
 		c.prunePressureDeferred()
@@ -310,14 +404,15 @@ func (c *Client) EvictTo(ctx context.Context, goal EvictGoal) (EvictToReport, er
 		removed, err := c.evictInRounds(ctx, pressureIdle, evictToStepBudget, evictPressure, evictToStepLimit)
 		c.deferPressureTried()
 		report.Evicted += removed
-		failures = errors.Join(failures, err)
+		keep(err)
+		stepErr := err
 
 		// THE TRASHED WRITERS A STEP'S GENERATIONS LEAVE HOLD MOST OF THEIR BYTES, and a
 		// round purges only before itself, so a step that reached its limit is purged here,
 		// or the next reading would not count it and the goal would be passed by two.
 		if ctx.Err() == nil {
 			if _, err := c.PurgeTrash(ctx); err != nil {
-				failures = errors.Join(failures, fmt.Errorf("ceph: purge the trash after an eviction step: %w", err))
+				keep(fmt.Errorf("ceph: purge the trash after an eviction step: %w", err))
 			}
 		}
 
@@ -329,25 +424,31 @@ func (c *Client) EvictTo(ctx context.Context, goal EvictGoal) (EvictToReport, er
 		if ctx.Err() != nil || !sleepFor(ctx, settle) {
 			report.Stopped = "it was cancelled"
 
-			return report, ctx.Err()
+			return report, errors.Join(ctx.Err(), failures.err())
 		}
 
 		if reading, err = c.PoolFill(ctx); err != nil {
 			report.Stopped = "the pool could not be read again"
 
-			return report, errors.Join(failures, err)
+			return report, errors.Join(failures.err(), err)
 		}
 
 		report.After = reading
 
 		// A STEP THAT TOOK NOTHING ENDS IT, on the reading its purge left.
 		if removed == 0 {
-			if report.Met = goal.Met(reading); !report.Met {
+			report.Met = goal.Met(reading)
+
+			switch {
+			case report.Met:
+			case stepErr != nil:
+				report.Stopped = "its last step took nothing and failed"
+			default:
 				report.Stopped = "nothing more could be taken: what is left is held by a job, was used " +
-					"within the hour, could not be removed, or waits for the node's purge of its trashed writers"
+					"within the hour, or waits for the node's purge of its trashed writers"
 			}
 
-			return report, failures
+			return report, failures.err()
 		}
 	}
 
@@ -356,7 +457,7 @@ func (c *Client) EvictTo(ctx context.Context, goal EvictGoal) (EvictToReport, er
 		report.Stopped = fmt.Sprintf("its %d steps ran out", evictToSteps)
 	}
 
-	return report, failures
+	return report, failures.err()
 }
 
 // PlannedGeneration is a generation pressure would consider, as the index alone says.

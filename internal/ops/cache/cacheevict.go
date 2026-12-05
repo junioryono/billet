@@ -94,6 +94,14 @@ func parseEvictGoal(to string) (ceph.EvictGoal, error) {
 		return ceph.EvictGoal{Fill: n / 100}, nil
 	}
 
+	// A UNIT, ALWAYS: a bare number is bytes to ParseByteSize, and `--to 40` meant as 40%
+	// would otherwise take everything the pool could give up.
+	last := to[len(to)-1]
+	if (last < 'A' || last > 'Z') && (last < 'a' || last > 'z') {
+		return ceph.EvictGoal{}, fmt.Errorf("--to %q has no unit; write a percentage such as 40%% or a size such "+
+			"as 1.5TiB", to)
+	}
+
 	size, err := config.ParseByteSize(to)
 	if err != nil || size <= 0 {
 		return ceph.EvictGoal{}, fmt.Errorf("--to %q is neither a percentage such as 40%% nor a size such as "+
@@ -111,7 +119,11 @@ func planEviction(ctx context.Context, w io.Writer, client poolEvictor, goal cep
 	}
 
 	fmt.Fprintf(w, "%s is %.1f%% full and stores %s; the goal is %s\n", pool, reading.Fill*100,
-		humanize.Bytes(int64(min(reading.Stored, 1<<62))), describeGoal(goal))
+		describeStored(reading), describeGoal(goal))
+
+	if goal.Stored > 0 && !reading.StoredRead {
+		return errors.New("`ceph df` did not say how many bytes the cache pool stores, so a goal of bytes cannot be told")
+	}
 
 	if goal.Met(reading) {
 		fmt.Fprintln(w, "the goal is met already, so nothing would be taken")
@@ -160,8 +172,8 @@ func planEviction(ctx context.Context, w io.Writer, client poolEvictor, goal cep
 // printEviction says what an eviction did.
 func printEviction(w io.Writer, pool string, goal ceph.EvictGoal, report ceph.EvictToReport) {
 	fmt.Fprintf(w, "%s was %.1f%% full storing %s, and is %.1f%% full storing %s; %d generation(s) taken\n", pool,
-		report.Before.Fill*100, humanize.Bytes(int64(min(report.Before.Stored, 1<<62))), report.After.Fill*100,
-		humanize.Bytes(int64(min(report.After.Stored, 1<<62))), report.Evicted)
+		report.Before.Fill*100, describeStored(report.Before), report.After.Fill*100,
+		describeStored(report.After), report.Evicted)
 
 	if report.Met {
 		fmt.Fprintf(w, "the goal, %s, is met\n", describeGoal(goal))
@@ -170,6 +182,15 @@ func printEviction(w io.Writer, pool string, goal ceph.EvictGoal, report ceph.Ev
 	}
 
 	fmt.Fprintf(w, "the goal, %s, is not met: %s\n", describeGoal(goal), report.Stopped)
+}
+
+// describeStored says how many bytes a reading says the pool stores, or that it said none.
+func describeStored(reading ceph.PoolReading) string {
+	if !reading.StoredRead {
+		return "what `ceph df` did not say"
+	}
+
+	return humanize.Bytes(int64(min(reading.Stored, 1<<62)))
 }
 
 // describeGoal says a goal as an operator wrote it.
