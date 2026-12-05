@@ -207,7 +207,7 @@ func TestAKeepAlivesSlotFiresOnce(t *testing.T) {
 	}
 
 	// THE PROBE'S WIRE: a host below it is placed no keep-alive session.
-	below := newKeepAliveFixtureAt(t, ContextWireVersion)
+	below := newKeepAliveFixtureAt(t, KeepAliveWireVersion-1)
 	bc := below.readyContext(t, "user-1")
 
 	if _, _, err := below.a.FireKeepAlive(t.Context(), below.fireOf(t, below.set(t, bc), time.Hour, 10)); !errors.Is(err,
