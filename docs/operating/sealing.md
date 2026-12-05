@@ -2,7 +2,18 @@
 
 Some things billet keeps at rest belong to someone else: a workspace's secrets, an application's saved browser state. billet seals each of them under a key the ledger never holds, so a copy of the ledger (an archive, a replica, a database dump) opens none of them on its own ([ADR-039](../reference/decisions/adr-039-sealing.md)). This page is the operator's half: the keys, where they live, and how they travel.
 
-**What exists today is the sealing itself and the custody of its keys.** The features that seal through it, workspace secrets and browser contexts, come in their own stages, and an AWS KMS provider for the keys comes next.
+**Three things seal through it, and nothing else does:** a workspace's secrets ([ADR-043](../reference/decisions/adr-043-workspace-secrets.md)), an application's saved browser contexts ([Applications](applications.md#browser-contexts)), and a suspended workspace's memory and state, which its node seals ([Workspaces](workspaces.md#only-an-explicit-request-stops-one)). Each is a domain of its own (`workspace-secrets`, `browser-contexts`, `workspace-generations`), and a key-encryption key is a file under the identity directory or a key in AWS KMS.
+
+## The encryption
+
+Every value is encrypted with **AES-256-GCM**, in two levels:
+
+- **A value** is sealed under its owner's data key: AES-256-GCM with a 256-bit key, a fresh random 96-bit nonce for every seal (carried in front of the ciphertext) and a 128-bit tag, written as base64. Its associated data names where it belongs: `billet-sealed-value/1`, the deployment, the domain, the owner, the data key's id, and the fields the feature binds (a row's id, its name, its version), each written as its length (an unsigned varint) and then its bytes, so no two lists encode alike.
+- **A data key** is 256 bits from the operating system's random source. Under a key file it is wrapped the same way, AES-256-GCM with a 96-bit random nonce and a 128-bit tag under the 256-bit key-encryption key, its associated data `billet-sealed-dek/1`, the deployment, the domain, the owner, the data key's id and the key-encryption key's id. Under a key in AWS KMS, KMS makes it (`GenerateDataKey`, `KeySpec` `AES_256`) or wraps it (`Encrypt`), bound to the same names as its encryption context, and only KMS opens it again (`Decrypt`); how KMS encrypts under its own key is AWS's ([the KMS cryptographic details](https://docs.aws.amazon.com/kms/latest/cryptographic-details/intro.html)).
+- **A large value** (a browser context's profile, up to 256 MiB) is sealed as a stream of segments: a header of `billet-sealed-stream/1`, a 32-byte random salt and a 7-byte random nonce prefix; a 256-bit subkey derived for that stream alone with HKDF-SHA256 from the data key, the salt and the value's associated data; and segments of at most 64 KiB, each AES-256-GCM under the subkey with a 128-bit tag, its 96-bit nonce the prefix, the segment's index (4 bytes, big-endian) and a byte that says whether it is the last, and its associated data the header. A segment moved, dropped or repeated, and a stream cut short or extended, fails to open.
+- **A key file** holds a 256-bit key-encryption key and a fingerprint of it, HMAC-SHA256 under the key itself of `billet-sealing-key-fingerprint/1`, the deployment and the key's id, which the ledger records too, so a file holding another key under the id is never used.
+
+[ADR-039](../reference/decisions/adr-039-sealing.md) says why each binding is there.
 
 ## The keys
 
@@ -19,7 +30,7 @@ billet sealing key import --from /somewhere/else/sealing-keys-<digest>
 
 - **A key the ledger names and this host does not hold is never replaced.** The control plane runs on, and everything sealed under that key waits until the key is imported. `billet check` and `key status` name it.
 - **A retirement is permitted only by the ledger's proof** that no data key is wrapped under the key any more, which a rotation makes true. The file is moved to `sealing-keys/retired/`, never deleted: `billet local recover` can bring back a ledger that still names it.
-- **The keys are kept in files only under the file identity backend.** A deployment whose identity lives in Parameter Store (`server.identity.backend: aws-ssm`) is refused, as a [workspaces App](workspaces-app.md)'s key is, until #991 or the KMS provider.
+- **The keys are kept in files only under the file identity backend.** A deployment whose identity lives in Parameter Store (`server.identity.backend: aws-ssm`) is refused, as a [workspaces App](workspaces-app.md)'s key is: hold its key in AWS KMS instead ([below](#keys-held-in-aws-kms)).
 
 - **A key file is held to the ledger's record of it.** The ledger keeps a fingerprint of each key (one that commits to the key without revealing it), and the file carries the same one. A file that is damaged, or holds another key under the id, is reported `WRONG KEY` and is never used, archived or imported; one billet cannot read (a link, a mode its group can read) is `UNREADABLE`, never `ABSENT`.
 - **A rotation is no remedy for a leaked key.** It re-wraps the data keys and does not replace them, so whoever holds an old key and a copy of the ledger from before the rotation still opens everything sealed in that copy.
