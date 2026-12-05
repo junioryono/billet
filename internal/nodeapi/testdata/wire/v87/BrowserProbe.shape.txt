@@ -1,0 +1,4 @@
+BrowserProbe.url string
+BrowserProbe.signed_in string
+BrowserProbe.signed_out string
+BrowserProbe.within_ms int64
