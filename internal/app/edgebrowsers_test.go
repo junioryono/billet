@@ -949,21 +949,18 @@ func TestATokenAlreadyExpiredIsRefusedBeforeItsKeyIsRead(t *testing.T) {
 func TestALastAdmissionPastTheOpensBoundAdmitsNone(t *testing.T) {
 	t.Parallel()
 
-	for name, answer := range map[string]func(ctx context.Context, s browser.Session) (browser.Session, error){
-		"failed with its context": func(ctx context.Context, _ browser.Session) (browser.Session, error) {
-			<-ctx.Done()
-
-			return browser.Session{}, ctx.Err()
-		},
-		"admitted late": func(ctx context.Context, s browser.Session) (browser.Session, error) {
-			<-ctx.Done()
-
-			return s, nil
-		},
-	} {
+	for name, admits := range map[string]bool{"failed with its context": false, "admitted late": true} {
 		l := viewLedger()
 		session := l.session
-		l.openAnswer = func(ctx context.Context) (browser.Session, error) { return answer(ctx, session) }
+		l.openAnswer = func(ctx context.Context) (browser.Session, error) {
+			<-ctx.Done()
+
+			if admits {
+				return session, nil
+			}
+
+			return browser.Session{}, ctx.Err()
+		}
 
 		streams := &cdpStreamsFake{}
 		e := &edgeBrowserCDP{a: l, plane: streams, base: t.Context(), every: time.Minute,

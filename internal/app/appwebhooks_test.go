@@ -1274,7 +1274,11 @@ func TestAWebhookThatCouldNotBeOpenedCountsNoTry(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	t.Cleanup(func() { _ = os.Chmod(path, info.Mode().Perm()) })
+	t.Cleanup(func() {
+		if err := os.Chmod(path, info.Mode().Perm()); err != nil {
+			t.Errorf("put the key file's mode back: %v", err)
+		}
+	})
 
 	passed(t, r.deliverer())
 
