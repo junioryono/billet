@@ -189,7 +189,8 @@ type Client struct {
 	evictResume string
 	sweepResume string
 	// foreignCandidates are the unrecorded generation images this process read another
-	// node's name on as their maker, under evictMu: never this node's to judge (#1523).
+	// node's name, or none, on as their maker, under evictMu: never this node's to judge
+	// (#1523).
 	foreignCandidates map[string]bool
 	// clusterClock is the last reading of the cluster's clock the candidates' judgement
 	// took, at clusterClockAt by this process's clock, under evictMu.

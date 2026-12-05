@@ -2346,7 +2346,7 @@ func (s *CacheService) publishAcquired(
 	// until it is published or given back (#1523).
 	persist := func() error { return s.persistSession(session) }
 	held := holdCandidate(session, attachment.Volume.Key)
-	candidate, err := s.snapshotNamed(ctx, attachment.Volume, &held.Name, &held.Unsettled, persist)
+	candidate, err := s.snapshotNamed(ctx, session, attachment.Volume, &held.Name, &held.Unsettled)
 	s.countedPublication(session.instance, "a cache snapshot", err)
 	if writesLost(err) {
 		err = s.noteWritesLost(session, &attachment.WritesLost, attachment.Volume.Handle, err)
@@ -2375,18 +2375,12 @@ func (s *CacheService) publishAcquired(
 	if !errors.Is(err, errPublicationRefused) {
 		s.countedPublish(session.instance, err)
 	}
+	// A REFUSAL'S OR A SUPERSEDED CAS COMMIT'S CANDIDATE, which nothing wrote, stays held
+	// for the session's cleanup to give back after every writer is released, never on this
+	// request; one whose answer was lost stays held unsettled, for the store's eviction
+	// once the session ends.
 	if err != nil {
-		// THE KEY'S WRITER GOES BACK FIRST, so no wait for the store's cache lock holds
-		// up the key's next writer. Then a refusal's or a superseded cas commit's
-		// candidate, which nothing wrote, goes, under a bound of its own; one whose answer
-		// was lost stays held, for the store's eviction once the session ends.
-		released := s.releaseWriter(ctx, lease, fence)
-
-		giveBackCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), cacheCleanupMargin)
-		s.giveBack(giveBackCtx, session, held)
-		cancel()
-
-		return storecontract.Candidate{}, stepPublish, errors.Join(err, released)
+		return storecontract.Candidate{}, stepPublish, errors.Join(err, s.releaseWriter(ctx, lease, fence))
 	}
 	s.forgetCandidate(session, held)
 

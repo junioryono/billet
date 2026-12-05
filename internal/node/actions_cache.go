@@ -1108,6 +1108,13 @@ func (s *CacheService) finalizeActionsCache(
 			return nil, errors.New("finalization does not match the local reservation receipt")
 		}
 
+		// A SESSION ALREADY CLOSED PUBLISHES NOTHING MORE, as an archive's finalize does
+		// not: its cleanup may have given the candidate back, and a finalize that waited
+		// on its lock meanwhile is answered with the verdict it had, or none (#1523).
+		if session.closed && !receipt.Complete {
+			return actionsJSONResponse(map[string]any{"ok": false})
+		}
+
 		return s.publishActionsReceipt(ctx, session, receipt)
 	}
 	var archive *actionsArchive
@@ -1200,8 +1207,7 @@ func (s *CacheService) finalizeActionsCache(
 		}
 	}
 	unsettled := false
-	candidate, err := s.snapshotNamed(ctx, archive.Volume, &archive.CandidateName, &unsettled,
-		func() error { return s.persistSession(session) })
+	candidate, err := s.snapshotNamed(ctx, session, archive.Volume, &archive.CandidateName, &unsettled)
 	s.countedPublication(session.instance, "an Actions cache snapshot", err)
 	if writesLost(err) {
 		err = s.noteWritesLost(session, &archive.WritesLost, archive.Volume.Handle, err)

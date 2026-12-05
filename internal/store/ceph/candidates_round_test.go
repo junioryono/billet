@@ -50,7 +50,9 @@ func TestASweepPassesOverAJudgementThatSpentItsBudget(t *testing.T) {
 	setIndexRecord(t, f, c, generationKey(key, "gen-"+current), record(current, base))
 	setIndexRecord(t, f, c, generationKey(key, "gen-"+behind), record(behind, twoHours))
 
-	if err := c.EvictSuperseded(t.Context()); err == nil || !strings.Contains(err.Error(), "was held") {
+	// SAID BY THE CHECK RIGHT AFTER THE JUDGEMENT, never by the next generation's.
+	if err := c.EvictSuperseded(t.Context()); err == nil ||
+		!strings.Contains(err.Error(), "generation(s) after "+strings.TrimPrefix(slow, "billet-cache/")) {
 		t.Fatalf("EvictSuperseded = %v, want the budget spent on the slow judgement", err)
 	}
 
@@ -81,8 +83,10 @@ func TestTheClustersClockIsReusedBetweenSweeps(t *testing.T) {
 	t.Parallel()
 
 	now := time.Now().UTC()
+	offset := time.Duration(0)
 	f := newCacheFake()
 	c := candidateClient(t, f)
+	c.clock = func() time.Time { return now.Add(offset) }
 	f.freshVolume(now)
 
 	// THIS NODE'S, NAMED LONG AGO, CREATED BY THE CLUSTER JUST NOW: judged every sweep,
@@ -109,6 +113,16 @@ func TestTheClustersClockIsReusedBetweenSweeps(t *testing.T) {
 
 	if n := probes(); n != 1 {
 		t.Errorf("the cluster's clock was probed %d times over two sweeps, want once", n)
+	}
+
+	// AND READ AGAIN ONCE THE READING IS OLDER THAN ITS REUSE.
+	offset = clusterClockReuse + time.Minute
+	if err := c.EvictSuperseded(t.Context()); err != nil {
+		t.Fatalf("EvictSuperseded: %v", err)
+	}
+
+	if n := probes(); n != 2 {
+		t.Errorf("the cluster's clock was probed %d times once its reading was old, want twice", n)
 	}
 
 	if !f.images[kept] {

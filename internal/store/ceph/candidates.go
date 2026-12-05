@@ -158,11 +158,10 @@ func (j *candidateJudge) abandoned(ctx context.Context, name string, now time.Ti
 		}
 	}
 
-	// A MAKER NOT RECORDED is not remembered: the clone copies it from its writer, and a
-	// read that comes before that copy is not the image's last word.
-	if maker, recorded := metadata[mapperKey]; !recorded {
-		return false, nil
-	} else if maker != c.owner {
+	// ANOTHER NODE'S, OR NONE'S, IS REMEMBERED: a clone copies its writer's metadata as it
+	// is made, so an image named an hour ago that records no maker never will, and is
+	// never this node's to judge.
+	if metadata[mapperKey] != c.owner {
 		c.noteForeignCandidate(name)
 
 		return false, nil

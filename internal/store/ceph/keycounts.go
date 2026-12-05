@@ -323,8 +323,20 @@ func (c *Client) SupersededReasons(ctx context.Context, key string) ([]Generatio
 
 	var reasons []GenerationReason
 
+	// ONLY WHAT THE POOL STILL LISTS: eviction removes an image before its record, and a
+	// record that outlived its image keeps nothing.
+	images, err := c.cacheImages(ctx)
+	if err != nil {
+		return nil, err
+	}
+
+	present := make(map[string]bool, len(images))
+	for _, name := range images {
+		present[c.cfg.CachePool+"/"+name] = true
+	}
+
 	for _, handle := range handles {
-		if handle == current {
+		if handle == current || !present[handle] {
 			continue
 		}
 
@@ -338,29 +350,7 @@ func (c *Client) SupersededReasons(ctx context.Context, key string) ([]Generatio
 		case other != "":
 			reason.Reason, reason.Detail = ReasonOtherKey, other
 		default:
-			// FRESH AS EVICTION READS IT: the image's own use, or its name's time when it
-			// records none, never the index's.
-			_, name, _ := strings.Cut(handle, "/")
-			usedAt, _ := cacheTimeFromName(name)
-			value, found, err := c.metaGet(ctx, handle, cacheMetaPrefix+"used_at")
-
-			switch {
-			case err != nil:
-				reason.Reason, reason.Detail = ReasonUnread, err.Error()
-			case found:
-				parsed, parseErr := time.Parse(time.RFC3339Nano, value)
-				if parseErr == nil {
-					usedAt = parsed
-				}
-
-				fallthrough
-			default:
-				if now.Sub(usedAt) < supersededGrace {
-					reason.Reason = ReasonFresh
-				} else {
-					reason.Reason, reason.Detail = c.supersededHold(ctx, handle)
-				}
-			}
+			reason.Reason, reason.Detail = c.supersededUse(ctx, handle, now)
 		}
 
 		if reason.Reason != ReasonGone {
@@ -369,6 +359,35 @@ func (c *Client) SupersededReasons(ctx context.Context, key string) ([]Generatio
 	}
 
 	return reasons, nil
+}
+
+// supersededUse judges a superseded generation nothing in the index holds as eviction
+// does (evictGeneration): fresh by the image's own use, or its name's time where it
+// records none, never the index's; a use it cannot date is could-not-tell, which
+// eviction keeps too; and past the grace, what rbd says keeps it.
+func (c *Client) supersededUse(ctx context.Context, handle string, now time.Time) (SupersededReason, string) {
+	_, name, _ := strings.Cut(handle, "/")
+	usedAt, dated := cacheTimeFromName(name)
+
+	value, found, err := c.metaGet(ctx, handle, cacheMetaPrefix+"used_at")
+	if err != nil {
+		return ReasonUnread, err.Error()
+	}
+
+	if found {
+		if parsed, parseErr := time.Parse(time.RFC3339Nano, value); parseErr == nil {
+			usedAt, dated = parsed, true
+		}
+	}
+
+	switch {
+	case !dated:
+		return ReasonUnread, "when it was last used cannot be told"
+	case now.Sub(usedAt) < supersededGrace:
+		return ReasonFresh, ""
+	default:
+		return c.supersededHold(ctx, handle)
+	}
 }
 
 // supersededHold asks rbd what keeps a superseded generation nothing in the index
@@ -409,6 +428,14 @@ func (c *Client) supersededHold(ctx context.Context, handle string) (SupersededR
 		out, err := c.rbdCmd(ctx, true, "children", "--all", handle, "--snap-id",
 			strconv.FormatUint(*snapshot.ID, 10))
 		if err != nil {
+			// GONE BETWEEN THE TWO READS only as the pool's own listing says.
+			if isNoSuchFile(err) {
+				if listed, listErr := c.cacheImages(ctx); listErr == nil &&
+					!slices.Contains(listed, strings.TrimPrefix(handle, c.cfg.CachePool+"/")) {
+					return ReasonGone, ""
+				}
+			}
+
 			return ReasonUnread, err.Error()
 		}
 

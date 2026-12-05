@@ -425,7 +425,11 @@ func (c *Client) Create(
 		return storecontract.Volume{}, fmt.Errorf("ceph: create cache volume for %q: %w", key, err)
 	}
 
-	if err := c.markMapper(ctx, handle); err != nil {
+	// AND THE KEY IT IS FOR, which a clone of the volume copies as it copies the mapper,
+	// so a candidate a crash cut short before its own metadata still says whose it is and
+	// can be given back (#1523), as a candidate of a cloned volume already could.
+	if err := errors.Join(c.markMapper(ctx, handle),
+		c.metaSet(ctx, handle, cacheMetaPrefix+"key", cacheDigest(key))); err != nil {
 		cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), MapTimeout)
 		defer cancel()
 
@@ -952,7 +956,7 @@ func (c *Client) DiscardCandidate(ctx context.Context, key, name string) error {
 
 	recorded := false
 	if err := c.withCacheLock(ctx, time.Now(), func(time.Time) error {
-		index, err := c.cacheIndexText(ctx)
+		index, err := c.wholeCacheIndex(ctx)
 		if err != nil {
 			return err
 		}
@@ -992,7 +996,8 @@ func (c *Client) DiscardCandidate(ctx context.Context, key, name string) error {
 		return fmt.Errorf("ceph: %s does not say it is a candidate of the key it was given, so it is kept", handle)
 	}
 
-	if c.owner != "" && metadata[mapperKey] != c.owner {
+	// A CLIENT THAT MAPS FOR NO NODE CAN PROVE NO CANDIDATE ITS OWN, and removes none.
+	if c.owner == "" || metadata[mapperKey] != c.owner {
 		return fmt.Errorf("ceph: %s does not say this node made it, so it is kept", handle)
 	}
 
@@ -2800,7 +2805,7 @@ func (c *Client) evictGenerations(
 
 		if !indexRead {
 			indexRead = true
-			if indexText, indexErr = c.cacheIndexText(ctx); indexErr != nil {
+			if indexText, indexErr = c.wholeCacheIndex(ctx); indexErr != nil {
 				failures = append(failures, fmt.Errorf("ceph: no unrecorded candidate is judged this round: %w",
 					indexErr))
 			}
@@ -2822,7 +2827,8 @@ func (c *Client) evictGenerations(
 		case evictSuperseded:
 			// AND AN ABANDONED CANDIDATE, which keeps every superseded generation of its
 			// lineage behind it, so the sweep that takes those takes it first.
-			if !superseded(handle) && (!unrecorded(handle) || now.Sub(named) < abandonedCandidateAge) {
+			// ITS AGE FIRST, which costs nothing, before the whole index is read.
+			if !superseded(handle) && (now.Sub(named) < abandonedCandidateAge || !unrecorded(handle)) {
 				continue
 			}
 		case evictPressure:
@@ -2911,7 +2917,11 @@ func (c *Client) evictGenerations(
 		case unrecorded(handle):
 			// A CANDIDATE THAT CANNOT BE JUDGED ABANDONED IS JUDGED AS BEFORE: the sweep
 			// leaves it, and the full pass by the retention every unrecorded image had.
-			abandoned, err := candidates.abandoned(ctx, name, now)
+			// WITHIN WHAT THE ROUND HAS LEFT OF ITS BUDGET, so the cluster's clock's probes
+			// cannot hold the lock past it, each under its own bound.
+			judgeCtx, endJudgement := context.WithTimeout(ctx, max(budget-c.now().Sub(started), 0))
+			abandoned, err := candidates.abandoned(judgeCtx, name, now)
+			endJudgement()
 			if err != nil {
 				failures = append(failures, fmt.Errorf("ceph: judge unrecorded candidate %s: %w", handle, err))
 			}

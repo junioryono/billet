@@ -9,10 +9,11 @@ import (
 	"testing"
 
 	"github.com/junioryono/billet/internal/provider"
+	storecontract "github.com/junioryono/billet/internal/store"
 )
 
 // namingCacheService is testCacheService over a store whose candidates are named ahead.
-func namingCacheService(t *testing.T, storage *namingStore) (*CacheService, string) {
+func namingCacheService(t *testing.T, storage storecontract.Store) (*CacheService, string) {
 	t.Helper()
 
 	service, err := NewCacheService("http://172.20.0.1:7718", "test-deployment", t.TempDir(),
@@ -30,10 +31,10 @@ func namingCacheService(t *testing.T, storage *namingStore) (*CacheService, stri
 }
 
 // AN INLINE COMMIT NAMES ITS CANDIDATE BEFORE IT IS MADE, HOLDS IT ONCE ITS SLOT IS
-// CLEARED, AND GIVES BACK WHAT IT COULD NOT PUBLISH (#1523): a superseded cas commit
-// wrote nothing, so the candidate goes at once; one whose answer was lost may have
-// landed, so it is held, never given back, through the session's end; and a published
-// one is let go of.
+// CLEARED, AND GIVES BACK NOTHING ON THE GUEST'S REQUEST (#1523): a superseded cas
+// commit wrote nothing, so the session's cleanup gives its candidate back, after every
+// writer is released; one whose answer was lost may have landed, so it stays held and is
+// never given back; and a published one is let go of.
 func TestAnInlineCommitGivesBackWhatItCouldNotPublish(t *testing.T) {
 	t.Parallel()
 
@@ -45,7 +46,7 @@ func TestAnInlineCommitGivesBackWhatItCouldNotPublish(t *testing.T) {
 	}{
 		"published": {published: `"published":true`},
 		"superseded by cas": {store: fakeCacheStore{advanceOnSnapshot: true}, published: `"published":false`,
-			discarded: true},
+			discarded: true, held: true},
 		"its answer lost": {store: fakeCacheStore{publishErr: errors.New("rbd did not answer")},
 			published: `"published":false`, held: true},
 	} {
@@ -70,28 +71,15 @@ func TestAnInlineCommitGivesBackWhatItCouldNotPublish(t *testing.T) {
 					namedFirst)
 			}
 
-			if got := len(storage.discards) == 1; got != tc.discarded {
-				t.Errorf("discarded %v, want the candidate given back %t", storage.discards, tc.discarded)
-			}
-
-			// THE KEY'S WRITER GOES BACK BEFORE ANY WAIT FOR THE STORE'S CACHE LOCK.
-			if tc.discarded {
-				released := slices.IndexFunc(storage.writerEvents, func(e string) bool {
-					return strings.HasPrefix(e, "release ")
-				})
-				discarded := slices.Index(storage.writerEvents, "discard "+storage.snapshotAs[0])
-				if released < 0 || discarded < released {
-					t.Errorf("writer events %v, want the writer released before the candidate given back",
-						storage.writerEvents)
-				}
+			// NOTHING ON THE REQUEST, WHICH A WAIT FOR THE STORE'S CACHE LOCK WOULD HOLD UP.
+			if len(storage.discards) != 0 {
+				t.Errorf("the commit discarded %v on the guest's request", storage.discards)
 			}
 
 			if got := recorded(t, service, storage.snapshotAs[0]); got != tc.held {
 				t.Errorf("the session's record names the candidate %t, want %t", got, tc.held)
 			}
 
-			// THE SESSION'S END GIVES BACK NONE WHOSE PUBLICATION IS UNSETTLED.
-			before := len(storage.discards)
 			if err := service.Close(t.Context(), "billet-one"); err != nil {
 				t.Fatalf("Close: %v", err)
 			}
@@ -99,20 +87,29 @@ func TestAnInlineCommitGivesBackWhatItCouldNotPublish(t *testing.T) {
 				t.Fatalf("RetryClosed: %v", err)
 			}
 
-			if len(storage.discards) != before {
-				t.Errorf("the session's end discarded %v", storage.discards[before:])
+			if got := slices.Equal(storage.discards, storage.snapshotAs); got != tc.discarded {
+				t.Errorf("the session's end discarded %v, want the candidate given back %t", storage.discards,
+					tc.discarded)
+			}
+
+			if tc.discarded && (!slices.Equal(storage.discardKeys, []string{storage.snapshotVolumes[0].Key}) ||
+				!slices.Equal(storage.discardBounded, []bool{true})) {
+				t.Errorf("discarded under keys %v, bounded %v; want the commit's key, under a bound",
+					storage.discardKeys, storage.discardBounded)
 			}
 		})
 	}
 }
 
-// A HELD CANDIDATE WHOSE GIVING BACK FAILED IS GIVEN BACK BY THE SESSION'S END: the
-// commit says why and goes on, and the record keeps the name until it is gone.
+// A HELD CANDIDATE WHOSE GIVING BACK FAILED IS ASKED AGAIN BY THE CLEANUP'S NEXT PASS:
+// the record keeps naming it until it is gone. The first pass also fails a volume's
+// discard, which is what keeps the session for a second.
 func TestTheSessionsEndGivesBackAHeldCandidateACommitCouldNot(t *testing.T) {
 	t.Parallel()
 
-	storage := &namingStore{fakeCacheStore: &fakeCacheStore{advanceOnSnapshot: true},
-		discardErr: errors.New("the cache lock was not taken")}
+	storage := &failingDiscards{namingStore: &namingStore{fakeCacheStore: &fakeCacheStore{
+		advanceOnSnapshot: true, discardFailures: 1,
+	}}, failures: 1}
 	service, token := namingCacheService(t, storage)
 
 	attachSticky(t, service, token, "acme/api/npm", "")
@@ -121,21 +118,28 @@ func TestTheSessionsEndGivesBackAHeldCandidateACommitCouldNot(t *testing.T) {
 		t.Fatalf("commit = %d %s, want a superseded commit", committed.Code, committed.Body.String())
 	}
 
-	if len(storage.snapshotAs) != 1 || !recorded(t, service, storage.snapshotAs[0]) {
-		t.Fatalf("snapshots %v; want one, still named in the record after its failed discard", storage.snapshotAs)
-	}
+	// A SECOND DISK, NEVER COMMITTED, WHOSE DISCARD THE FIRST PASS FAILS.
+	attachSticky(t, service, token, "acme/api/other", "")
 
-	storage.discardErr = nil
 	if err := service.Close(t.Context(), "billet-one"); err != nil {
 		t.Fatalf("Close: %v", err)
 	}
+	if err := service.RetryClosed(t.Context()); err == nil {
+		t.Fatal("RetryClosed succeeded though a volume's discard failed")
+	}
+
+	if len(storage.snapshotAs) != 1 || !recorded(t, service, storage.snapshotAs[0]) {
+		t.Fatalf("snapshots %v; want one, still named in the record after its failed giving back",
+			storage.snapshotAs)
+	}
+
 	if err := service.RetryClosed(t.Context()); err != nil {
 		t.Fatalf("RetryClosed: %v", err)
 	}
 
-	if len(storage.discards) != 2 || storage.discards[1] != storage.snapshotAs[0] {
-		t.Errorf("discards %v, want the commit's failed one and the session's end's of %s", storage.discards,
-			storage.snapshotAs[0])
+	name := storage.snapshotAs[0]
+	if !slices.Equal(storage.discards, []string{name, name}) {
+		t.Errorf("discards %v, want %s asked by both passes", storage.discards, name)
 	}
 }
 
@@ -161,9 +165,14 @@ func TestALaterRefusalLeavesAnEarlierUnansweredPublicationUnsettled(t *testing.T
 
 	// THE NEXT PASS IS REFUSED INSIDE ITS PUBLICATION, after the two asks before it.
 	storage.publishErr = nil
-	service.SetCachePolicy(&switchAfter{allowed: 2})
+	policy := &switchAfter{allowed: 2}
+	service.SetCachePolicy(policy)
 	if err := service.RetryClosed(t.Context()); err != nil {
 		t.Fatalf("RetryClosed: %v", err)
+	}
+
+	if got := policy.asked.Load(); got != 3 {
+		t.Fatalf("the kill switch was asked %d times, want the refusal to be the third, inside the publication", got)
 	}
 
 	if storage.published != 1 || len(storage.snapshotAs) != 1 {

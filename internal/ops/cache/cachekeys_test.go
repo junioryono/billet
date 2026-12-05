@@ -182,6 +182,13 @@ func TestTheCacheStatusAsksForTheKeyGenerations(t *testing.T) {
 					t.Errorf("reportKeyGenerations is called with %T, not the loaded cfg", call.Args[2])
 				}
 
+				// AND --why, AS THE FLAG GAVE IT.
+				if star, ok := call.Args[4].(*ast.StarExpr); !ok {
+					t.Errorf("reportKeyGenerations is called with %T, not *why", call.Args[4])
+				} else if id, ok := star.X.(*ast.Ident); !ok || id.Name != "why" {
+					t.Errorf("reportKeyGenerations is called with *%T, not *why", star.X)
+				}
+
 				asked = i
 			}
 

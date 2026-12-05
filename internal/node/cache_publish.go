@@ -95,50 +95,48 @@ func (s *CacheService) publishDeferred(
 	}
 
 	persist := func() error { return s.persistSession(session) }
-	// ITS CANDIDATE GOES WITH IT, unless a publication of it is unsettled: after the
-	// abandonment is recorded, so no restart retries a candidate given back; again by a
-	// pass that finds the abandonment recorded and the name still there; and by the
-	// session's cleanup, which holds one that could not go now.
-	giveBack := func() {
-		s.giveBackOrHold(ctx, session, attachment.Volume.Key, &journal.CandidateName, journal.Unsettled)
-	}
-	// abandon gives the publication up, which leaves it nothing more to do whatever its
-	// record's write answers.
-	abandon := func(reason string) error {
+	// ITS CANDIDATE GOES WITH IT, unless a publication of it is unsettled: held on the
+	// session once the abandonment is recorded, so no restart retries a candidate given
+	// back, for the session's cleanup to give back after every writer is released; and
+	// held by a pass that finds the abandonment recorded and the name still there.
+	hold := func() { s.holdName(session, attachment.Volume.Key, &journal.CandidateName, journal.Unsettled) }
+	// abandon gives the publication up. One whose record cannot be written is not done,
+	// so the slot, and the name it holds, stay for the next pass.
+	abandon := func(reason string) (bool, error) {
 		journal.Phase, journal.Reason = phaseAbandoned, reason
 		s.log.Info("a cache publication was abandoned; the writes are discarded",
 			"instance", session.instance, "slot", slot, "key", attachment.Volume.Key,
 			"reason", reason)
 
 		if err := s.persistSession(session); err != nil {
-			return err
+			return false, err
 		}
 
-		giveBack()
+		hold()
 
-		return nil
+		return true, nil
 	}
 
 	switch journal.Phase {
 	case phasePublished:
 		return true, nil
 	case phaseAbandoned:
-		giveBack()
+		hold()
 
 		return true, nil
 	case phaseSnapshotting:
-		return true, abandon("a crash interrupted the snapshot, so which candidate exists cannot be told")
+		return abandon("a crash interrupted the snapshot, so which candidate exists cannot be told")
 	}
 
 	if !attachment.Ready || attachment.Intent == nil {
-		return true, abandon("the attachment was never proved ready to publish")
+		return abandon("the attachment was never proved ready to publish")
 	}
 	if attachment.refused() {
-		return true, abandon(refusalOf(attachment).Error())
+		return abandon(refusalOf(attachment).Error())
 	}
 	deadline := attachment.Intent.At.Add(publishWindow)
 	if !s.now().Before(deadline) {
-		return true, abandon("the publication did not complete within its window")
+		return abandon("the publication did not complete within its window")
 	}
 	// EVERY STORAGE STEP BELOW IS BOUNDED BY THE WINDOW, a writer's wait
 	// included, so one contended key cannot hold the cache loop, and with it
@@ -150,7 +148,7 @@ func (s *CacheService) publishDeferred(
 	// before the compute was destroyed; a default branch renamed, a permission
 	// withdrawn or a kill switch set since then stops the publication here.
 	if allowed, reason := s.stillAuthorised(ctx, session, attachment); !allowed {
-		return true, abandon(reason)
+		return abandon(reason)
 	}
 
 	// A STORE THAT HAS STOPPED ANSWERING IS ASKED AGAIN NEXT PASS, inside the window,
@@ -165,20 +163,19 @@ func (s *CacheService) publishDeferred(
 		if err := s.persistSession(session); err != nil {
 			return false, err
 		}
-		candidate, err := s.snapshotNamed(ctx, attachment.Volume, &journal.CandidateName, &journal.Unsettled,
-			persist)
+		candidate, err := s.snapshotNamed(ctx, session, attachment.Volume, &journal.CandidateName, &journal.Unsettled)
 		s.countedPublication(session.instance, "a cache snapshot", err)
 		if errors.Is(err, storecontract.ErrVolumeGone) {
 			// NOTHING IS LEFT TO RETRY: an earlier attempt's failure took the clone,
 			// and that failure is what was logged. Asking again until the window
 			// ended held the session open for it, and for nothing else.
-			return true, abandon("the volume is gone after an earlier failed snapshot")
+			return abandon("the volume is gone after an earlier failed snapshot")
 		}
 		// NOT RETRIED: the next snapshot would be told the volume is fine.
 		if writesLost(err) {
 			attachment.WritesLost = true
 
-			return true, abandon(fmt.Sprintf("%s: %v", errWritesLost, err))
+			return abandon(fmt.Sprintf("%s: %v", errWritesLost, err))
 		}
 		if err != nil {
 			// RETRIED ON THE NEXT PASS. A failed Snapshot leaves the pointer
@@ -197,7 +194,7 @@ func (s *CacheService) publishDeferred(
 	}
 
 	if journal.Candidate == nil {
-		return true, abandon("the journal names no candidate to publish")
+		return abandon("the journal names no candidate to publish")
 	}
 
 	key := attachment.Volume.Key
@@ -214,7 +211,7 @@ func (s *CacheService) publishDeferred(
 			s.log.Warn("could not release a cache writer", "key", key, "error", err)
 		}
 
-		return true, abandon(reason)
+		return abandon(reason)
 	}
 	journal.Phase = phasePublishing
 	was, err := unsettle(&journal.Unsettled, persist)
@@ -247,7 +244,7 @@ func (s *CacheService) publishDeferred(
 			s.log.Warn("could not release a cache writer", "key", key, "error", err)
 		}
 
-		return true, abandon(refusal)
+		return abandon(refusal)
 	}
 	s.countedPublish(session.instance, err)
 	if err != nil {

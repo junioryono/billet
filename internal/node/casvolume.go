@@ -859,12 +859,11 @@ func (s *CacheService) releaseCASVolume(
 		journal = &publishJournal{}
 		hv.Journal = journal
 	}
-	// ITS CANDIDATE GOES WITH IT, unless a publication of it is unsettled: after the
-	// abandonment is recorded; again by a pass that finds it recorded and the name still
-	// there; and by the session's cleanup, which holds one that could not go now.
-	giveBack := func() {
-		s.giveBackOrHold(ctx, session, hv.Volume.Key, &journal.CandidateName, journal.Unsettled)
-	}
+	// ITS CANDIDATE GOES WITH IT, unless a publication of it is unsettled: held on the
+	// session once the abandonment is recorded, for the session's cleanup to give back
+	// after every writer is released; and held by a pass that finds the abandonment
+	// recorded and the name still there.
+	giveBack := func() { s.holdName(session, hv.Volume.Key, &journal.CandidateName, journal.Unsettled) }
 	abandon := func(reason string) (bool, error) {
 		journal.Phase, journal.Reason = phaseAbandoned, reason
 		s.log.Info("a cache publication was abandoned; the writes are discarded",
@@ -1034,8 +1033,7 @@ func (s *CacheService) mergeCASVolume(
 
 	// snapshot is one step of the publication, counted as every other is.
 	snapshot := func(volume storecontract.Volume) (storecontract.Candidate, error) {
-		candidate, err := s.snapshotNamed(ctx, volume, &hv.Journal.CandidateName, &hv.Journal.Unsettled,
-			func() error { return s.persistSession(session) })
+		candidate, err := s.snapshotNamed(ctx, session, volume, &hv.Journal.CandidateName, &hv.Journal.Unsettled)
 		s.countedPublication(session.instance, "a cache snapshot", err)
 
 		return candidate, err

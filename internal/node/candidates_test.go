@@ -28,8 +28,13 @@ type namingStore struct {
 	snapshotAs []string
 	discards   []string
 	discardErr error
-	// atSnapshot is told the name of each candidate as it is made.
-	atSnapshot func(name string)
+	// atSnapshot is told the name of each candidate as it is made, and atDiscard of each
+	// as it is given back; discardKeys and discardBounded are each discard's key and
+	// whether its context carried a deadline.
+	atSnapshot     func(name string)
+	atDiscard      func(name string)
+	discardKeys    []string
+	discardBounded []bool
 }
 
 func (s *namingStore) CandidateName(string) (string, error) {
@@ -52,10 +57,16 @@ func (s *namingStore) SnapshotAs(
 	return candidate, err
 }
 
-func (s *namingStore) DiscardCandidate(_ context.Context, _, name string) error {
+func (s *namingStore) DiscardCandidate(ctx context.Context, key, name string) error {
 	s.discards = append(s.discards, name)
+	s.discardKeys = append(s.discardKeys, key)
+	_, bounded := ctx.Deadline()
+	s.discardBounded = append(s.discardBounded, bounded)
 	// IN THE WRITERS' OWN LOG, so a test can say which came first.
 	s.writerEvents = append(s.writerEvents, "discard "+name)
+	if s.atDiscard != nil {
+		s.atDiscard(name)
+	}
 
 	return s.discardErr
 }

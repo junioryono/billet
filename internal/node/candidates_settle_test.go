@@ -61,22 +61,31 @@ func TestAnInlineCommitsRecordSaysItsPublicationIsUnsettledWhileItRuns(t *testin
 func TestAFailedGivingBackIsAskedAgainByTheSessionsCleanup(t *testing.T) {
 	t.Parallel()
 
-	storage := &failingDiscards{namingStore: &namingStore{fakeCacheStore: &fakeCacheStore{}}, failures: 1}
+	storage := &namingStore{fakeCacheStore: &fakeCacheStore{}}
 	service, token, instance := scopedService(t, provider.TrustUntrusted, defaultBranchCache(), nil, storage)
 	attachAndCommit(t, service, token)
 
+	// THE ABANDONMENT IS ON RECORD BEFORE ITS CANDIDATE IS GIVEN BACK, so no restart
+	// retries a candidate already gone: no record still calls the publication snapshotted.
+	abandonedFirst := false
+	storage.atDiscard = func(string) { abandonedFirst = !recorded(t, service, `"phase":"snapshotted"`) }
+
 	// ALLOWED FOR THE SNAPSHOT, BLOCKED ONCE THE WRITER IS TAKEN.
-	service.SetCachePolicy(&switchAfter{allowed: 1})
+	policy := &switchAfter{allowed: 1}
+	service.SetCachePolicy(policy)
 	endSession(t, service, instance, publishingAuthority())
 
 	if len(storage.snapshotAs) != 1 {
 		t.Fatalf("snapshots %v, want one", storage.snapshotAs)
 	}
 
-	name := storage.snapshotAs[0]
-	if !slices.Equal(storage.discards, []string{name, name}) {
-		t.Errorf("discards %v, want %s asked twice: the abandonment's, which failed, and the cleanup's", storage.discards,
-			name)
+	if got := policy.asked.Load(); got != 2 {
+		t.Fatalf("the kill switch was asked %d times, want before the snapshot and once the writer was taken", got)
+	}
+
+	if !slices.Equal(storage.discards, storage.snapshotAs) || !abandonedFirst {
+		t.Errorf("discards %v, abandonment on record first %t; want %v given back once, after its abandonment",
+			storage.discards, abandonedFirst, storage.snapshotAs)
 	}
 }
 
@@ -87,12 +96,16 @@ func TestASnapshotNeverReplacesAnUnsettledCandidate(t *testing.T) {
 
 	storage := &namingStore{fakeCacheStore: &fakeCacheStore{}}
 	service, _ := namingCacheService(t, storage)
+	session := service.sessionOf("billet-one")
 
 	name, unsettled := "cache-g-1796000000-000000000000000000000001", true
-	_, err := service.snapshotNamed(t.Context(), storecontract.Volume{Key: "k", Handle: "volume"}, &name,
-		&unsettled, func() error { return nil })
+	session.mu.Lock()
+	_, err := service.snapshotNamed(t.Context(), session, storecontract.Volume{Key: "k", Handle: "volume"}, &name,
+		&unsettled)
+	session.mu.Unlock()
 
-	if err == nil || len(storage.snapshotAs) != 0 || len(storage.discards) != 0 ||
+	if err == nil || !strings.Contains(err.Error(), "an earlier candidate's publication is unsettled") ||
+		len(storage.snapshotAs) != 0 || len(storage.discards) != 0 || len(session.candidates) != 0 ||
 		name != "cache-g-1796000000-000000000000000000000001" || !unsettled {
 		t.Errorf("snapshotNamed = %v, snapshots %v, discards %v, name %q unsettled %t; want it refused and "+
 			"the unsettled name kept", err, storage.snapshotAs, storage.discards, name, unsettled)
@@ -104,32 +117,39 @@ func TestASnapshotNeverReplacesAnUnsettledCandidate(t *testing.T) {
 func TestARecordWithAnUnreadableHeldCandidateIsRefused(t *testing.T) {
 	t.Parallel()
 
-	dir := t.TempDir()
-	service, _, _ := scopedServiceIn(t, dir, provider.TrustTrusted, defaultBranchCache(), &fakeCacheStore{})
+	for name, held := range map[string]string{"none at all": `null`, "no key": `{"key":" ","name":"x"}`} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
 
-	entries, err := os.ReadDir(service.stateDir)
-	if err != nil || len(entries) != 1 {
-		t.Fatalf("records %v, %v; want one", entries, err)
-	}
+			dir := t.TempDir()
+			service, _, _ := scopedServiceIn(t, dir, provider.TrustTrusted, defaultBranchCache(), &fakeCacheStore{})
 
-	path := filepath.Join(service.stateDir, entries[0].Name())
-	body, err := os.ReadFile(path)
-	if err != nil {
-		t.Fatalf("read the record: %v", err)
-	}
+			entries, err := os.ReadDir(service.stateDir)
+			if err != nil || len(entries) != 1 {
+				t.Fatalf("records %v, %v; want one", entries, err)
+			}
 
-	body = bytes.Replace(body, []byte(`{"token"`), []byte(`{"candidates":[null],"token"`), 1)
-	if !bytes.Contains(body, []byte(`"candidates":[null]`)) {
-		t.Fatalf("the record was not changed: %s", body)
-	}
+			path := filepath.Join(service.stateDir, entries[0].Name())
+			body, err := os.ReadFile(path)
+			if err != nil {
+				t.Fatalf("read the record: %v", err)
+			}
 
-	if err := os.WriteFile(path, body, 0o600); err != nil {
-		t.Fatalf("write the record: %v", err)
-	}
+			held := `"candidates":[` + held + `]`
+			body = bytes.Replace(body, []byte(`{"token"`), []byte(`{`+held+`,"token"`), 1)
+			if !bytes.Contains(body, []byte(held)) {
+				t.Fatalf("the record was not changed: %s", body)
+			}
 
-	_, err = NewCacheService("http://172.20.0.1:7718", "test-deployment", dir, &fakeCacheStore{},
-		&fakeVolumeAttacher{}, slog.New(slog.DiscardHandler))
-	if err == nil || !strings.Contains(err.Error(), "invalid cache candidate") {
-		t.Errorf("NewCacheService = %v, want the held candidate refused", err)
+			if err := os.WriteFile(path, body, 0o600); err != nil {
+				t.Fatalf("write the record: %v", err)
+			}
+
+			_, err = NewCacheService("http://172.20.0.1:7718", "test-deployment", dir, &fakeCacheStore{},
+				&fakeVolumeAttacher{}, slog.New(slog.DiscardHandler))
+			if err == nil || !strings.Contains(err.Error(), "invalid cache candidate") {
+				t.Errorf("NewCacheService = %v, want the held candidate refused", err)
+			}
+		})
 	}
 }
