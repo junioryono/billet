@@ -154,19 +154,6 @@ func latchFinish(path, attempt string, roots func(iofs.FileInfo) bool, now time.
 	return writeRootRecord(path, agentFinish{Attempt: attempt, At: now.UTC().Truncate(time.Second)})
 }
 
-// finishedOf is the finish latched at path, as the state service answers it: none where none is,
-// or it cannot be read.
-func finishedOf(path string, roots func(iofs.FileInfo) bool) (string, string) {
-	var f agentFinish
-
-	if path == "" || readRootRecord(path, roots, finishMembers, &f) != nil || !attemptRe.MatchString(f.Attempt) ||
-		f.At.IsZero() {
-		return "", ""
-	}
-
-	return f.Attempt, f.At.UTC().Truncate(time.Second).Format(time.RFC3339)
-}
-
 // lineageOf is attempt's lineage at path, and false where it names another attempt or cannot be
 // read: what it says of no other attempt is nothing.
 func lineageOf(path, attempt string, roots func(iofs.FileInfo) bool) (agentLineage, bool) {

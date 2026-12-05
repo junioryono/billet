@@ -252,8 +252,10 @@ type agentSupervisor struct {
 	// whose end was decided, settled one whose end was first seen while a settle held, and
 	// fresh the owner's attempt whose count was recorded as none.
 	seen, judged, settled, fresh string
-	up                           bool
-	upSince                      time.Time
+	// latchSaid is the attempt whose finish could not be latched, said once.
+	latchSaid string
+	up        bool
+	upSince   time.Time
 	// restarts is how many times in a row the supervisor has started the agent again, and
 	// pending the restart it is waiting to ask, or asked.
 	restarts int
@@ -508,8 +510,12 @@ func (s *agentSupervisor) judge(ctx context.Context, attempt string) {
 	// be latched starts nothing, and is judged again.
 	if req.Prompt != "" && finishedBefore(s.c.state, attempt) {
 		if err := latchFinish(s.finished, attempt, s.c.rootOnly, time.Now()); err != nil {
-			s.say(fmt.Sprintf("the scheduled run's finish could not be latched before its agent is started again: "+
-				"%v", err))
+			// SAID ONCE AN ATTEMPT, judged again every step.
+			if s.latchSaid != attempt {
+				s.latchSaid = attempt
+				s.say(fmt.Sprintf("the scheduled run's finish could not be latched before its agent is started "+
+					"again: %v", err))
+			}
 
 			return
 		}

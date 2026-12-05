@@ -133,6 +133,9 @@ type agentStartConfig struct {
 	// or may be, as the start read it under its lock: no run is told to go on over it.
 	finished    string
 	finishedRun bool
+	// promptAsked is a scheduled run's agent this start replaced having recorded anything, so its
+	// prompt was asked; no begin of this start asks it again (#1464).
+	promptAsked bool
 }
 
 // defaultAgentPrompt is where a start leaves its scheduled run's prompt, root's, for the
@@ -963,7 +966,7 @@ func beginAttemptAs(ctx context.Context, c agentStartConfig, warn io.Writer) (ag
 			}
 		}
 
-		if rec.State != guestagentstate.StateNone && !c.resume {
+		if c.promptAsked = c.promptAsked || rec.State != guestagentstate.StateNone; c.promptAsked && !c.resume {
 			c.prompt = ""
 		}
 	}
@@ -1230,7 +1233,7 @@ func startAndWatch(c agentStartConfig, start func(agentStartConfig) (agentStartC
 	// WHAT THE FIRST ATTEMPT BEGAN AS IS KEPT (#1464): a run its begin found finished, or may be, is
 	// told neither to go on nor its prompt by the fallback after it.
 	began, attempt, err := start(c)
-	c.finishedRun = c.finishedRun || began.finishedRun
+	c.finishedRun, c.promptAsked = c.finishedRun || began.finishedRun, c.promptAsked || began.promptAsked
 
 	if err != nil {
 		return err
@@ -1284,7 +1287,7 @@ func startAndWatch(c agentStartConfig, start func(agentStartConfig) (agentStartC
 		// as one is sent: a scheduled run's is begun with it now, its first asking (#1464), but never
 		// an owner's start's, whose words promise it never asks the prompt again (#1462).
 		c.resume, c.beganHere, c.continued, c.replaced, c.prompt = false, false, false, true, ""
-		if c.task != "" && !c.owner && !c.finishedRun {
+		if c.task != "" && !c.owner && !c.finishedRun && !c.promptAsked {
 			c.prompt = c.task
 		}
 		_, _ = fmt.Fprintf(stderr, "the agent ended as it resumed conversation %s, which this guest began and "+
@@ -1662,7 +1665,7 @@ func agentAnswer(c agentServeConfig) func(context.Context) guestagentstate.Answe
 
 		// A FINISH LATCHED BEFORE ITS AGENT WAS STARTED AGAIN (#1464), whatever attempt runs now. ONE THAT
 		// CANNOT BE READ MAY SAY THE RUN FINISHED: nothing is told of the session or the record then, but a
-		// finished the attempt that runs recorded itself.
+		// finished the attempt that runs recorded itself; its restarts and its owner's start are kept.
 		if c.finished != "" {
 			switch attempt, at, err := latchedFinishAt(c.finished, c.rootOnly); {
 			case err != nil && a.State != guestagentstate.StateFinished:

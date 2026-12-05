@@ -836,9 +836,9 @@ func TestAScheduledRunsFallbacksGoOnWithItsTask(t *testing.T) {
 
 	for name, c := range map[string]struct {
 		start agentStartConfig
-		// finds is a finish the first attempt's begin found; continued, resume and prompt are the
-		// second attempt's start.
-		finds             bool
+		// finds is a finish the first attempt's begin found, and asked a record it found of the agent
+		// it replaced; continued, resume and prompt are the second attempt's start.
+		finds, asked      bool
 		continued, resume bool
 		prompt            string
 	}{
@@ -847,6 +847,9 @@ func TestAScheduledRunsFallbacksGoOnWithItsTask(t *testing.T) {
 			conversation: id, task: task, prompt: task}, finds: true, resume: true},
 		"a scheduled run's resume never kept, its first begin finding a finish": {start: agentStartConfig{
 			conversation: id, task: task, resume: true, beganHere: true, continued: true}, finds: true},
+		// AN AGENT A HOOK RECORDED WAS ASKED ITS PROMPT, and its resume is never begun again with it.
+		"a scheduled run's resume never kept, its replaced agent having recorded": {start: agentStartConfig{
+			conversation: id, task: task, resume: true, beganHere: true, continued: true}, asked: true},
 		"a scheduled run's begin refused": {start: agentStartConfig{conversation: id, task: task, prompt: task},
 			resume: true, continued: true},
 		"an owner's begin refused": {start: agentStartConfig{conversation: id, task: task, owner: true},
@@ -875,6 +878,7 @@ func TestAScheduledRunsFallbacksGoOnWithItsTask(t *testing.T) {
 
 				began := cfg
 				began.finishedRun = began.finishedRun || c.finds && len(asked) == 1
+				began.promptAsked = began.promptAsked || c.asked && len(asked) == 1
 
 				return began, strconv.Itoa(len(asked) - 1), nil
 			}, func(agentStartConfig) (bool, error) {
