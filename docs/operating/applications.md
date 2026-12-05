@@ -194,14 +194,14 @@ An application learns what happened to its sessions and contexts from its events
 
 | Event | Told when |
 |---|---|
-| `session.started` | a session's start is proved: it runs, and its CDP endpoint may be reached |
+| `session.started` | a session's start is proved: with `state` `running` it runs and its CDP endpoint may be reached; with `state` `releasing` its release was asked while it started, and it never runs for its application |
 | `session.ended` | a session that ran ends, on its compute's proof; `release_reason` says why its release was asked |
 | `session.failed` | a session that never ran ends: its start was not proved, or nothing started |
 | `session.idle_timeout` | a session's release is asked because its idle timeout passed |
 | `context.saved` | a persisting session's save is made `ready`: its context restores it from now on |
 | `context.save_failed` | a persisting session that ran is released without its save; its context keeps the version it had |
 | `context.deleted` | a context is deleted |
-| `live_view.opened` | a live view's token opens a view of its session |
+| `live_view.opened` | a live view's token opens its first view of its session; a viewer reopening with the same token tells nothing more |
 | `context.needs_sign_in` | a context's sign-in has ended ([#1032](https://github.com/billet-dev/billet/issues/1032), which tells it) |
 | `webhook.test` | an operator tests the webhook; nothing happened |
 
@@ -231,14 +231,14 @@ The operator sets where an application's events are pushed: an application never
 
 ```console
 $ (umask 077; printf '%s' 'https://events.example.com/billet/hooks' > hook.url)
-$ (umask 077; set -o noclobber; billet applications webhook backend set --url-file "$PWD/hook.url" > backend-webhook.secret)
+$ (umask 077; set -o noclobber; billet applications webhook set backend --url-file "$PWD/hook.url" > backend-webhook.secret)
 Set application "backend"'s webhook. Its receivers verify each delivery's webhook-signature with this secret (the Standard Webhooks scheme).
 WARNING: this secret is shown once and never again. Store it now where the receiver reads it; ...
 ```
 
-The address must be https, or plain http to a literal loopback address. Both it and the signing secret are sealed in the ledger under the application's own data key, and nothing billet prints shows either: `billet applications webhook backend show` says whether one is set, by whom, and how its deliveries stand. `set` again replaces the address and makes a new secret; `rotate-secret` makes a new secret and keeps the old one signing beside it for 24 hours, so the receiver can move to it without missing a delivery; `remove` destroys both, gives up on what was still owed, and keeps the events for the stream. Removing the application removes its webhook too. A webhook needs a sealing key (`billet sealing key init`, [Sealing](sealing.md)).
+The address must be https, or plain http to a literal loopback address. Both it and the signing secret are sealed in the ledger under the application's own data key, and nothing billet prints shows either: `billet applications webhook show backend` says whether one is set, by whom, and how its deliveries stand. `set` again replaces the address and makes a new secret; `rotate-secret` makes a new secret and keeps the old one signing beside it for 24 hours, so the receiver can move to it without missing a delivery; `remove` destroys both, gives up on what was still owed, and keeps the events for the stream. Removing the application removes its webhook too. A webhook needs a sealing key (`billet sealing key init`, [Sealing](sealing.md)).
 
-`billet applications webhook backend test` tells the webhook a `webhook.test` event and waits up to 30 seconds (`--wait`) for its delivery's outcome; the controller sends it, so a control plane must be running.
+`billet applications webhook test backend` tells the webhook a `webhook.test` event and waits up to 30 seconds (`--wait`) for its delivery's outcome; the controller sends it, so a control plane must be running.
 
 ### Verifying a delivery
 
@@ -260,9 +260,9 @@ def verified(secret, headers, body):
 
 ### When a delivery fails
 
-A 2xx is delivered. A 4xx other than 429, or a redirect, which is never followed, is given up on at once. Anything else (a 429, a 5xx, a timeout, a connection refused) is tried again after 30 seconds, then a minute, doubling up to an hour, eight tries in all, about three hours, and then given up on. Each try is bounded at ten seconds, one request at a time to an application's webhook, and a failed try ends that webhook's turn until the next look five seconds on, so a webhook that hangs delays only its own events, and no session or context waits on it. Events are delivered in the order they were recorded, but a retry can land after a later event: order them by `seq`.
+A 2xx is delivered. A 4xx other than 429, or a redirect, which is never followed, is given up on at once. Anything else (a 429, a 5xx, a timeout, a connection refused) is tried again after 30 seconds, then a minute, doubling up to an hour, ten tries in all, about three hours, and then given up on. Each try is bounded at ten seconds and sent one at a time to an application's webhook. The control plane looks for what is owed every five seconds, the application owed longest first, and starts a turn for each that has none under way, at most sixteen at once and each at most thirty seconds long, without waiting for any: a webhook that is slow or hangs holds its own turn, never another application's events, and no session or context waits on it. A failed try ends its application's turn, so a webhook that does not answer is asked at most once a look. Before each send the control plane checks that the delivery is still owed to the webhook it opened, so a webhook removed or replaced in the middle of a turn is sent nothing more. Events are delivered in the order they were recorded, but a retry can land after a later event: order them by `seq`.
 
-What was given up on is reported: `billet applications webhook backend show` lists the recent ones with billet's own words for why (never anything the destination answered), `GET /api/v1/application` carries it under `webhook`, the control plane logs it, and `billet_application_webhook_deliveries{state}` counts it ([Metrics](metrics.md)). Anything missed can be read again from the stream while it is kept.
+What was given up on is reported: `billet applications webhook show backend` lists the recent ones with billet's own words for why (never anything the destination answered), `GET /api/v1/application` carries it under `webhook`, the control plane logs it, and `billet_application_webhook_deliveries{state}` counts it ([Metrics](metrics.md)). Anything missed can be read again from the stream while it is kept.
 
 ## Removing an application
 

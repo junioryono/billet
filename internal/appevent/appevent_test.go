@@ -2,6 +2,8 @@ package appevent
 
 import (
 	"bytes"
+	"encoding"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -88,10 +90,18 @@ func TestASecretIsReadBackAsItWasWritten(t *testing.T) {
 		t.Fatalf("a secret read back as %v, %v", again.Text() == s.Text(), err)
 	}
 
+	of := func(n int) string { return "whsec_" + base64.StdEncoding.EncodeToString(make([]byte, n)) }
+
 	for _, bad := range []string{"", "whsec_", "whsec_!!!!", "MfKQ9r8GKYqrTwjUPD8ILPZIo2LaLaSw", "whsec_AAAA",
-		"whsec_" + strings.Repeat("A", 100)} {
+		"whsec_" + strings.Repeat("A", 100), of(23), of(65)} {
 		if _, err := ParseSecret(bad); !errors.Is(err, ErrBadSecret) || strings.Contains(err.Error(), "MfKQ") {
 			t.Errorf("ParseSecret(%q) answered %v", bad, err)
+		}
+	}
+
+	for _, good := range []string{of(24), of(64)} {
+		if _, err := ParseSecret(good); err != nil {
+			t.Errorf("a secret of %d characters is refused: %v", len(good), err)
 		}
 	}
 }
@@ -113,12 +123,23 @@ func renderings(t *testing.T, v any) map[string]string {
 		t.Errorf("marshal: %v", err)
 	}
 
-	return map[string]string{
+	out := map[string]string{
 		"%v": fmt.Sprintf("%v", v), "%+v": fmt.Sprintf("%+v", v), "%#v": fmt.Sprintf("%#v", v),
 		"%s": fmt.Sprintf("%s", v), "%q": fmt.Sprintf("%q", v), "%x": fmt.Sprintf("%x", v),
 		"%d": fmt.Sprintf("%d", v), "%t": fmt.Sprintf("%t", v), "%p": fmt.Sprintf("%p", v),
 		"json": string(marshalled), "slog json": logged.String(), "slog text": text.String(),
 	}
+
+	if m, ok := v.(encoding.TextMarshaler); ok {
+		text, err := m.MarshalText()
+		if err != nil {
+			t.Errorf("MarshalText: %v", err)
+		}
+
+		out["text"] = string(text)
+	}
+
+	return out
 }
 
 func TestASecretIsNeverRendered(t *testing.T) {

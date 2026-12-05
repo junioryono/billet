@@ -224,13 +224,14 @@ func (q *Queries) InsertApplicationWebhook(ctx context.Context, arg InsertApplic
 }
 
 const insertApplicationWebhookDelivery = `-- name: InsertApplicationWebhookDelivery :exec
-INSERT INTO application_webhook_deliveries (event_id, application_id, state, next_at, created_at)
-VALUES ($1, $2, 'pending', $3, $4)
+INSERT INTO application_webhook_deliveries (event_id, application_id, event_type, state, next_at, created_at)
+VALUES ($1, $2, $3, 'pending', $4, $5)
 `
 
 type InsertApplicationWebhookDeliveryParams struct {
 	EventID       string
 	ApplicationID string
+	EventType     string
 	NextAt        string
 	CreatedAt     string
 }
@@ -239,6 +240,7 @@ func (q *Queries) InsertApplicationWebhookDelivery(ctx context.Context, arg Inse
 	_, err := q.db.ExecContext(ctx, insertApplicationWebhookDelivery,
 		arg.EventID,
 		arg.ApplicationID,
+		arg.EventType,
 		arg.NextAt,
 		arg.CreatedAt,
 	)
@@ -299,10 +301,11 @@ func (q *Queries) ListApplicationEventsAfter(ctx context.Context, arg ListApplic
 }
 
 const listApplicationsWithDueDeliveries = `-- name: ListApplicationsWithDueDeliveries :many
-SELECT DISTINCT application_id
+SELECT application_id
   FROM application_webhook_deliveries
  WHERE state = 'pending' AND next_at <= CAST($1 AS TEXT)
- ORDER BY application_id
+ GROUP BY application_id
+ ORDER BY MIN(next_at), application_id
  LIMIT CAST($2 AS BIGINT)
 `
 
@@ -311,7 +314,9 @@ type ListApplicationsWithDueDeliveriesParams struct {
 	MaxRows int64
 }
 
-// The applications owed a delivery now, bounded.
+// The applications owed a delivery now, the one owed longest first, bounded: an
+// application whose id sorts late is reached in its turn, never kept behind those that
+// are always owed something.
 func (q *Queries) ListApplicationsWithDueDeliveries(ctx context.Context, arg ListApplicationsWithDueDeliveriesParams) ([]string, error) {
 	rows, err := q.db.QueryContext(ctx, listApplicationsWithDueDeliveries, arg.Now, arg.MaxRows)
 	if err != nil {
@@ -389,10 +394,8 @@ func (q *Queries) ListDueApplicationWebhookDeliveries(ctx context.Context, arg L
 }
 
 const listFailedApplicationWebhookDeliveries = `-- name: ListFailedApplicationWebhookDeliveries :many
-SELECT d.event_id, CAST(COALESCE(l.event_type, '') AS TEXT) AS event_type, d.attempts, d.last_error,
-       d.settled_at
+SELECT d.event_id, d.event_type, d.attempts, d.last_error, d.settled_at
   FROM application_webhook_deliveries d
-  LEFT JOIN application_event_log l ON l.id = d.event_id
  WHERE d.application_id = $1 AND d.state = 'failed'
  ORDER BY d.settled_at DESC, d.event_id
  LIMIT CAST($2 AS BIGINT)
@@ -442,6 +445,27 @@ func (q *Queries) ListFailedApplicationWebhookDeliveries(ctx context.Context, ar
 	return items, nil
 }
 
+const markBrowserLiveViewOpened = `-- name: MarkBrowserLiveViewOpened :execrows
+UPDATE browser_live_views
+   SET opened_at = $1
+ WHERE view_id = $2 AND opened_at = ''
+`
+
+type MarkBrowserLiveViewOpenedParams struct {
+	OpenedAt string
+	ViewID   string
+}
+
+// Records a live view token's first open, once: no row is a token that opened before,
+// or none.
+func (q *Queries) MarkBrowserLiveViewOpened(ctx context.Context, arg MarkBrowserLiveViewOpenedParams) (int64, error) {
+	result, err := q.db.ExecContext(ctx, markBrowserLiveViewOpened, arg.OpenedAt, arg.ViewID)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected()
+}
+
 const nextApplicationEventSeq = `-- name: NextApplicationEventSeq :one
 
 UPDATE applications
@@ -489,7 +513,7 @@ func (q *Queries) ReadApplicationWebhook(ctx context.Context, applicationID stri
 }
 
 const readApplicationWebhookDelivery = `-- name: ReadApplicationWebhookDelivery :one
-SELECT event_id, application_id, state, attempts, next_at, last_error, created_at, settled_at
+SELECT event_id, application_id, event_type, state, attempts, next_at, last_error, created_at, settled_at
   FROM application_webhook_deliveries
  WHERE event_id = $1
 `
@@ -500,6 +524,7 @@ func (q *Queries) ReadApplicationWebhookDelivery(ctx context.Context, eventID st
 	err := row.Scan(
 		&i.EventID,
 		&i.ApplicationID,
+		&i.EventType,
 		&i.State,
 		&i.Attempts,
 		&i.NextAt,
@@ -598,4 +623,28 @@ func (q *Queries) UpdateApplicationWebhook(ctx context.Context, arg UpdateApplic
 		return 0, err
 	}
 	return result.RowsAffected()
+}
+
+const webhookDeliveryStillOwed = `-- name: WebhookDeliveryStillOwed :one
+SELECT CAST(COUNT(*) AS BIGINT)
+  FROM application_webhook_deliveries d
+  JOIN application_webhooks w ON w.application_id = d.application_id
+ WHERE d.event_id = $1 AND d.state = 'pending' AND w.version = $2
+   AND w.data_key_id = $3
+`
+
+type WebhookDeliveryStillOwedParams struct {
+	EventID   string
+	Version   int64
+	DataKeyID string
+}
+
+// Whether a delivery is still owed to the webhook it was opened at, by its version and
+// data key: what the loop asks before each send, so a webhook removed or replaced in the
+// middle of a batch is sent nothing more of it.
+func (q *Queries) WebhookDeliveryStillOwed(ctx context.Context, arg WebhookDeliveryStillOwedParams) (int64, error) {
+	row := q.db.QueryRowContext(ctx, webhookDeliveryStillOwed, arg.EventID, arg.Version, arg.DataKeyID)
+	var column_1 int64
+	err := row.Scan(&column_1)
+	return column_1, err
 }

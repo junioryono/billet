@@ -4,9 +4,13 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
+	"io"
 	"net/http"
+	"regexp"
 	"strconv"
 
+	"github.com/junioryono/billet/internal/appevent"
 	"github.com/junioryono/billet/internal/webauth"
 )
 
@@ -133,15 +137,8 @@ func (a *API) listEvents(w http.ResponseWriter, r *http.Request, g *webauth.Gran
 	out := EventList{Events: make([]EventResponse, 0, len(logged)), Next: strconv.FormatInt(after, 10)}
 
 	for _, e := range logged {
-		// THE BODY THE WEBHOOK IS SENT, read strictly: one billet did not write is
-		// could-not-tell, never a partial event.
-		var event EventResponse
-
-		dec := json.NewDecoder(bytes.NewReader(e.Payload))
-		dec.DisallowUnknownFields()
-
-		if err := dec.Decode(&event); err != nil || event.Seq != e.Seq ||
-			event.ApplicationID != g.Principal.ApplicationID {
+		event, ok := readEvent(e, g.Principal.ApplicationID)
+		if !ok {
 			a.writeRefusal(w, refuseEventsUnread)
 
 			return
@@ -152,6 +149,36 @@ func (a *API) listEvents(w http.ResponseWriter, r *http.Request, g *webauth.Gran
 	}
 
 	WriteJSON(w, http.StatusOK, out)
+}
+
+// idShape is billet's ids: 32 lower-case hexadecimal digits.
+var idShape = regexp.MustCompile(`^[0-9a-f]{32}$`)
+
+// readEvent is the body the webhook is sent, as the stream answers it: one JSON object and
+// nothing after it, of the application's own at its place, with an id and a type of the
+// event's shapes. A FIELD THIS BILLET DOES NOT KNOW IS LEFT OUT, never a refusal: a newer
+// billet adds fields, and an older one serving its stream after a rollback answers what it
+// knows rather than holding the stream at that event until its retention. Anything else
+// is could-not-tell, never a partial event.
+func readEvent(e LoggedEvent, applicationID string) (EventResponse, bool) {
+	var event EventResponse
+
+	dec := json.NewDecoder(bytes.NewReader(e.Payload))
+
+	if err := dec.Decode(&event); err != nil {
+		return EventResponse{}, false
+	}
+
+	if _, err := dec.Token(); !errors.Is(err, io.EOF) {
+		return EventResponse{}, false
+	}
+
+	if event.Seq != e.Seq || event.ApplicationID != applicationID || !idShape.MatchString(event.ID) ||
+		!appevent.Type(event.Type).Valid() {
+		return EventResponse{}, false
+	}
+
+	return event, true
 }
 
 // eventsPage reads a page's place and size: after a non-negative place, absent the start;

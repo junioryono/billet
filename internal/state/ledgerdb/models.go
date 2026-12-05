@@ -69,6 +69,7 @@ type ApplicationWebhook struct {
 type ApplicationWebhookDelivery struct {
 	EventID       string
 	ApplicationID string
+	EventType     string
 	State         string
 	Attempts      int64
 	NextAt        string

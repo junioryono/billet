@@ -297,7 +297,7 @@ type cdpLedger interface {
 	ApplicationKey(ctx context.Context, id string) (alloc.ApplicationKey, error)
 	BrowserViewAdmission(ctx context.Context, id string) (alloc.BrowserViewAdmission, error)
 	// OpenBrowserView is a live view's last admission and the record of its open (#1028).
-	OpenBrowserView(ctx context.Context, id, sessionID, computeID string) (browser.Session, error)
+	OpenBrowserView(ctx context.Context, applicationID, id, sessionID, computeID string) (browser.Session, error)
 	// The embed origins a session's viewer page may be framed by (#1026).
 	BrowserSessionEmbedOrigins(ctx context.Context, id string) ([]string, error)
 }
@@ -385,7 +385,7 @@ func (e *edgeBrowserCDP) OpenView(ctx context.Context, ref edge.ViewRef) (*edge.
 	// key without browser:contexts.
 	o, refused := e.openStream(ctx, ref.ApplicationID, ref.SessionID, kind, true, true,
 		func(open context.Context, computeID string) (browser.Session, *api.Refusal) {
-			s, err := e.a.OpenBrowserView(open, ref.ViewID, ref.SessionID, computeID)
+			s, err := e.a.OpenBrowserView(open, ref.ApplicationID, ref.ViewID, ref.SessionID, computeID)
 
 			switch {
 			case errors.Is(err, alloc.ErrBrowserLiveViewNotFound):

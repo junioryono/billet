@@ -18,6 +18,7 @@ const newestMigration = 121
 // undoApplicationEvents is what migration 121 added, taken back with its record; each
 // table's indexes go with it.
 var undoApplicationEvents = []string{
+	`ALTER TABLE browser_live_views DROP COLUMN opened_at`,
 	`DROP TABLE application_webhook_deliveries`,
 	`DROP TABLE application_webhooks`,
 	`DROP TABLE application_event_log`,

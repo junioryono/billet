@@ -8,8 +8,8 @@ import (
 )
 
 // ledgerAt75 is a ledger migrated to 75 and no further, so the next open applies
-// migration 76 and every one after it. rewindNewest takes back the newest, 120 (the
-// nodes' own address), and then 119 through 76 are undone.
+// migration 76 and every one after it. rewindNewest takes back the newest, 121
+// (applications' events), and then 120 through 76 are undone.
 //
 // IT REFUSES A NEWER BINARY, as rewindNewest does: a migration 122 would be the one
 // rewindNewest took back, and 121 would stay behind on a ledger this test still calls 75.

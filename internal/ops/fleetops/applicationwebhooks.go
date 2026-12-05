@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"context"
 	"errors"
+	"flag"
 	"fmt"
 	"io"
 	"net/url"
@@ -24,8 +25,9 @@ import (
 // file only its owner reads or from standard input, never an argument, and nothing the
 // commands print quotes any of it; its signing secret is printed once, on stdout alone.
 
-const webhookUsage = "usage: billet applications webhook <application> set (--url-file PATH | --url-stdin) | " +
-	"show [--json] | rotate-secret | remove | test [--wait DURATION]"
+const webhookUsage = "usage: billet applications webhook set <application> (--url-file PATH | --url-stdin) | " +
+	"webhook show <application> [--json] | webhook rotate-secret <application> | webhook remove <application> | " +
+	"webhook test <application> [--wait DURATION]"
 
 // The bounds of the webhook commands.
 const (
@@ -41,7 +43,7 @@ const (
 )
 
 func cmdApplicationsWebhook(ctx context.Context, env cli.Env, args []string) error {
-	if len(args) < 2 {
+	if len(args) == 0 {
 		return errors.New(webhookUsage)
 	}
 
@@ -55,22 +57,36 @@ func cmdApplicationsWebhook(ctx context.Context, env cli.Env, args []string) err
 		}
 	}
 
-	named, verb, rest := args[0], args[1], args[2:]
-
-	switch verb {
+	switch args[0] {
 	case "set":
-		return cmdWebhookSet(ctx, env, named, rest)
+		return cmdWebhookSet(ctx, env, args[1:])
 	case "show":
-		return cmdWebhookShow(ctx, env, named, rest)
+		return cmdWebhookShow(ctx, env, args[1:])
 	case "rotate-secret":
-		return cmdWebhookRotate(ctx, env, named, rest)
+		return cmdWebhookRotate(ctx, env, args[1:])
 	case "remove":
-		return cmdWebhookRemove(ctx, env, named, rest)
+		return cmdWebhookRemove(ctx, env, args[1:])
 	case "test":
-		return cmdWebhookTest(ctx, env, named, rest)
+		return cmdWebhookTest(ctx, env, args[1:])
 	}
 
-	return fmt.Errorf("unknown applications webhook command %q; try set, show, rotate-secret, remove or test", verb)
+	return fmt.Errorf("unknown applications webhook command %q; try set, show, rotate-secret, remove or test",
+		args[0])
+}
+
+// webhookApplication parses a webhook command's flags and its application's name, which
+// it requires.
+func webhookApplication(fs *flag.FlagSet, args []string) (string, error) {
+	named, err := cli.ParseWithName(fs, args)
+	if err != nil {
+		return "", err
+	}
+
+	if named == "" {
+		return "", errors.New(webhookUsage)
+	}
+
+	return named, nil
 }
 
 // looksLikeAddress says arg reads as a URL with a scheme and a host: what a webhook's
@@ -123,18 +139,18 @@ func printSecretOnce(env cli.Env, ap *alloc.Application, secret appevent.Secret,
 	fmt.Fprintf(env.Stderr, "%s application %s's webhook. Its receivers verify each delivery's webhook-signature "+
 		"with this secret (the Standard Webhooks scheme).\n", what, strconv.Quote(ap.Name))
 	fmt.Fprintln(env.Stderr, "WARNING: this secret is shown once and never again. Store it now where the receiver "+
-		"reads it; if it is lost, `billet applications webhook <application> rotate-secret` makes another.")
+		"reads it; if it is lost, `billet applications webhook rotate-secret <application>` makes another.")
 
 	if _, err := env.Stdout.Write([]byte(secret.Text() + "\n")); err != nil {
 		return fmt.Errorf("billet applications webhook: the secret was made, but it could not be written out, and "+
-			"billet shows it never again; make another with `billet applications webhook %s rotate-secret`: %w",
+			"billet shows it never again; make another with `billet applications webhook rotate-secret %s`: %w",
 			ap.ID, err)
 	}
 
 	return nil
 }
 
-func cmdWebhookSet(ctx context.Context, env cli.Env, named string, args []string) error {
+func cmdWebhookSet(ctx context.Context, env cli.Env, args []string) error {
 	cli.ReportBrokenPipes()
 
 	fs := cli.NewFlagSet("billet applications webhook set", env.Stdout)
@@ -142,12 +158,9 @@ func cmdWebhookSet(ctx context.Context, env cli.Env, named string, args []string
 	urlFile := fs.String("url-file", "", "read the webhook's address from this file, which only its owner may read")
 	urlStdin := fs.Bool("url-stdin", false, "read the webhook's address from standard input")
 
-	if err := fs.Parse(args); err != nil {
+	named, err := webhookApplication(fs, args)
+	if err != nil {
 		return err
-	}
-
-	if fs.NArg() != 0 {
-		return errors.New(webhookUsage)
 	}
 
 	// THE ADDRESS IS READ AND HELD TO ITS RULES BEFORE THE LEDGER IS OPENED.
@@ -190,18 +203,15 @@ func cmdWebhookSet(ctx context.Context, env cli.Env, named string, args []string
 	return printSecretOnce(env, &ap, secret, "Set")
 }
 
-func cmdWebhookRotate(ctx context.Context, env cli.Env, named string, args []string) error {
+func cmdWebhookRotate(ctx context.Context, env cli.Env, args []string) error {
 	cli.ReportBrokenPipes()
 
 	fs := cli.NewFlagSet("billet applications webhook rotate-secret", env.Stdout)
 	cfgPath := cli.AddConfigFlag(fs)
 
-	if err := fs.Parse(args); err != nil {
+	named, err := webhookApplication(fs, args)
+	if err != nil {
 		return err
-	}
-
-	if fs.NArg() != 0 {
-		return errors.New(webhookUsage)
 	}
 
 	cfg, err := config.Load(*cfgPath)
@@ -228,7 +238,7 @@ func cmdWebhookRotate(ctx context.Context, env cli.Env, named string, args []str
 	secret, err := app.RotateApplicationWebhookSecret(ctx, a, app.SealingRing(ctx, cfg, deployment, a), ap.ID,
 		operatorBy())
 	if errors.Is(err, alloc.ErrApplicationWebhookNotFound) {
-		return fmt.Errorf("application %s has no webhook; `billet applications webhook %s set` sets one",
+		return fmt.Errorf("application %s has no webhook; `billet applications webhook set %s` sets one",
 			strconv.Quote(ap.Name), ap.ID)
 	}
 
@@ -246,16 +256,13 @@ func cmdWebhookRotate(ctx context.Context, env cli.Env, named string, args []str
 	return nil
 }
 
-func cmdWebhookRemove(ctx context.Context, env cli.Env, named string, args []string) error {
+func cmdWebhookRemove(ctx context.Context, env cli.Env, args []string) error {
 	fs := cli.NewFlagSet("billet applications webhook remove", env.Stdout)
 	cfgPath := cli.AddConfigFlag(fs)
 
-	if err := fs.Parse(args); err != nil {
+	named, err := webhookApplication(fs, args)
+	if err != nil {
 		return err
-	}
-
-	if fs.NArg() != 0 {
-		return errors.New(webhookUsage)
 	}
 
 	_, a, closeDB, err := openApplications(ctx, env, *cfgPath, forWriting)
@@ -286,16 +293,17 @@ func cmdWebhookRemove(ctx context.Context, env cli.Env, named string, args []str
 	return nil
 }
 
-func cmdWebhookTest(ctx context.Context, env cli.Env, named string, args []string) error {
+func cmdWebhookTest(ctx context.Context, env cli.Env, args []string) error {
 	fs := cli.NewFlagSet("billet applications webhook test", env.Stdout)
 	cfgPath := cli.AddConfigFlag(fs)
 	wait := fs.Duration("wait", defaultTestWait, "how long to wait for the delivery's outcome; 0 waits not at all")
 
-	if err := fs.Parse(args); err != nil {
+	named, err := webhookApplication(fs, args)
+	if err != nil {
 		return err
 	}
 
-	if fs.NArg() != 0 || *wait < 0 {
+	if *wait < 0 {
 		return errors.New(webhookUsage)
 	}
 
@@ -319,6 +327,9 @@ func cmdWebhookTest(ctx context.Context, env cli.Env, named string, args []strin
 
 	deadline := time.Now().Add(*wait)
 
+	poll := time.NewTicker(testPoll)
+	defer poll.Stop()
+
 	for {
 		d, err := a.WebhookDeliveryOf(ctx, id)
 		if err != nil {
@@ -341,7 +352,7 @@ func cmdWebhookTest(ctx context.Context, env cli.Env, named string, args []strin
 			}
 
 			fmt.Fprintf(env.Stdout, "Not delivered within %s (%d tries so far).%s It is tried again on its "+
-				"schedule; `billet applications webhook %s show` says what became of it. Is a controller "+
+				"schedule; `billet applications webhook show %s` says what became of it. Is a controller "+
 				"running?\n", *wait, d.Attempts, why, ap.ID)
 
 			return nil
@@ -350,7 +361,7 @@ func cmdWebhookTest(ctx context.Context, env cli.Env, named string, args []strin
 		select {
 		case <-ctx.Done():
 			return ctx.Err()
-		case <-time.After(testPoll):
+		case <-poll.C:
 		}
 	}
 }
@@ -402,17 +413,14 @@ type failureJSON struct {
 	Why      string `json:"why"`
 }
 
-func cmdWebhookShow(ctx context.Context, env cli.Env, named string, args []string) error {
+func cmdWebhookShow(ctx context.Context, env cli.Env, args []string) error {
 	fs := cli.NewFlagSet("billet applications webhook show", env.Stdout)
 	cfgPath := cli.AddConfigFlag(fs)
 	asJSON := fs.Bool("json", false, "print the webhook as JSON")
 
-	if err := fs.Parse(args); err != nil {
+	named, err := webhookApplication(fs, args)
+	if err != nil {
 		return err
-	}
-
-	if fs.NArg() != 0 {
-		return errors.New(webhookUsage)
 	}
 
 	_, a, closeDB, err := openApplications(ctx, env, *cfgPath, forReading)

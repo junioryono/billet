@@ -61,16 +61,36 @@ UPDATE application_webhooks
 DELETE FROM application_webhooks WHERE application_id = @application_id;
 
 -- name: InsertApplicationWebhookDelivery :exec
-INSERT INTO application_webhook_deliveries (event_id, application_id, state, next_at, created_at)
-VALUES (@event_id, @application_id, 'pending', @next_at, @created_at);
+INSERT INTO application_webhook_deliveries (event_id, application_id, event_type, state, next_at, created_at)
+VALUES (@event_id, @application_id, @event_type, 'pending', @next_at, @created_at);
 
 -- name: ListApplicationsWithDueDeliveries :many
--- The applications owed a delivery now, bounded.
-SELECT DISTINCT application_id
+-- The applications owed a delivery now, the one owed longest first, bounded: an
+-- application whose id sorts late is reached in its turn, never kept behind those that
+-- are always owed something.
+SELECT application_id
   FROM application_webhook_deliveries
  WHERE state = 'pending' AND next_at <= CAST(@now AS TEXT)
- ORDER BY application_id
+ GROUP BY application_id
+ ORDER BY MIN(next_at), application_id
  LIMIT CAST(@max_rows AS BIGINT);
+
+-- name: WebhookDeliveryStillOwed :one
+-- Whether a delivery is still owed to the webhook it was opened at, by its version and
+-- data key: what the loop asks before each send, so a webhook removed or replaced in the
+-- middle of a batch is sent nothing more of it.
+SELECT CAST(COUNT(*) AS BIGINT)
+  FROM application_webhook_deliveries d
+  JOIN application_webhooks w ON w.application_id = d.application_id
+ WHERE d.event_id = @event_id AND d.state = 'pending' AND w.version = @version
+   AND w.data_key_id = @data_key_id;
+
+-- name: MarkBrowserLiveViewOpened :execrows
+-- Records a live view token's first open, once: no row is a token that opened before,
+-- or none.
+UPDATE browser_live_views
+   SET opened_at = @opened_at
+ WHERE view_id = @view_id AND opened_at = '';
 
 -- name: ListDueApplicationWebhookDeliveries :many
 -- What one application is owed now, in its stream's order, bounded. An event the log no
@@ -102,7 +122,7 @@ UPDATE application_webhook_deliveries
  WHERE application_id = @application_id AND state = 'pending';
 
 -- name: ReadApplicationWebhookDelivery :one
-SELECT event_id, application_id, state, attempts, next_at, last_error, created_at, settled_at
+SELECT event_id, application_id, event_type, state, attempts, next_at, last_error, created_at, settled_at
   FROM application_webhook_deliveries
  WHERE event_id = @event_id;
 
@@ -124,10 +144,8 @@ SELECT state, CAST(COUNT(*) AS BIGINT) AS deliveries
 -- name: ListFailedApplicationWebhookDeliveries :many
 -- One application's deliveries given up on, the most recent first, bounded, with each
 -- event's type: why its webhook is not hearing.
-SELECT d.event_id, CAST(COALESCE(l.event_type, '') AS TEXT) AS event_type, d.attempts, d.last_error,
-       d.settled_at
+SELECT d.event_id, d.event_type, d.attempts, d.last_error, d.settled_at
   FROM application_webhook_deliveries d
-  LEFT JOIN application_event_log l ON l.id = d.event_id
  WHERE d.application_id = @application_id AND d.state = 'failed'
  ORDER BY d.settled_at DESC, d.event_id
  LIMIT CAST(@max_rows AS BIGINT);

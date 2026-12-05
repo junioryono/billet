@@ -33,9 +33,14 @@
 --
 -- application_webhook_deliveries is what each event's webhook is owed, one row an
 -- event, written beside it only when its application had a webhook then: pending until
--- delivered, or failed after its attempts or at once on a refusal no try can change.
--- The partial indexes serve the loop's look for what is due and the retention of what
--- is settled.
+-- delivered, or failed after its attempts or at once on a refusal no try can change. It
+-- keeps its event's type, so a delivery given up on still says what it was after the log
+-- forgot its event. The partial indexes serve the loop's look for what is due and the
+-- retention of what is settled.
+--
+-- browser_live_views.opened_at is when a live view's token first opened a view: its
+-- live_view.opened event is told once a token, so a viewer that reconnects in a loop
+-- writes no event past its first.
 --
 -- Everything between the markers below is PUBLISHED BYTES; the prose is not.
 -- Reformat one tab and every ledger that applied this migration refuses to open.
@@ -83,6 +88,7 @@ CREATE TABLE application_webhooks (
 CREATE TABLE application_webhook_deliveries (
     event_id TEXT PRIMARY KEY NOT NULL,
     application_id TEXT NOT NULL,
+    event_type TEXT NOT NULL,
     state TEXT NOT NULL,
     attempts INTEGER NOT NULL DEFAULT 0 CHECK (attempts >= 0),
     next_at TEXT NOT NULL,
@@ -100,4 +106,8 @@ CREATE INDEX application_webhook_deliveries_due_idx ON application_webhook_deliv
 -- +billet:statement
 CREATE INDEX application_webhook_deliveries_settled_idx ON application_webhook_deliveries(settled_at)
     WHERE state <> 'pending'
+-- +billet:end
+
+-- +billet:statement
+ALTER TABLE browser_live_views ADD COLUMN opened_at TEXT NOT NULL DEFAULT ''
 -- +billet:end

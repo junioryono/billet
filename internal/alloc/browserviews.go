@@ -425,18 +425,18 @@ var ErrBrowserViewNotRunning = errors.New("alloc: the live view's session is not
 
 // OpenBrowserView is a live view's last admission and its record, in one transaction
 // (#1028): token id read with its session and its key, judged by the allocator's clock
-// (the token sessionID's, of a mode billet knows, opening now, minted by a key of its
-// application that stands, and the session running on computeID), and only once admitted
-// the session's use recorded and live_view.opened told to its application. A view this
-// refuses has no record, and one it admits has exactly one. It answers the session as the
-// transaction read it.
+// (application applicationID's token for session sessionID, of a mode billet knows,
+// opening now, minted by a key of its application that stands, and the session that
+// application's and running on computeID), and only once admitted the session's use
+// recorded and, on the token's first open, live_view.opened told to its application. A
+// view this refuses records nothing, and a token's first admitted view tells exactly one
+// event however often it reopens. It answers the session as the transaction read it.
 //
 // ErrBrowserLiveViewNotFound is every refusal of the token or its key, alike;
 // ErrBrowserViewNotRunning a session that is not running on computeID.
-func (a *Allocator) OpenBrowserView(ctx context.Context, id, sessionID, computeID string) (browser.Session,
-	error,
-) {
-	if !edgeSessionID.MatchString(id) {
+func (a *Allocator) OpenBrowserView(ctx context.Context, applicationID, id, sessionID, computeID string,
+) (browser.Session, error) {
+	if !edgeSessionID.MatchString(id) || !edgeSessionID.MatchString(applicationID) {
 		return browser.Session{}, ErrBrowserLiveViewNotFound
 	}
 
@@ -454,8 +454,8 @@ func (a *Allocator) OpenBrowserView(ctx context.Context, id, sessionID, computeI
 		v, k, s := &adm.View, &adm.Key, &adm.Session
 
 		switch {
-		case v.SessionID != sessionID || !v.Mode.Valid() || !v.OpensAt(now) || k.ApplicationID != v.ApplicationID ||
-			!k.StandsAt(now) || s.ApplicationID != v.ApplicationID:
+		case v.ApplicationID != applicationID || v.SessionID != sessionID || !v.Mode.Valid() || !v.OpensAt(now) ||
+			k.ApplicationID != v.ApplicationID || !k.StandsAt(now) || s.ApplicationID != v.ApplicationID:
 			return ErrBrowserLiveViewNotFound
 		case s.State != browser.StateRunning || s.ComputeID != computeID:
 			return fmt.Errorf("%w: session %s is %s", ErrBrowserViewNotRunning, s.ID, s.State)
@@ -467,6 +467,18 @@ func (a *Allocator) OpenBrowserView(ctx context.Context, id, sessionID, computeI
 		}
 
 		out = adm.Session
+
+		// TOLD ON THE TOKEN'S FIRST OPEN ALONE: a viewer that reconnects, which anyone holding
+		// the token may do in a loop, writes no event past it.
+		first, err := q.MarkBrowserLiveViewOpened(ctx, ledgerdb.MarkBrowserLiveViewOpenedParams{
+			OpenedAt: ts(now), ViewID: v.ID})
+		if err != nil {
+			return fmt.Errorf("alloc: record live view %s's open: %w", v.ID, err)
+		}
+
+		if first == 0 {
+			return nil
+		}
 
 		return a.appendEventTx(ctx, q, appevent.Event{ApplicationID: v.ApplicationID, Type: appevent.LiveViewOpened,
 			Data: appevent.Data{SessionID: s.ID, ViewID: v.ID, Mode: string(v.Mode)}})

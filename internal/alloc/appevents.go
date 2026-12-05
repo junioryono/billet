@@ -110,7 +110,7 @@ func (a *Allocator) appendEventIDTx(ctx context.Context, q state.WriteOps, e app
 	}
 
 	if err := q.InsertApplicationWebhookDelivery(ctx, ledgerdb.InsertApplicationWebhookDeliveryParams{
-		EventID: id, ApplicationID: e.ApplicationID, NextAt: ts(at), CreatedAt: ts(at),
+		EventID: id, ApplicationID: e.ApplicationID, EventType: string(e.Type), NextAt: ts(at), CreatedAt: ts(at),
 	}); err != nil {
 		return "", fmt.Errorf("alloc: owe application %s's webhook its %s event: %w", e.ApplicationID, e.Type, err)
 	}
@@ -617,6 +617,29 @@ func (a *Allocator) DueWebhookDeliveries(ctx context.Context, applicationID stri
 	return out, err
 }
 
+// WebhookDeliveryStillOwed says whether a delivery is still owed to its application's
+// webhook at version, under the data key dataKeyID: what the loop asks before each send, so
+// a webhook removed or replaced while a batch was sent is sent nothing more of it.
+func (a *Allocator) WebhookDeliveryStillOwed(ctx context.Context, eventID string, version int64, dataKeyID string,
+) (bool, error) {
+	var owed bool
+
+	err := a.db.View(ctx, func(tx querier) error {
+		n, err := state.ReadQueries(tx).WebhookDeliveryStillOwed(ctx, ledgerdb.WebhookDeliveryStillOwedParams{
+			EventID: eventID, Version: version, DataKeyID: dataKeyID,
+		})
+		if err != nil {
+			return fmt.Errorf("alloc: read webhook delivery %s: %w", eventID, err)
+		}
+
+		owed = n > 0
+
+		return nil
+	})
+
+	return owed, err
+}
+
 // RetryWebhookDelivery records a failed try of a delivery still owed, to be made again at
 // next.
 func (a *Allocator) RetryWebhookDelivery(ctx context.Context, eventID string, next time.Time, why string) error {
@@ -686,7 +709,7 @@ func (a *Allocator) WebhookDeliveryOf(ctx context.Context, eventID string) (Webh
 
 		out = WebhookDelivery{EventID: r.EventID, ApplicationID: r.ApplicationID, State: WebhookDeliveryState(r.State),
 			Attempts: r.Attempts, NextAt: parseStamp(r.NextAt), LastError: r.LastError,
-			CreatedAt: parseStamp(r.CreatedAt), SettledAt: endedStamp(r.SettledAt)}
+			CreatedAt: parseStamp(r.CreatedAt), SettledAt: endedStamp(r.SettledAt), EventType: appevent.Type(r.EventType)}
 
 		return nil
 	})
