@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"time"
 
+	"github.com/junioryono/billet/internal/appevent"
 	"github.com/junioryono/billet/internal/browser"
 	"github.com/junioryono/billet/internal/state"
 	"github.com/junioryono/billet/internal/state/ledgerdb"
@@ -385,27 +386,90 @@ func (a *Allocator) BrowserViewAdmission(ctx context.Context, id string) (Browse
 	var out BrowserViewAdmission
 
 	err := a.db.View(ctx, func(q querier) error {
-		r, err := state.ReadQueries(q).ReadBrowserViewAdmission(ctx, id)
+		var err error
+
+		out, err = viewAdmissionTx(ctx, state.ReadQueries(q), id)
+
+		return err
+	})
+
+	return out, err
+}
+
+// viewAdmissionTx reads token id, its session and its key in one statement.
+func viewAdmissionTx(ctx context.Context, q state.ReadOps, id string) (BrowserViewAdmission, error) {
+	r, err := q.ReadBrowserViewAdmission(ctx, id)
+
+	switch {
+	case errors.Is(err, sql.ErrNoRows):
+		return BrowserViewAdmission{}, ErrBrowserLiveViewNotFound
+	case err != nil:
+		return BrowserViewAdmission{}, fmt.Errorf("alloc: read live view %s's admission: %w", id, err)
+	}
+
+	return BrowserViewAdmission{
+		View: liveViewFrom(r.ViewID, r.SessionID, r.ApplicationID, r.KeyID, r.Mode, r.CreatedAt, r.ExpiresAt,
+			r.RevokedAt, r.RevokedBy),
+		Session: browser.Session{ID: r.SessionID, ApplicationID: r.SessionApplicationID,
+			State: browser.State(r.SessionState), ComputeID: r.SessionComputeID,
+			Request: browser.Request(r.SessionRequest)},
+		Key: ApplicationKey{ID: r.KeyID, ApplicationID: r.KeyApplicationID, CreatedAt: parseStamp(r.KeyCreatedAt),
+			ExpiresAt: expiryStamp(r.KeyExpiresAt), RevokedAt: endedStamp(r.KeyRevokedAt),
+			ApplicationRemovedAt: endedStamp(r.ApplicationRemovedAt)},
+	}, nil
+}
+
+// ErrBrowserViewNotRunning is a live view's admission whose session is not running on the
+// compute its stream was opened to.
+var ErrBrowserViewNotRunning = errors.New("alloc: the live view's session is not running there")
+
+// OpenBrowserView is a live view's last admission and its record, in one transaction
+// (#1028): token id read with its session and its key, judged by the allocator's clock
+// (the token sessionID's, of a mode billet knows, opening now, minted by a key of its
+// application that stands, and the session running on computeID), and only once admitted
+// the session's use recorded and live_view.opened told to its application. A view this
+// refuses has no record, and one it admits has exactly one. It answers the session as the
+// transaction read it.
+//
+// ErrBrowserLiveViewNotFound is every refusal of the token or its key, alike;
+// ErrBrowserViewNotRunning a session that is not running on computeID.
+func (a *Allocator) OpenBrowserView(ctx context.Context, id, sessionID, computeID string) (browser.Session,
+	error,
+) {
+	if !edgeSessionID.MatchString(id) {
+		return browser.Session{}, ErrBrowserLiveViewNotFound
+	}
+
+	var out browser.Session
+
+	err := a.db.Tx(ctx, func(tx *sql.Tx) error {
+		q := state.WriteQueries(tx)
+
+		adm, err := viewAdmissionTx(ctx, q, id)
+		if err != nil {
+			return err
+		}
+
+		now := a.now()
+		v, k, s := &adm.View, &adm.Key, &adm.Session
 
 		switch {
-		case errors.Is(err, sql.ErrNoRows):
+		case v.SessionID != sessionID || !v.Mode.Valid() || !v.OpensAt(now) || k.ApplicationID != v.ApplicationID ||
+			!k.StandsAt(now) || s.ApplicationID != v.ApplicationID:
 			return ErrBrowserLiveViewNotFound
-		case err != nil:
-			return fmt.Errorf("alloc: read live view %s's admission: %w", id, err)
+		case s.State != browser.StateRunning || s.ComputeID != computeID:
+			return fmt.Errorf("%w: session %s is %s", ErrBrowserViewNotRunning, s.ID, s.State)
 		}
 
-		out = BrowserViewAdmission{
-			View: liveViewFrom(r.ViewID, r.SessionID, r.ApplicationID, r.KeyID, r.Mode, r.CreatedAt, r.ExpiresAt,
-				r.RevokedAt, r.RevokedBy),
-			Session: browser.Session{ID: r.SessionID, ApplicationID: r.SessionApplicationID,
-				State: browser.State(r.SessionState), ComputeID: r.SessionComputeID,
-				Request: browser.Request(r.SessionRequest)},
-			Key: ApplicationKey{ID: r.KeyID, ApplicationID: r.KeyApplicationID, CreatedAt: parseStamp(r.KeyCreatedAt),
-				ExpiresAt: expiryStamp(r.KeyExpiresAt), RevokedAt: endedStamp(r.KeyRevokedAt),
-				ApplicationRemovedAt: endedStamp(r.ApplicationRemovedAt)},
+		if _, err := q.RecordBrowserSessionActivity(ctx, ledgerdb.RecordBrowserSessionActivityParams{
+			ID: s.ID, At: ts(now)}); err != nil {
+			return fmt.Errorf("alloc: record browser session %s's activity: %w", s.ID, err)
 		}
 
-		return nil
+		out = adm.Session
+
+		return a.appendEventTx(ctx, q, appevent.Event{ApplicationID: v.ApplicationID, Type: appevent.LiveViewOpened,
+			Data: appevent.Data{SessionID: s.ID, ViewID: v.ID, Mode: string(v.Mode)}})
 	})
 
 	return out, err

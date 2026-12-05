@@ -11,7 +11,7 @@ VALUES (@application_id, @name, @owner_id, @owner_login, @owner_type, @max_conte
 -- name: ReadApplication :one
 -- One application by its id, standing or removed.
 SELECT application_id, name, owner_id, owner_login, owner_type, max_contexts, max_concurrent_sessions,
-       max_sessions_per_minute, created_at, created_by, removed_at, removed_by, embed_origins
+       max_sessions_per_minute, created_at, created_by, removed_at, removed_by, embed_origins, event_seq
   FROM applications
  WHERE application_id = @application_id;
 
@@ -19,7 +19,7 @@ SELECT application_id, name, owner_id, owner_login, owner_type, max_contexts, ma
 -- The standing application a name names: at most one, which the partial unique
 -- index holds.
 SELECT application_id, name, owner_id, owner_login, owner_type, max_contexts, max_concurrent_sessions,
-       max_sessions_per_minute, created_at, created_by, removed_at, removed_by, embed_origins
+       max_sessions_per_minute, created_at, created_by, removed_at, removed_by, embed_origins, event_seq
   FROM applications
  WHERE name = @name AND removed_at = '';
 
@@ -30,7 +30,7 @@ SELECT application_id, name, owner_id, owner_login, owner_type, max_contexts, ma
 -- it stands (0) or was removed (1), when it was made and its id. A first page
 -- passes a standing of -1, before every row.
 SELECT application_id, name, owner_id, owner_login, owner_type, max_contexts, max_concurrent_sessions,
-       max_sessions_per_minute, created_at, created_by, removed_at, removed_by, embed_origins
+       max_sessions_per_minute, created_at, created_by, removed_at, removed_by, embed_origins, event_seq
   FROM applications
  WHERE CASE WHEN removed_at = '' THEN 0 ELSE 1 END > CAST(@after_standing AS BIGINT)
     OR (CASE WHEN removed_at = '' THEN 0 ELSE 1 END = CAST(@after_standing AS BIGINT)

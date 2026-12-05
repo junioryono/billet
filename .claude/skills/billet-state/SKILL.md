@@ -65,6 +65,7 @@ Each invariant below is one line here and stated in full, with the incident or m
 - **Migration 118 carries scheduled workspaces: a schedule, its runs (one a scheduled slot, by a unique index) and a create's task, kept off the workspace's row (#1321).**
 - **Migration 115 carries the application a golden is built from: its declaration's canonical encoding, the whole commit it was read at and the file's digest, written once when the build is asked for (#518).**
 - **Migration 117 carries workspace shares: one row per grantee, a revocation a delete, and every grant, change and revocation audited (#1322).**
+- **Migration 121 carries applications' events: each told in the transaction of its change, numbered by a counter on its application's row, its webhook sealed and each delivery a row beside it (#1028).**
 
 Measured facts for this area, dated: [references/measured-facts.md](references/measured-facts.md).
 

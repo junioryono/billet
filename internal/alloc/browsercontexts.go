@@ -9,6 +9,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/junioryono/billet/internal/appevent"
 	"github.com/junioryono/billet/internal/browser"
 	"github.com/junioryono/billet/internal/state"
 	"github.com/junioryono/billet/internal/state/ledgerdb"
@@ -555,8 +556,15 @@ func (a *Allocator) deleteBrowserContext(ctx context.Context, applicationID, id,
 			detail = "the context is deleted; it had no data key"
 		}
 
-		return a.recordSealingEventTx(ctx, q, SealingEvent{Kind: SealingEventShred, Domain: browserContextsDomain,
-			Owner: id, Actor: by, Detail: detail})
+		if err := a.recordSealingEventTx(ctx, q, SealingEvent{Kind: SealingEventShred,
+			Domain: browserContextsDomain, Owner: id, Actor: by, Detail: detail}); err != nil {
+			return err
+		}
+
+		// ITS DELETION IS TOLD WHERE IT IS RECORDED (#1028), once: a context standing is
+		// deleted once.
+		return a.appendEventTx(ctx, q, appevent.Event{ApplicationID: row.ApplicationID, Type: appevent.ContextDeleted,
+			Data: appevent.Data{ContextID: id, ExternalID: row.ExternalID}})
 	})
 
 	return out, err
@@ -934,7 +942,10 @@ func (a *Allocator) MarkContextVersionReady(ctx context.Context, versionID strin
 			return fmt.Errorf("alloc: settle version %s: %w", v.ID, err)
 		}
 
-		return nil
+		// ITS SAVE IS TOLD WHERE IT IS MADE READY (#1028), once: a version leaves saving once.
+		return a.appendEventTx(ctx, q, appevent.Event{ApplicationID: c.ApplicationID, Type: appevent.ContextSaved,
+			Data: appevent.Data{SessionID: v.SessionID, ContextID: c.ID, ExternalID: c.ExternalID,
+				VersionID: v.ID}})
 	})
 	if err != nil {
 		return err
@@ -1032,26 +1043,66 @@ func (a *Allocator) failVersionTx(ctx context.Context, q state.WriteOps, version
 		return fmt.Errorf("alloc: read version %s: %w", versionID, err)
 	}
 
-	return lostSaveTx(ctx, q, v.SessionID, reason)
+	return a.lostSaveTx(ctx, q, v.SessionID, reason)
 }
 
 // lostSaveTx says on a persisting session that it is released without its save, and ends
 // its persisting: A LOSS IS DURABLE, so no later pass, and no successor controller with
 // another bound or contexts kept again, begins a save the session was told it lost; and
 // the context, whose writer it no longer is, may be written by another session at once.
-func lostSaveTx(ctx context.Context, q state.WriteOps, sessionID, reason string) error {
-	if _, err := q.EndBrowserSessionPersist(ctx, sessionID); err != nil {
+// A session that ran is told it lost its save once, where its persisting ends.
+func (a *Allocator) lostSaveTx(ctx context.Context, q state.WriteOps, sessionID, reason string) error {
+	ended, err := q.EndBrowserSessionPersist(ctx, sessionID)
+	if err != nil {
 		return fmt.Errorf("alloc: end session %s's persisting: %w", sessionID, err)
 	}
 
 	s, err := readSessionTx(ctx, q, sessionID)
-	if err != nil || s.Detail != "" {
+	if err != nil {
 		return err
+	}
+
+	if ended > 0 && !s.StartedAt.IsZero() {
+		if err := a.saveFailedTx(ctx, q, &s); err != nil {
+			return err
+		}
+	}
+
+	if s.Detail != "" {
+		return nil
 	}
 
 	s.Detail = browser.SaveLostDetail + reason
 
 	return setSessionTx(ctx, q, s)
+}
+
+// saveFailedTx tells session s's application that s, which ran, was released without its
+// save (#1028), in the transaction that ended its persisting: the session, its context and
+// the version that failed, never why, which may quote what a node or a store said.
+func (a *Allocator) saveFailedTx(ctx context.Context, q state.WriteOps, s *browser.Session) error {
+	data := appevent.Data{SessionID: s.ID, ContextID: s.ContextID}
+
+	v, err := q.ReadBrowserContextVersionOfSession(ctx, s.ID)
+
+	switch {
+	case err == nil && v.ContextID == s.ContextID:
+		data.VersionID = v.ID
+	case err != nil && !errors.Is(err, sql.ErrNoRows):
+		return fmt.Errorf("alloc: read session %s's version: %w", s.ID, err)
+	}
+
+	c, err := q.ReadBrowserContext(ctx, s.ContextID)
+
+	switch {
+	case err == nil && c.ApplicationID == s.ApplicationID:
+		data.ExternalID = c.ExternalID
+	case err != nil && !errors.Is(err, sql.ErrNoRows):
+		return fmt.Errorf("alloc: read session %s's context: %w", s.ID, err)
+	}
+
+	return a.appendEventTx(ctx, q, appevent.Event{ApplicationID: s.ApplicationID, Type: appevent.ContextSaveFailed,
+		Data: data})
 }
 
 // ReleasedWithoutSave records on a persisting session that it is released without its
@@ -1077,7 +1128,7 @@ func (a *Allocator) ReleasedWithoutSave(ctx context.Context, sessionID, reason s
 			return fmt.Errorf("alloc: fail session %s's save: %w", sessionID, err)
 		}
 
-		return lostSaveTx(ctx, q, sessionID, reason)
+		return a.lostSaveTx(ctx, q, sessionID, reason)
 	})
 }
 
@@ -1128,8 +1179,15 @@ func (a *Allocator) endPersistingTx(ctx context.Context, q state.WriteOps, s *br
 		return fmt.Errorf("alloc: read session %s's version: %w", s.ID, err)
 	}
 
-	if _, err := q.EndBrowserSessionPersist(ctx, s.ID); err != nil {
+	ended, err := q.EndBrowserSessionPersist(ctx, s.ID)
+	if err != nil {
 		return fmt.Errorf("alloc: end session %s's persisting: %w", s.ID, err)
+	}
+
+	if ended > 0 && !s.StartedAt.IsZero() {
+		if err := a.saveFailedTx(ctx, q, s); err != nil {
+			return err
+		}
 	}
 
 	s.Persist = false

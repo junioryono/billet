@@ -291,6 +291,13 @@ func edgeOptions(cfg *config.Config, a *alloc.Allocator, steering Steering, gete
 	// AN APPLICATION'S BROWSER SESSIONS where server.browsers runs them and the edge takes
 	// its keys (#1022): a session is an application's, and a person has none.
 	var apiOpts []api.Option
+
+	// AN APPLICATION'S EVENTS wherever the edge takes its keys (#1028), whether or not
+	// browser sessions still run here: what its sessions and contexts were told is kept.
+	if e.Applications != nil {
+		apiOpts = append(apiOpts, api.WithEvents(edgeApplications{a: a, now: time.Now}))
+	}
+
 	if e.Applications != nil && cfg.Server.Browsers != nil {
 		browsers, err := newEdgeBrowsers(cfg.Server.Browsers, a, steering.Browsers)
 		if err != nil {

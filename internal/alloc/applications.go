@@ -823,6 +823,12 @@ func (a *Allocator) RemoveApplication(ctx context.Context, id, by string) (int64
 			return err
 		}
 
+		// AND ITS WEBHOOK (#1028): removed, its data key shredded, and what it was still owed
+		// given up on, so nothing is sent for an application that no longer stands.
+		if _, err := a.removeWebhookTx(ctx, q, id, by, "its application was removed"); err != nil {
+			return err
+		}
+
 		return a.recordApplicationEventTx(ctx, q, id, application.EventRemoved, "", by,
 			strconv.FormatInt(revoked, 10)+" keys revoked")
 	})

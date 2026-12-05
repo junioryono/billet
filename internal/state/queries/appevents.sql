@@ -1,0 +1,138 @@
+-- Applications' events, their webhooks and what each webhook is owed (migration 121,
+-- #1028). Nothing here is a credential in the clear: a webhook's address and secrets are
+-- sealed before they are written.
+
+-- name: NextApplicationEventSeq :one
+-- Takes a standing application's next event number, in the transaction that records the
+-- event: no row for an application removed or never registered, which is told nothing.
+UPDATE applications
+   SET event_seq = event_seq + 1
+ WHERE application_id = @application_id AND removed_at = ''
+RETURNING event_seq;
+
+-- name: InsertApplicationEvent :exec
+INSERT INTO application_event_log (id, application_id, seq, event_type, at, payload)
+VALUES (@id, @application_id, @seq, @event_type, @at, @payload);
+
+-- name: ListApplicationEventsAfter :many
+-- One application's events after a place in its stream, in order, bounded: the pull
+-- stream's page.
+SELECT seq, id, event_type, at, payload
+  FROM application_event_log
+ WHERE application_id = @application_id AND seq > CAST(@after AS BIGINT)
+ ORDER BY seq
+ LIMIT CAST(@max_rows AS BIGINT);
+
+-- name: DeleteApplicationEventsBefore :execrows
+-- Forgets the events older than @before whose delivery is not still owed.
+DELETE FROM application_event_log
+ WHERE at < CAST(@before AS TEXT)
+   AND NOT EXISTS (SELECT 1 FROM application_webhook_deliveries d
+                    WHERE d.event_id = application_event_log.id AND d.state = 'pending');
+
+-- name: ReadApplicationWebhook :one
+SELECT application_id, version, data_key_id, sealed_url, sealed_secret, sealed_prior_secret, prior_until,
+       created_at, created_by, changed_at, changed_by
+  FROM application_webhooks
+ WHERE application_id = @application_id;
+
+-- name: CountApplicationWebhooks :one
+-- Whether an application has a webhook: what an event's transaction asks before it owes
+-- one a delivery.
+SELECT CAST(COUNT(*) AS BIGINT) FROM application_webhooks WHERE application_id = @application_id;
+
+-- name: InsertApplicationWebhook :exec
+INSERT INTO application_webhooks (application_id, version, data_key_id, sealed_url, sealed_secret,
+                                  sealed_prior_secret, prior_until, created_at, created_by, changed_at,
+                                  changed_by)
+VALUES (@application_id, @version, @data_key_id, @sealed_url, @sealed_secret, @sealed_prior_secret,
+        @prior_until, @created_at, @created_by, @changed_at, @changed_by);
+
+-- name: UpdateApplicationWebhook :execrows
+-- Replaces a webhook's sealed values, fenced on the version they were prepared from and
+-- the data key they were sealed under: no row is a webhook that moved meanwhile.
+UPDATE application_webhooks
+   SET version = @version, sealed_url = @sealed_url, sealed_secret = @sealed_secret,
+       sealed_prior_secret = @sealed_prior_secret, prior_until = @prior_until, changed_at = @changed_at,
+       changed_by = @changed_by
+ WHERE application_id = @application_id AND version = @prior_version AND data_key_id = @data_key_id;
+
+-- name: DeleteApplicationWebhook :execrows
+DELETE FROM application_webhooks WHERE application_id = @application_id;
+
+-- name: InsertApplicationWebhookDelivery :exec
+INSERT INTO application_webhook_deliveries (event_id, application_id, state, next_at, created_at)
+VALUES (@event_id, @application_id, 'pending', @next_at, @created_at);
+
+-- name: ListApplicationsWithDueDeliveries :many
+-- The applications owed a delivery now, bounded.
+SELECT DISTINCT application_id
+  FROM application_webhook_deliveries
+ WHERE state = 'pending' AND next_at <= CAST(@now AS TEXT)
+ ORDER BY application_id
+ LIMIT CAST(@max_rows AS BIGINT);
+
+-- name: ListDueApplicationWebhookDeliveries :many
+-- What one application is owed now, in its stream's order, bounded. An event the log no
+-- longer holds answers an empty payload, which is settled rather than owed for ever.
+SELECT d.event_id, d.attempts, CAST(COALESCE(l.payload, '') AS TEXT) AS payload,
+       CAST(COALESCE(l.seq, 0) AS BIGINT) AS seq
+  FROM application_webhook_deliveries d
+  LEFT JOIN application_event_log l ON l.id = d.event_id
+ WHERE d.application_id = @application_id AND d.state = 'pending' AND d.next_at <= CAST(@now AS TEXT)
+ ORDER BY CAST(COALESCE(l.seq, 0) AS BIGINT), d.event_id
+ LIMIT CAST(@max_rows AS BIGINT);
+
+-- name: RetryApplicationWebhookDelivery :execrows
+-- A try that may succeed if made again; only one still owed.
+UPDATE application_webhook_deliveries
+   SET attempts = attempts + 1, next_at = @next_at, last_error = @last_error
+ WHERE event_id = @event_id AND state = 'pending';
+
+-- name: SettleApplicationWebhookDelivery :execrows
+-- Ends a delivery, delivered or given up on, once: an answer stands.
+UPDATE application_webhook_deliveries
+   SET state = @state, attempts = attempts + 1, last_error = @last_error, settled_at = @settled_at
+ WHERE event_id = @event_id AND state = 'pending';
+
+-- name: FailApplicationWebhookDeliveriesOf :execrows
+-- Gives up on everything still owed to one application's webhook, with why.
+UPDATE application_webhook_deliveries
+   SET state = 'failed', last_error = @last_error, settled_at = @settled_at
+ WHERE application_id = @application_id AND state = 'pending';
+
+-- name: ReadApplicationWebhookDelivery :one
+SELECT event_id, application_id, state, attempts, next_at, last_error, created_at, settled_at
+  FROM application_webhook_deliveries
+ WHERE event_id = @event_id;
+
+-- name: CountApplicationWebhookDeliveriesOf :many
+-- How many of one application's deliveries are in each state.
+SELECT state, CAST(COUNT(*) AS BIGINT) AS deliveries
+  FROM application_webhook_deliveries
+ WHERE application_id = @application_id
+ GROUP BY state
+ ORDER BY state;
+
+-- name: CountApplicationWebhookDeliveries :many
+-- How many deliveries are in each state, every application's: the metric's gauge.
+SELECT state, CAST(COUNT(*) AS BIGINT) AS deliveries
+  FROM application_webhook_deliveries
+ GROUP BY state
+ ORDER BY state;
+
+-- name: ListFailedApplicationWebhookDeliveries :many
+-- One application's deliveries given up on, the most recent first, bounded, with each
+-- event's type: why its webhook is not hearing.
+SELECT d.event_id, CAST(COALESCE(l.event_type, '') AS TEXT) AS event_type, d.attempts, d.last_error,
+       d.settled_at
+  FROM application_webhook_deliveries d
+  LEFT JOIN application_event_log l ON l.id = d.event_id
+ WHERE d.application_id = @application_id AND d.state = 'failed'
+ ORDER BY d.settled_at DESC, d.event_id
+ LIMIT CAST(@max_rows AS BIGINT);
+
+-- name: DeleteSettledApplicationWebhookDeliveriesBefore :execrows
+-- Forgets deliveries settled before @before. One still owed is kept.
+DELETE FROM application_webhook_deliveries
+ WHERE state <> 'pending' AND settled_at < CAST(@before AS TEXT);

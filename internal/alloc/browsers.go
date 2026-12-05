@@ -8,6 +8,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/junioryono/billet/internal/appevent"
 	"github.com/junioryono/billet/internal/browser"
 	"github.com/junioryono/billet/internal/state"
 	"github.com/junioryono/billet/internal/state/ledgerdb"
@@ -312,7 +313,10 @@ func (a *Allocator) MarkBrowserStarted(ctx context.Context, id string, epoch int
 		s.RestoreMillis, s.StartMillis = max(started.RestoreMillis, 0), max(started.StartMillis, 0)
 		s.StartedAt, s.LastActivity = at, at
 
-		return nil
+		// ITS START IS TOLD IN THE TRANSACTION THAT RECORDS IT (#1028), once: a session moves
+		// out of starting only here.
+		return a.appendEventTx(ctx, q, appevent.Event{ApplicationID: s.ApplicationID, Type: appevent.SessionStarted,
+			Data: appevent.Data{SessionID: s.ID, ContextID: s.ContextID, State: string(s.State)}})
 	})
 }
 
@@ -340,7 +344,7 @@ func (a *Allocator) RequestBrowserRelease(ctx context.Context, id string, reason
 			return nil
 		}
 
-		err = a.moveSession(ctx, id, s.Epoch, func(_ state.WriteOps, s *browser.Session) error {
+		err = a.moveSession(ctx, id, s.Epoch, func(q state.WriteOps, s *browser.Session) error {
 			// A TIMEOUT ASKS ONLY WHILE ONE IS DUE, judged from the row this transaction holds:
 			// activity committed since the caller read the session moves it on, and the
 			// timeout recorded is the one due now, which may have changed meanwhile.
@@ -358,7 +362,15 @@ func (a *Allocator) RequestBrowserRelease(ctx context.Context, id string, reason
 				s.State = browser.StateReleasing
 			}
 
-			return nil
+			// AN IDLE TIMEOUT IS TOLD WHERE IT IS RECORDED (#1028): a release is asked once, and
+			// the first reason stands, so it is told at most once.
+			if reason != browser.ReleaseIdleTimeout {
+				return nil
+			}
+
+			return a.appendEventTx(ctx, q, appevent.Event{ApplicationID: s.ApplicationID,
+				Type: appevent.SessionIdleTimeout, Data: appevent.Data{SessionID: s.ID, ContextID: s.ContextID,
+					State: string(s.State), ReleaseReason: string(reason)}})
 		})
 		// A SESSION THAT MOVED MEANWHILE IS READ AGAIN, so a release asked while its start
 		// was being recorded is never lost.
@@ -559,7 +571,21 @@ func (a *Allocator) sessionEndedTx(ctx context.Context, q state.WriteOps, c work
 		return fmt.Errorf("alloc: forget session %s's live views: %w", s.ID, err)
 	}
 
-	return setSessionTx(ctx, q, s)
+	if err := setSessionTx(ctx, q, s); err != nil {
+		return err
+	}
+
+	// ITS END IS TOLD WITH ITS PROOF (#1028), once: a session is ended only here, and only
+	// from a state that is not already terminal. Its detail is never told: it may quote
+	// what its node answered.
+	ended := appevent.SessionEnded
+	if s.State == browser.StateFailed {
+		ended = appevent.SessionFailed
+	}
+
+	return a.appendEventTx(ctx, q, appevent.Event{ApplicationID: s.ApplicationID, Type: ended,
+		Data: appevent.Data{SessionID: s.ID, ContextID: s.ContextID, State: string(s.State),
+			ReleaseReason: string(s.Reason)}})
 }
 
 func readSessionTx(ctx context.Context, q state.ReadOps, id string) (browser.Session, error) {
