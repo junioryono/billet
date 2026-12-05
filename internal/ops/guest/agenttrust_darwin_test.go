@@ -17,3 +17,17 @@ func bumpChanged(t *testing.T, fi os.FileInfo) {
 
 	st.Ctimespec.Nsec++
 }
+
+// copyChanged gives to's stat the inode change time from's holds.
+func copyChanged(t *testing.T, to, from os.FileInfo) {
+	t.Helper()
+
+	dst, dok := to.Sys().(*syscall.Stat_t)
+	src, sok := from.Sys().(*syscall.Stat_t)
+
+	if !dok || !sok {
+		t.Fatalf("a stat's Sys is %T and %T, not *syscall.Stat_t", to.Sys(), from.Sys())
+	}
+
+	dst.Ctimespec = src.Ctimespec
+}

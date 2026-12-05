@@ -713,19 +713,15 @@ func startAdmitted(ctx context.Context, env cli.Env, c agentStartConfig, ticket 
 		}
 	}
 
-	// THE CHECKOUT'S FOLDER TRUST (#1520), recorded as the account before the start's first
-	// attempt, in the owner's home or, with none, the account's own, so the agent never asks its
-	// owner to trust the checkout billet chose; an unattended attempt that could not record it
-	// begins nothing, and a fallback attempt of the same start does not ask again.
-	trust := trustOnce(func(c agentStartConfig) error {
-		return trustBefore(ctx, c, account, env.Stderr, trustAsAccount)
-	})
+	// THE CHECKOUT'S FOLDER TRUST (#1520), recorded as the account once, before the start's
+	// attempts, in the owner's home or, with none, the account's own, so the agent never asks its
+	// owner to trust the checkout billet chose; an unattended start that could not record it begins
+	// nothing, and an attended one says why and starts its agent.
+	if err := trustBefore(ctx, c, account, env.Stderr, trustAsAccount); err != nil {
+		return err
+	}
 
 	if err := startAndWatch(c, func(c agentStartConfig) (string, error) {
-		if err := trust(c); err != nil {
-			return "", err
-		}
-
 		// EVERY ATTEMPT AN IDENTITY OF ITS OWN, the resume startAndWatch makes of a begin that
 		// ended as well as the first: its hooks record only under it, and the state service
 		// answers only a record of the attempt that runs now.

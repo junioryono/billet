@@ -75,7 +75,10 @@ const maxClaudeConfig = 64 << 20
 // trustBound bounds the account's trust command, from the start; trustSaidBound bounds what of
 // its standard error is kept; trustLaunchReserve is what a start keeps of its time for its
 // attempts, which a trust never spends: two launches and their watches, a begin and the resume a
-// begin that ended at once falls back to, and the wait for the begin's end between them; and
+// begin that ended at once falls back to, and the wait for the begin's end between them (a
+// fallback that ends at once too has failed its start whatever its end's record says, which a cut
+// wait only words otherwise, so its own wait is not kept for, and the trust keeps time enough to
+// break a lock its holder died holding); and
 // trustWithinMargin is what of the time its caller gives it a trust keeps for its read, its write
 // and its release, never spent waiting for the lock, so it gives up in its own words, its lock let
 // go, before it is killed.
@@ -214,6 +217,12 @@ func trustCheckout(dir, checkout string, o trustOptions) (bool, error) {
 			o.beforePublish(try)
 		}
 
+		// NOT PAST ITS CALLER'S TIME, less half the margin kept for the write and the release, so it
+		// gives up in its own words, its lock let go, before it is killed.
+		if !o.lockBy.IsZero() && o.clock.now().After(o.lockBy.Add(trustWithinMargin/2)) {
+			return false, trustedBy(path, checkout, errTrustNoTime, o.maxSize)
+		}
+
 		pub := publisher(lock, path, read, o.syncDir)
 		if o.afterChecks != nil {
 			pub.afterChecks = func() { o.afterChecks(try) }
@@ -279,39 +288,82 @@ func readBack(path, checkout string, published error, maxSize int) (bool, error)
 	return true, nil
 }
 
-// trusts says raw (nil for an absent file) already trusts checkout, read as withTrust reads it
-// and refused where withTrust would refuse it, encoding nothing.
+// trusts says raw (nil for an absent file) already trusts checkout, encoding nothing. It reads as
+// Claude Code reads the one path it looks up, and refuses only what makes that path ambiguous: a
+// member of it named twice, or an object on it that is not one. A name elsewhere in the file that a
+// merge could not keep whole (another project's, U+FFFD in it) decides nothing here: a file that
+// trusts the checkout needs no merge.
 func trusts(raw []byte, present bool, checkout string) (bool, error) {
 	if !present {
 		return false, nil
 	}
 
-	top, err := objectOf(raw)
-	if err != nil {
+	projects, ok, err := memberOf(raw, "projects")
+	if err != nil || !ok {
 		return false, err
 	}
 
-	p, ok := top["projects"]
-	if !ok {
-		return false, nil
-	}
-
-	projects, err := objectOf(p)
-	if err != nil {
+	entry, ok, err := memberOf(projects, checkout)
+	if err != nil || !ok {
 		return false, err
 	}
 
-	e, ok := projects[checkout]
-	if !ok {
-		return false, nil
+	accepted, ok, err := memberOf(entry, "hasTrustDialogAccepted")
+
+	return ok && string(accepted) == "true", err
+}
+
+// memberOf is name's value in raw, which must be one JSON object, and whether it names it: refused
+// as errTrustUnreadable when raw is not one object or names name twice. Every other member is read
+// whole and passed over, whatever its name.
+func memberOf(raw []byte, name string) (json.RawMessage, bool, error) {
+	dec := json.NewDecoder(bytes.NewReader(raw))
+
+	if open, err := dec.Token(); err != nil || open != json.Delim('{') {
+		return nil, false, errTrustUnreadable
 	}
 
-	entry, err := objectOf(e)
-	if err != nil {
-		return false, err
+	var (
+		value json.RawMessage
+		found bool
+	)
+
+	for dec.More() {
+		key, err := dec.Token()
+		if err != nil {
+			return nil, false, errTrustUnreadable
+		}
+
+		k, ok := key.(string)
+		if !ok {
+			return nil, false, errTrustUnreadable
+		}
+
+		var v json.RawMessage
+		if err := dec.Decode(&v); err != nil {
+			return nil, false, errTrustUnreadable
+		}
+
+		if k != name {
+			continue
+		}
+
+		if found {
+			return nil, false, errTrustUnreadable
+		}
+
+		value, found = v, true
 	}
 
-	return string(entry["hasTrustDialogAccepted"]) == "true", nil
+	if end, err := dec.Token(); err != nil || end != json.Delim('}') {
+		return nil, false, errTrustUnreadable
+	}
+
+	if _, err := dec.Token(); !errors.Is(err, io.EOF) {
+		return nil, false, errTrustUnreadable
+	}
+
+	return value, found, nil
 }
 
 // modeOf is the mode a rewrite keeps: the file's own, or 0600 for a new one.
@@ -460,8 +512,9 @@ func takeClaudeLock(path string, clock trustClock, wait time.Duration) (*claudeL
 		// A LOCK LEFT BY A HOLDER THAT DIED (a VM stopped by SIGKILL while its agent wrote) is
 		// broken once this trust has seen it unchanged for trustLockStale, counted only between
 		// the end of the first look and the start of the latest, so a look that stalled proves
-		// nothing; anything at the name that is not a directory is never removed, and a break
-		// that failed waits like any held lock.
+		// nothing; the latest look breaks it only if it did not itself stall, since another may
+		// have broken and taken it meanwhile; anything at the name that is not a directory is never
+		// removed, and a break that failed waits like any held lock.
 		before := clock.now()
 		st, err := openedDir(path)
 		after := clock.now()
@@ -471,7 +524,8 @@ func takeClaudeLock(path string, clock trustClock, wait time.Duration) (*claudeL
 			seen = nil
 		case seen == nil || !sameStamp(seen, st):
 			seen, seenSince = st, after
-		case before.Sub(seenSince) >= trustLockStale && syscall.Rmdir(path) == nil:
+		case before.Sub(seenSince) >= trustLockStale && after.Sub(before) < trustLockMargin &&
+			syscall.Rmdir(path) == nil:
 			seen = nil
 
 			continue
@@ -514,8 +568,9 @@ func heldLock(path string, clock trustClock, asked time.Time) (*claudeLock, erro
 }
 
 // held says the lock is still this trust's, and sets its time again: its own directory at the
-// name, before and after the set, and the set landed less than trustLockStale less
-// trustLockMargin after the last, since until it lands the lock others see bears the last time.
+// name, before and after the set, and the set and that last look both done less than
+// trustLockStale less trustLockMargin after the last set, since until a set lands the lock others
+// see bears the last time, and a look that stalled says nothing of the time it took.
 func (l *claudeLock) held() bool {
 	if !l.ours() || !l.fresh() {
 		return false
@@ -523,7 +578,7 @@ func (l *claudeLock) held() bool {
 
 	at := l.clock.now()
 
-	if !l.setTime(at) || !l.fresh() || !l.ours() {
+	if !l.setTime(at) || !l.ours() || !l.fresh() {
 		return false
 	}
 
@@ -843,27 +898,6 @@ func trustCommand(ctx context.Context, c agentStartConfig, account agentUser) *e
 	cmd.WaitDelay = time.Second
 
 	return cmd
-}
-
-// trustOnce is ask, asked until it succeeds once: a start's fallback attempt never asks again what
-// its first recorded. One that failed is asked again by a later attempt only if the start went on
-// after it, which an unattended one never does.
-func trustOnce(ask func(agentStartConfig) error) func(agentStartConfig) error {
-	done := false
-
-	return func(c agentStartConfig) error {
-		if done {
-			return nil
-		}
-
-		if err := ask(c); err != nil {
-			return err
-		}
-
-		done = true
-
-		return nil
-	}
 }
 
 // trustAsAccount runs trustCommand within trustBound: the account's own trust.
