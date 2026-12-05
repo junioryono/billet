@@ -717,9 +717,10 @@ func startAdmitted(ctx context.Context, env cli.Env, c agentStartConfig, ticket 
 	// ended as well as the first: its hooks record only under it, and the state service
 	// answers only a record of the attempt that runs now.
 	if err := startAndWatch(c, func(c agentStartConfig) (string, error) {
-		// THE CHECKOUT'S FOLDER TRUST (#1520), recorded in the owner's home as the account before
-		// every attempt with a home, so the agent never asks its owner to trust the checkout
-		// billet chose; an unattended attempt that could not record it begins nothing.
+		// THE CHECKOUT'S FOLDER TRUST (#1520), recorded as the account before every attempt, in
+		// the owner's home or, with none, the account's own, so the agent never asks its owner to
+		// trust the checkout billet chose; an unattended attempt that could not record it begins
+		// nothing.
 		if err := trustBefore(ctx, c, account, env.Stderr, trustAsAccount); err != nil {
 			return "", err
 		}

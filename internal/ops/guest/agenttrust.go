@@ -44,15 +44,21 @@ import (
 // a write of Claude Code's made between the read and the publish is merged into, never
 // overwritten. A Claude Code writing without the lock in the publish's own instant may still
 // lose one, which the read-back sees only once it has, and the next start writes it again.
+//
+// WHAT IS AT A NAME IS JUDGED BY OPENING IT, never by a stat of the name alone: a home may be an
+// NFS mount, whose client answers a stat from its cache but revalidates what it opens (its
+// close-to-open consistency). CephFS's clients are coherent through the MDS's capabilities. An
+// EFS home's attribute cache under this lock is not measured.
 
-// The lock's bounds: a trust waits for the lock up to trustLockWait, past trustLockStale, so a
-// lock its holder died holding is broken within it; it breaks a lock it has seen unchanged
-// (the same directory, its time not set again) for trustLockStale by its own clock, never by
-// comparing its clock with the time a file server stamped; and it publishes only while it set
-// its own lock's time less than trustLockStale less trustLockMargin ago.
+// The lock's bounds: a trust waits for the lock up to trustLockWait, twice trustLockStale, so a
+// lock whose holder died at any moment of the wait is broken within it; it breaks a lock it has
+// seen unchanged (the same directory, its time and its inode's change time not set again) for
+// trustLockStale by its own clock, never by comparing its clock with the time a file server
+// stamped; and it publishes only while it set its own lock's time less than trustLockStale less
+// trustLockMargin ago.
 const (
-	trustLockWait   = 12 * time.Second
 	trustLockStale  = 10 * time.Second
+	trustLockWait   = 2 * trustLockStale
 	trustLockMargin = 2 * time.Second
 	trustLockPoll   = 100 * time.Millisecond
 )
@@ -65,8 +71,8 @@ const trustMerges = 3
 const maxClaudeConfig = 64 << 20
 
 // trustBound bounds the account's trust command, from the start; trustSaidBound bounds what of
-// its standard error is kept; and trustLaunchReserve is what an attended attempt keeps of its
-// start's time for its launch and its watch, which a trust never spends.
+// its standard error is kept; and trustLaunchReserve is what an attempt keeps of its start's
+// time for its launch and its watch, which a trust never spends.
 const (
 	trustBound         = 30 * time.Second
 	trustSaidBound     = 4 << 10
@@ -98,6 +104,9 @@ var (
 	errTrustLockLost = errors.New("the home's .claude.json lock was no longer this trust's to publish under")
 	// errTrustFileChanged is a file replaced since it was read, which is merged into again.
 	errTrustFileChanged = errors.New("the home's .claude.json changed since it was read")
+	// errTrustNoTime is an unattended attempt whose start has no time left for the trust and its
+	// launch: it begins nothing.
+	errTrustNoTime = errors.New("no time was left to record the checkout's trust and still start the agent")
 )
 
 // trustClock is what a trust's lock reads the time with and waits on: the one clock its tests
@@ -110,20 +119,27 @@ type trustClock struct {
 // realTrustClock is the wall clock, which Go reads monotonically.
 var realTrustClock = trustClock{now: time.Now, sleep: time.Sleep}
 
-// trustOptions are a trust's clock and, for its tests alone, what runs between a merge and its
-// publish.
+// trustOptions are a trust's clock (the zero value is the wall clock) and, for its tests alone,
+// what runs between a merge and its publish, and the directory's sync a publish ends with (nil
+// is durablefile's own).
 type trustOptions struct {
 	clock         trustClock
 	beforePublish func(try int)
+	syncDir       func(dir string) error
 }
 
 // trustCheckout records Claude Code's trust of exactly checkout in dir/.claude.json, merged
 // into what the file holds, under Claude Code's own lock, and answers whether it wrote. A file
 // that is absent becomes one holding the trust alone; one that cannot be read, or that billet
-// cannot merge into without changing it, is never written.
+// cannot merge into without changing it, is never written. One another trusted meanwhile, as
+// it gave up, is trusted, and answers no error.
 func trustCheckout(dir, checkout string, o trustOptions) (bool, error) {
 	if filepath.Clean(checkout) != checkout || !checkoutPathRe.MatchString(checkout) {
 		return false, errTrustNotCheckout
+	}
+
+	if o.clock.now == nil || o.clock.sleep == nil {
+		o.clock = realTrustClock
 	}
 
 	lock, err := takeClaudeLock(filepath.Join(dir, claudeConfigName+".lock"), o.clock)
@@ -156,12 +172,13 @@ func trustCheckout(dir, checkout string, o trustOptions) (bool, error) {
 			o.beforePublish(try)
 		}
 
-		_, ierr := publisher(lock, path, read).install(read != nil)(dir, claudeConfigName, modeOf(read),
-			func(w io.Writer) error {
-				_, err := w.Write(merged)
+		pub := publisher(lock, path, read, o.syncDir)
 
-				return err
-			})
+		_, ierr := pub.install(read != nil)(dir, claudeConfigName, modeOf(read), func(w io.Writer) error {
+			_, err := w.Write(merged)
+
+			return err
+		})
 
 		// A FILE THAT CHANGED SINCE IT WAS READ, OR APPEARED WHERE NONE WAS, IS MERGED INTO AGAIN,
 		// under the same lock.
@@ -170,12 +187,29 @@ func trustCheckout(dir, checkout string, o trustOptions) (bool, error) {
 				continue
 			}
 
-			return false, fmt.Errorf("the home's %s changed under the trust %d times: %w", claudeConfigName,
-				trustMerges, ierr)
+			return false, trustedBy(path, checkout, fmt.Errorf("the home's %s changed under the trust %d times: %w",
+				claudeConfigName, trustMerges, ierr))
+		}
+
+		// NOTHING PUBLISHED: what the file holds now is another's, never this trust's write.
+		if ierr != nil && !*pub.attempted {
+			return false, trustedBy(path, checkout, ierr)
 		}
 
 		return readBack(path, checkout, ierr)
 	}
+}
+
+// trustedBy is what a trust that published nothing answers: no error when the file holds the
+// trust by now, another's write, else why it published nothing.
+func trustedBy(path, checkout string, why error) error {
+	if raw, read, err := readClaudeConfig(path); err == nil && read != nil {
+		if _, missing, err := withTrust(raw, true, checkout); err == nil && !missing {
+			return nil
+		}
+	}
+
+	return why
 }
 
 // readBack is a publish's verdict, read back under the lock: written when the file holds the
@@ -210,15 +244,17 @@ func modeOf(read iofs.FileInfo) iofs.FileMode {
 }
 
 // trustPublisher publishes a merged file only while its trust's lock is its own and the file is
-// still the one it read.
+// still the one it read, and says whether it came to publish at all.
 type trustPublisher struct {
-	lock *claudeLock
-	path string
-	read iofs.FileInfo
+	lock      *claudeLock
+	path      string
+	read      iofs.FileInfo
+	attempted *bool
+	syncDir   func(dir string) error
 }
 
-func publisher(lock *claudeLock, path string, read iofs.FileInfo) trustPublisher {
-	return trustPublisher{lock: lock, path: path, read: read}
+func publisher(lock *claudeLock, path string, read iofs.FileInfo, syncDir func(string) error) trustPublisher {
+	return trustPublisher{lock: lock, path: path, read: read, attempted: new(bool), syncDir: syncDir}
 }
 
 // install is durablefile's install, its publish (the rename over a file that was read, or the
@@ -226,7 +262,7 @@ func publisher(lock *claudeLock, path string, read iofs.FileInfo) trustPublisher
 func (p trustPublisher) install(present bool) func(dir, name string, mode iofs.FileMode,
 	write func(io.Writer) error,
 ) (string, error) {
-	installer := durablefile.Installer{Rename: p.checked(os.Rename), Link: p.checked(os.Link)}
+	installer := durablefile.Installer{Rename: p.checked(os.Rename), Link: p.checked(os.Link), SyncDir: p.syncDir}
 	if present {
 		return installer.Install
 	}
@@ -246,20 +282,42 @@ func (p trustPublisher) checked(op func(from, to string) error) func(from, to st
 			return errTrustFileChanged
 		}
 
+		*p.attempted = true
+
 		return op(from, to)
 	}
 }
 
-// unchanged says the file at path is still the one read (by identity, size and time), or still
-// absent where none was read.
+// unchanged says the file at path is still the one read (by identity, size, time and its inode's
+// change time, judged on a fresh open), or still absent where none was read.
 func unchanged(path string, read iofs.FileInfo) bool {
-	now, err := os.Lstat(path)
+	f, _, err := regularfile.Open(path, regularfile.Options{NoFollow: true})
 
 	if read == nil {
+		if err == nil {
+			_ = f.Close()
+		}
+
 		return errors.Is(err, iofs.ErrNotExist)
 	}
 
-	return err == nil && os.SameFile(now, read) && now.Size() == read.Size() && now.ModTime().Equal(read.ModTime())
+	if err != nil {
+		return false
+	}
+	defer f.Close()
+
+	now, err := f.Stat()
+
+	return err == nil && sameStamp(now, read)
+}
+
+// sameStamp says a and b are one inode that has not changed between them: its identity, size,
+// time and change time.
+func sameStamp(a, b iofs.FileInfo) bool {
+	ac, aok := changedAt(a)
+	bc, bok := changedAt(b)
+
+	return os.SameFile(a, b) && a.Size() == b.Size() && a.ModTime().Equal(b.ModTime()) && aok == bok && ac == bc
 }
 
 // claudeLock is Claude Code's lock on its .claude.json as a trust holds it: the directory it
@@ -281,7 +339,8 @@ func takeClaudeLock(path string, clock trustClock) (*claudeLock, error) {
 	deadline := clock.now().Add(trustLockWait)
 
 	var (
-		// seen is another's lock as last seen, and since when it has not changed.
+		// seen is another's lock as last seen, and seenSince when it was first seen so, taken
+		// after that look: the span it is proved unchanged over ends before the latest look.
 		seen      iofs.FileInfo
 		seenSince time.Time
 	)
@@ -304,17 +363,20 @@ func takeClaudeLock(path string, clock trustClock) (*claudeLock, error) {
 		}
 
 		// A LOCK LEFT BY A HOLDER THAT DIED (a VM stopped by SIGKILL while its agent wrote) is
-		// broken once this trust has seen it unchanged for trustLockStale, and taken at once;
-		// anything at the name that is not a directory is never removed, and a break that
-		// failed waits like any held lock.
-		st, err := os.Lstat(path)
+		// broken once this trust has seen it unchanged for trustLockStale, counted only between
+		// the end of the first look and the start of the latest, so a look that stalled proves
+		// nothing; anything at the name that is not a directory is never removed, and a break
+		// that failed waits like any held lock.
+		before := clock.now()
+		st, err := openedDir(path)
+		after := clock.now()
 
 		switch {
-		case err != nil || !st.IsDir():
+		case err != nil:
 			seen = nil
-		case seen == nil || !os.SameFile(seen, st) || !seen.ModTime().Equal(st.ModTime()):
-			seen, seenSince = st, clock.now()
-		case clock.now().Sub(seenSince) >= trustLockStale && syscall.Rmdir(path) == nil:
+		case seen == nil || !sameStamp(seen, st):
+			seen, seenSince = st, after
+		case before.Sub(seenSince) >= trustLockStale && syscall.Rmdir(path) == nil:
 			seen = nil
 
 			continue
@@ -322,6 +384,17 @@ func takeClaudeLock(path string, clock trustClock) (*claudeLock, error) {
 
 		clock.sleep(trustLockPoll)
 	}
+}
+
+// openedDir is the directory at path as a fresh open of it, following no link, says it is.
+func openedDir(path string) (iofs.FileInfo, error) {
+	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_DIRECTORY|syscall.O_NOFOLLOW, 0)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+
+	return f.Stat()
 }
 
 // heldLock is the lock at path a mkdir just made, opened without following a link and proved
@@ -335,28 +408,30 @@ func heldLock(path string, clock trustClock, asked time.Time) (*claudeLock, erro
 	held, herr := dir.Stat()
 	now, nerr := os.Lstat(path)
 
-	if herr != nil || nerr != nil || !held.IsDir() || !os.SameFile(held, now) {
+	if err := errors.Join(herr, nerr); err != nil || !held.IsDir() || !os.SameFile(held, now) {
 		_ = dir.Close()
 
 		return nil, fmt.Errorf("the home's %s lock it took could not be told for the one it made: %w",
-			claudeConfigName, errors.Join(herr, nerr))
+			claudeConfigName, errors.Join(err, errTrustLockLost))
 	}
 
 	return &claudeLock{path: path, dir: dir, clock: clock, fresh: asked}, nil
 }
 
-// held sets the lock's time again and says it is still this trust's: its own directory at the
-// name, its time set less than trustLockStale less trustLockMargin ago, so no other has judged it
-// stale.
+// held says the lock is still this trust's, and sets its time again: its own directory at the
+// name, and its time set, by a set that did not itself stall past the bound, less than
+// trustLockStale less trustLockMargin ago, so no other has judged it stale.
 func (l *claudeLock) held() bool {
-	if l.clock.now().Sub(l.fresh) >= trustLockStale-trustLockMargin || !l.ours() {
+	if !l.ours() {
 		return false
 	}
 
 	at := l.clock.now()
-	tv := syscall.NsecToTimeval(at.UnixNano())
+	if at.Sub(l.fresh) >= trustLockStale-trustLockMargin {
+		return false
+	}
 
-	if err := syscall.Futimes(int(l.dir.Fd()), []syscall.Timeval{tv, tv}); err != nil {
+	if !l.setTime(at) || l.clock.now().Sub(at) >= trustLockStale-trustLockMargin {
 		return false
 	}
 
@@ -365,32 +440,42 @@ func (l *claudeLock) held() bool {
 	return true
 }
 
-// ours says the directory at the lock's name is the one this trust made, which its open
-// descriptor keeps from passing to any other.
+// setTime sets the held directory's time to at, through its own descriptor, which a server
+// answers only while that directory is still there.
+func (l *claudeLock) setTime(at time.Time) bool {
+	tv := syscall.NsecToTimeval(at.UnixNano())
+
+	return syscall.Futimes(int(l.dir.Fd()), []syscall.Timeval{tv, tv}) == nil
+}
+
+// ours says the directory at the lock's name, freshly opened, is the one this trust made, which
+// its open descriptor keeps from passing to any other.
 func (l *claudeLock) ours() bool {
 	held, herr := l.dir.Stat()
-	now, nerr := os.Lstat(l.path)
+	now, nerr := openedDir(l.path)
 
 	return herr == nil && nerr == nil && os.SameFile(held, now)
 }
 
-// release lets the lock go: its directory is removed only while it is still this trust's and
-// its time was set less than trustLockStale ago, so a lock another may have judged stale, and
-// taken, is never removed.
+// release lets the lock go: its directory is removed only while it is still this trust's, its
+// time was set less than trustLockStale ago, and its own descriptor can still set it, so a lock
+// another may have judged stale, and taken, is never removed.
 func (l *claudeLock) release() {
 	defer l.dir.Close()
 
-	if l.clock.now().Sub(l.fresh) < trustLockStale && l.ours() {
-		//nolint:errcheck // a lock that would not go is left to go stale, and is broken then as a
-		// holder's that died is.
-		syscall.Rmdir(l.path)
+	if !l.ours() || l.clock.now().Sub(l.fresh) >= trustLockStale || !l.setTime(l.clock.now()) {
+		return
 	}
+
+	//nolint:errcheck // a lock that would not go is left to go stale, and is broken then as a holder's that
+	// died is.
+	syscall.Rmdir(l.path)
 }
 
 // readClaudeConfig is the file at path and what it was when read, nil for a file that is not
 // there. A link, or anything but a regular file, is refused.
 func readClaudeConfig(path string) ([]byte, iofs.FileInfo, error) {
-	f, st, err := regularfile.Open(path, regularfile.Options{NoFollow: true})
+	f, _, err := regularfile.Open(path, regularfile.Options{NoFollow: true})
 
 	switch {
 	case errors.Is(err, iofs.ErrNotExist):
@@ -399,6 +484,12 @@ func readClaudeConfig(path string) ([]byte, iofs.FileInfo, error) {
 		return nil, nil, fmt.Errorf("read the home's %s: %w", claudeConfigName, err)
 	}
 	defer f.Close()
+
+	// WHAT WAS READ IS STAMPED BY THE DESCRIPTOR THAT READ IT, after its open.
+	st, err := f.Stat()
+	if err != nil {
+		return nil, nil, fmt.Errorf("read the home's %s: %w", claudeConfigName, err)
+	}
 
 	raw, err := io.ReadAll(io.LimitReader(f, maxClaudeConfig+1))
 	if err != nil {
@@ -536,8 +627,11 @@ func agentTrust(env cli.Env, args []string) error {
 		return err
 	}
 
-	if os.Geteuid() == 0 {
+	switch {
+	case os.Geteuid() == 0:
 		return errors.New("billet guest agent trust runs as the workspace's account, never root")
+	case !filepath.IsAbs(*dir) || filepath.Clean(*dir) != *dir:
+		return errors.New("--config is Claude Code's configuration directory, by its absolute, clean path")
 	}
 
 	wrote, err := trustCheckout(*dir, *checkout, trustOptions{clock: realTrustClock})
@@ -571,20 +665,21 @@ func trustConfigDir(c agentStartConfig, account agentUser) string {
 }
 
 // trustBefore is what one attempt does about the checkout's trust before it begins: it records it
-// through trust, and answers an error only when the attempt is unattended and could not, so that
-// attempt starts no agent. An attended attempt never spends on it the time its launch and watch
-// need (trustLaunchReserve): it skips the trust when none is left, and one that could not record
-// it says why on warn and goes on, its owner there to answer.
+// through trust, never spending on it the time the attempt's launch and watch need
+// (trustLaunchReserve). An unattended attempt that could not record it, or has no time left to,
+// answers an error and starts no agent; an attended one skips it when no time is left, says why
+// one it could not record failed, and goes on, its owner there to answer.
 func trustBefore(ctx context.Context, c agentStartConfig, account agentUser, warn io.Writer,
 	trust func(context.Context, agentStartConfig, agentUser) error,
 ) error {
-	if c.unattended() {
-		return trust(ctx, c, account)
-	}
-
 	if deadline, ok := ctx.Deadline(); ok {
-		left := time.Until(deadline) - trustLaunchReserve
-		if left <= 0 {
+		until := deadline.Add(-trustLaunchReserve)
+
+		if !time.Now().Before(until) {
+			if c.unattended() {
+				return errTrustNoTime
+			}
+
 			_, _ = fmt.Fprintln(warn, "no time was left to record the checkout's trust; the agent may ask its owner "+
 				"to trust the checkout")
 
@@ -593,13 +688,20 @@ func trustBefore(ctx context.Context, c agentStartConfig, account agentUser, war
 
 		var cancel context.CancelFunc
 
-		ctx, cancel = context.WithTimeout(ctx, left)
+		ctx, cancel = context.WithDeadline(ctx, until)
 		defer cancel()
 	}
 
-	if err := trust(ctx, c, account); err != nil {
-		_, _ = fmt.Fprintf(warn, "%v; the agent may ask its owner to trust the checkout\n", err)
+	err := trust(ctx, c, account)
+
+	switch {
+	case err == nil:
+		return nil
+	case c.unattended():
+		return err
 	}
+
+	_, _ = fmt.Fprintf(warn, "%v; the agent may ask its owner to trust the checkout\n", err)
 
 	return nil
 }
@@ -638,12 +740,16 @@ func trustWith(ctx context.Context, c agentStartConfig, account agentUser,
 	cmd := build(ctx, c, account)
 	cmd.Stderr = said
 
-	if err := cmd.Run(); err != nil {
-		return fmt.Errorf("record the checkout's trust: %w: %s", err, boundedText(strings.TrimSpace(said.String()),
-			400))
+	err := cmd.Run()
+	if err == nil {
+		return nil
 	}
 
-	return nil
+	if words := strings.TrimSpace(said.String()); words != "" {
+		return fmt.Errorf("record the checkout's trust: %w: %s", err, boundedText(words, 400))
+	}
+
+	return fmt.Errorf("record the checkout's trust: %w", err)
 }
 
 // cappedBuffer keeps at most limit bytes of what is written to it, taking the rest unkept. Its

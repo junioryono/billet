@@ -13,24 +13,37 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/junioryono/billet/internal/cli"
 )
 
 const trustedCheckout = "/work/acme/test"
 
-// realTrust is the options a deployment's trust runs with.
-var realTrust = trustOptions{clock: realTrustClock}
-
-// fakeTrustClock is a trust's clock that moves only when the lock sleeps or a test jumps it, so a
-// wait that does not sleep never ends and a test's bound catches it; onSleep runs at each sleep,
-// as a live holder of the lock sets its time.
+// fakeTrustClock is a trust's clock that moves only when the lock sleeps, when a test moves it,
+// or by jumps scripted for its readings, so a wait that does not sleep never ends and a test's
+// bound catches it. It starts on a microsecond, which is what a lock's time is set to. onSleep
+// runs at each sleep, as a live holder of the lock sets its time; jumpOn moves it by its value
+// as it is read for the time that key counts.
 type fakeTrustClock struct {
 	at      time.Time
 	slept   int
+	reads   int
+	jumpOn  map[int]time.Duration
 	onSleep func(now time.Time)
 }
 
+func newFakeTrustClock() *fakeTrustClock {
+	return &fakeTrustClock{at: time.Now().Truncate(time.Microsecond)}
+}
+
 func (f *fakeTrustClock) clock() trustClock {
-	return trustClock{now: func() time.Time { return f.at },
+	return trustClock{
+		now: func() time.Time {
+			f.reads++
+			f.at = f.at.Add(f.jumpOn[f.reads])
+
+			return f.at
+		},
 		sleep: func(d time.Duration) {
 			f.slept++
 			f.at = f.at.Add(d)
@@ -38,8 +51,13 @@ func (f *fakeTrustClock) clock() trustClock {
 			if f.onSleep != nil {
 				f.onSleep(f.at)
 			}
-		}}
+		},
+	}
 }
+
+// still is the options of a trust whose clock stands still unless it sleeps: a publish on a
+// slow host is never refused for the time a test took.
+func still() trustOptions { return trustOptions{clock: newFakeTrustClock().clock()} }
 
 // refreshing is an onSleep that sets lock's time to the clock's now, as a live holder of Claude
 // Code's lock does (2.1.331 sets its lock's time as it holds it, measured 2026-12-05).
@@ -81,6 +99,22 @@ func modeAt(t *testing.T, path string) os.FileMode {
 	}
 
 	return st.Mode().Perm()
+}
+
+// noStaging fails the test when dir holds a staged copy a publish left behind.
+func noStaging(t *testing.T, dir string) {
+	t.Helper()
+
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	for _, e := range entries {
+		if strings.HasPrefix(e.Name(), ".durable-") {
+			t.Errorf("a refused publish left its staged copy %s behind", e.Name())
+		}
+	}
 }
 
 // configOf is dir's .claude.json decoded, failing the test when it is not one object.
@@ -141,7 +175,7 @@ func TestAFreshHomeTrustsExactlyItsCheckout(t *testing.T) {
 
 	dir := t.TempDir()
 
-	wrote, err := trustCheckout(dir, trustedCheckout, realTrust)
+	wrote, err := trustCheckout(dir, trustedCheckout, still())
 	if err != nil || !wrote {
 		t.Fatalf("trustCheckout = %t, %v; want a write", wrote, err)
 	}
@@ -156,6 +190,15 @@ func TestAFreshHomeTrustsExactlyItsCheckout(t *testing.T) {
 
 	if _, err := os.Stat(filepath.Join(dir, claudeConfigName+".lock")); !errors.Is(err, os.ErrNotExist) {
 		t.Errorf("the lock is left behind: %v", err)
+	}
+}
+
+// A ZERO OPTIONS IS THE WALL CLOCK, never a nil function.
+func TestAZeroTrustOptionsIsTheWallClock(t *testing.T) {
+	t.Parallel()
+
+	if wrote, err := trustCheckout(t.TempDir(), trustedCheckout, trustOptions{}); err != nil || !wrote {
+		t.Errorf("trustCheckout with zero options = %t, %v; want a write", wrote, err)
 	}
 }
 
@@ -181,7 +224,7 @@ func TestATrustKeepsEverythingElseTheHomeHolds(t *testing.T) {
 
 	writeMode(t, path, before, 0o640)
 
-	if wrote, err := trustCheckout(dir, trustedCheckout, realTrust); err != nil || !wrote {
+	if wrote, err := trustCheckout(dir, trustedCheckout, still()); err != nil || !wrote {
 		t.Fatalf("trustCheckout = %t, %v; want a write", wrote, err)
 	}
 
@@ -220,7 +263,7 @@ func TestAnAlreadyTrustedCheckoutWritesNothing(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if wrote, err := trustCheckout(dir, trustedCheckout, realTrust); err != nil || wrote {
+	if wrote, err := trustCheckout(dir, trustedCheckout, still()); err != nil || wrote {
 		t.Fatalf("trustCheckout = %t, %v; want nothing written", wrote, err)
 	}
 
@@ -269,7 +312,7 @@ func TestAHomeBilletCannotMergeIntoIsNeverOverwritten(t *testing.T) {
 
 			writeMode(t, path, body, 0o600)
 
-			wrote, err := trustCheckout(dir, trustedCheckout, realTrust)
+			wrote, err := trustCheckout(dir, trustedCheckout, still())
 			if !errors.Is(err, errTrustUnreadable) || wrote {
 				t.Fatalf("trustCheckout = %t, %v; want errTrustUnreadable and nothing written", wrote, err)
 			}
@@ -282,31 +325,55 @@ func TestAHomeBilletCannotMergeIntoIsNeverOverwritten(t *testing.T) {
 }
 
 // A FILE THAT CHANGED BETWEEN THE READ AND THE PUBLISH IS MERGED INTO AGAIN, NEVER OVERWRITTEN:
-// a write of Claude Code's (or a file that appeared where none was) is kept beside the trust;
-// one that came already trusted is not written over; and a file that keeps changing is given
-// up on, its last writer's kept.
+// a write of Claude Code's renamed over it, one in place that changed its size or only its time,
+// or a file that appeared where none was, is kept beside the trust; one that came already
+// trusted is not written over, and is trusted; and a file that keeps changing is given up on,
+// its last writer's kept.
 func TestAFileThatChangedUnderTheTrustIsMergedIntoAgain(t *testing.T) {
 	t.Parallel()
 
+	renamed := func(body string) func(t *testing.T, path string) {
+		return func(t *testing.T, path string) { t.Helper(); replaceFile(t, path, body) }
+	}
+
 	for _, tc := range []struct {
 		name, before string
-		// changeOn are the tries before whose publish another writer replaces the file with
-		// theirs.
+		// change is another writer's, before the publish of each try in changeOn.
+		change   func(t *testing.T, path string)
 		changeOn []int
-		theirs   string
 		wrote    bool
-		wantErr  bool
+		wantErr  error
 		want     []string
 	}{
-		{name: "a present file changed", before: `{"mine":1}`, changeOn: []int{0}, theirs: `{"mine":1,"theirs":2}`,
-			wrote: true, want: []string{`"theirs":2`, `"mine":1`, `"hasTrustDialogAccepted":true`}},
-		{name: "an absent file appeared", changeOn: []int{0}, theirs: `{"theirs":2}`, wrote: true,
+		{name: "a present file replaced", before: `{"mine":1}`, change: renamed(`{"mine":1,"theirs":2}`),
+			changeOn: []int{0}, wrote: true, want: []string{`"theirs":2`, `"mine":1`, `"hasTrustDialogAccepted":true`}},
+		{name: "a present file rewritten in place, its size changed", before: `{"mine":1}`,
+			change: func(t *testing.T, path string) {
+				t.Helper()
+
+				if err := os.WriteFile(path, []byte(`{"mine":1,"theirs":22}`), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}, changeOn: []int{0}, wrote: true, want: []string{`"theirs":22`, `"hasTrustDialogAccepted":true`}},
+		{name: "a present file touched in place, its time alone changed", before: `{"mine":1}`,
+			change: func(t *testing.T, path string) {
+				t.Helper()
+
+				later := time.Now().Add(time.Hour)
+				if err := os.Chtimes(path, later, later); err != nil {
+					t.Fatal(err)
+				}
+			}, changeOn: []int{0}, wrote: true, want: []string{`"mine":1`, `"hasTrustDialogAccepted":true`}},
+		{name: "an absent file appeared", change: renamed(`{"theirs":2}`), changeOn: []int{0}, wrote: true,
 			want: []string{`"theirs":2`, `"hasTrustDialogAccepted":true`}},
-		{name: "it appeared trusted already", changeOn: []int{0},
-			theirs: `{"projects":{"/work/acme/test":{"hasTrustDialogAccepted":true}},"theirs":2}`,
-			want:   []string{`"theirs":2`, `"hasTrustDialogAccepted":true`}},
-		{name: "it keeps changing", before: `{"mine":1}`, changeOn: []int{0, 1, 2}, theirs: `{"theirs":3}`,
-			wantErr: true, want: []string{`{"theirs":3}`}},
+		{name: "it appeared trusted already",
+			change:   renamed(`{"projects":{"/work/acme/test":{"hasTrustDialogAccepted":true}},"theirs":2}`),
+			changeOn: []int{0}, want: []string{`"theirs":2`, `"hasTrustDialogAccepted":true`}},
+		{name: "it keeps changing", before: `{"mine":1}`, change: renamed(`{"theirs":3}`), changeOn: []int{0, 1, 2},
+			wantErr: errTrustFileChanged, want: []string{`{"theirs":3}`}},
+		{name: "it keeps changing, and another trusted it", before: `{"mine":1}`,
+			change:   renamed(`{"projects":{"/work/acme/test":{"hasTrustDialogAccepted":true}}}`),
+			changeOn: []int{0, 1, 2}, want: []string{`"hasTrustDialogAccepted":true`}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
@@ -318,22 +385,16 @@ func TestAFileThatChangedUnderTheTrustIsMergedIntoAgain(t *testing.T) {
 				writeMode(t, path, tc.before, 0o600)
 			}
 
-			o := realTrust
+			o := still()
 			o.beforePublish = func(try int) {
 				if slices.Contains(tc.changeOn, try) {
-					// A NEW FILE OF THEIRS, its time apart from the one read.
-					replaceFile(t, path, tc.theirs)
-
-					if err := os.Chtimes(path, time.Now().Add(time.Duration(try+1)*time.Second),
-						time.Now().Add(time.Duration(try+1)*time.Second)); err != nil {
-						t.Fatal(err)
-					}
+					tc.change(t, path)
 				}
 			}
 
 			wrote, err := trustCheckout(dir, trustedCheckout, o)
-			if wrote != tc.wrote || (err != nil) != tc.wantErr {
-				t.Fatalf("trustCheckout = %t, %v; want wrote %t and an error %t", wrote, err, tc.wrote, tc.wantErr)
+			if wrote != tc.wrote || !errors.Is(err, tc.wantErr) || (tc.wantErr == nil) != (err == nil) {
+				t.Fatalf("trustCheckout = %t, %v; want wrote %t and %v", wrote, err, tc.wrote, tc.wantErr)
 			}
 
 			raw, err := os.ReadFile(path)
@@ -347,59 +408,127 @@ func TestAFileThatChangedUnderTheTrustIsMergedIntoAgain(t *testing.T) {
 				}
 			}
 
-			if tc.wantErr && strings.Contains(string(raw), "hasTrustDialogAccepted") {
+			if tc.wantErr != nil && strings.Contains(string(raw), "hasTrustDialogAccepted") {
 				t.Errorf("a trust that gave up wrote over its last writer's file: %s", raw)
+			}
+
+			noStaging(t, dir)
+		})
+	}
+}
+
+// A TRUST WHOSE LOCK IS NO LONGER ITS OWN PUBLISHES NOTHING: once its hold has run to the margin
+// before another would call it stale (its own lock still let go, since none has yet), once it ran
+// as long as another calls a lock stale (left, since another may have taken it), or once another
+// has broken it and taken the name; over a file it read and over none, where its publish is a
+// link. One another trusted meanwhile is trusted, and it wrote nothing.
+func TestATrustThatLostItsLockPublishesNothing(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		name   string
+		before string
+		lose   func(t *testing.T, f *fakeTrustClock, dir string)
+		// lockLeft is whether the lock's name is still a directory after the trust lets go.
+		lockLeft bool
+		wantErr  error
+	}{
+		{name: "held to the margin", before: `{"mine":1}`, wantErr: errTrustLockLost,
+			lose: func(_ *testing.T, f *fakeTrustClock, _ string) { f.at = f.at.Add(trustLockStale - trustLockMargin) }},
+		{name: "held to the margin, no file", wantErr: errTrustLockLost,
+			lose: func(_ *testing.T, f *fakeTrustClock, _ string) { f.at = f.at.Add(trustLockStale - trustLockMargin) }},
+		{name: "held as long as another calls it stale", before: `{"mine":1}`, lockLeft: true,
+			wantErr: errTrustLockLost,
+			lose:    func(_ *testing.T, f *fakeTrustClock, _ string) { f.at = f.at.Add(trustLockStale) }},
+		{name: "broken and taken", before: `{"mine":1}`, lockLeft: true, wantErr: errTrustLockLost,
+			lose: brokenAndTaken},
+		{name: "broken and taken, no file", lockLeft: true, wantErr: errTrustLockLost, lose: brokenAndTaken},
+		{name: "broken and taken by one that trusted it", before: `{"mine":1}`, lockLeft: true,
+			lose: func(t *testing.T, f *fakeTrustClock, dir string) {
+				t.Helper()
+				brokenAndTaken(t, f, dir)
+				replaceFile(t, filepath.Join(dir, claudeConfigName),
+					`{"projects":{"/work/acme/test":{"hasTrustDialogAccepted":true}}}`)
+			}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			dir := t.TempDir()
+			path, lock := filepath.Join(dir, claudeConfigName), filepath.Join(dir, claudeConfigName+".lock")
+
+			if tc.before != "" {
+				writeMode(t, path, tc.before, 0o600)
+			}
+
+			f := newFakeTrustClock()
+			o := trustOptions{clock: f.clock(), beforePublish: func(int) { tc.lose(t, f, dir) }}
+
+			wrote, err := trustCheckout(dir, trustedCheckout, o)
+			if wrote || !errors.Is(err, tc.wantErr) || (tc.wantErr == nil) != (err == nil) {
+				t.Fatalf("trustCheckout with its lock lost = %t, %v; want nothing written and %v", wrote, err,
+					tc.wantErr)
+			}
+
+			raw, err := os.ReadFile(path)
+
+			switch {
+			case tc.wantErr == nil:
+			case tc.before == "" && !errors.Is(err, os.ErrNotExist):
+				t.Errorf("a trust that lost its lock made a file: %q, %v", raw, err)
+			case tc.before != "" && (err != nil || string(raw) != tc.before):
+				t.Errorf("a trust that lost its lock wrote %q, %v", raw, err)
+			}
+
+			if st, err := os.Stat(lock); (err == nil && st.IsDir()) != tc.lockLeft {
+				t.Errorf("after letting go the lock is there %t (%v), want %t", err == nil, err, tc.lockLeft)
+			}
+
+			noStaging(t, dir)
+		})
+	}
+}
+
+// A PUBLISH THAT FAILED AFTER ITS RENAME (the directory's sync) HAS THE TRUST IN PLACE: written,
+// as its read back says, never answered as nothing published.
+func TestATrustWhoseSyncFailedAfterItsRenameIsWritten(t *testing.T) {
+	t.Parallel()
+
+	for name, before := range map[string]string{"over a file": `{"mine":1}`, "a new file": ""} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			dir := t.TempDir()
+			if before != "" {
+				writeMode(t, filepath.Join(dir, claudeConfigName), before, 0o600)
+			}
+
+			o := still()
+			o.syncDir = func(string) error { return errors.New("the directory could not be flushed") }
+
+			if wrote, err := trustCheckout(dir, trustedCheckout, o); err != nil || !wrote {
+				t.Fatalf("trustCheckout whose sync failed after its rename = %t, %v; want written", wrote, err)
+			}
+
+			if got := trustedIn(t, configOf(t, dir)); !slices.Equal(got, []string{trustedCheckout}) {
+				t.Errorf("trusted %q, want %q", got, trustedCheckout)
 			}
 		})
 	}
 }
 
-// A TRUST WHOSE LOCK IS NO LONGER ITS OWN PUBLISHES NOTHING: neither once its hold has run past
-// the time another would call it stale, nor once another has broken it and taken the name.
-func TestATrustThatLostItsLockPublishesNothing(t *testing.T) {
-	t.Parallel()
+// brokenAndTaken is another breaking the trust's lock and taking the name.
+func brokenAndTaken(t *testing.T, _ *fakeTrustClock, dir string) {
+	t.Helper()
 
-	for name, lose := range map[string]func(t *testing.T, f *fakeTrustClock, lock string){
-		// HELD AS LONG AS ANOTHER CALLS A LOCK STALE: published under no longer, and never
-		// removed, since another may have broken it by then.
-		"held too long": func(_ *testing.T, f *fakeTrustClock, _ string) {
-			f.at = f.at.Add(trustLockStale)
-		},
-		"broken and taken": func(t *testing.T, _ *fakeTrustClock, lock string) {
-			t.Helper()
+	lock := filepath.Join(dir, claudeConfigName+".lock")
 
-			if err := os.Remove(lock); err != nil {
-				t.Fatal(err)
-			}
+	if err := os.Remove(lock); err != nil {
+		t.Fatal(err)
+	}
 
-			if err := os.Mkdir(lock, 0o700); err != nil {
-				t.Fatal(err)
-			}
-		},
-	} {
-		t.Run(name, func(t *testing.T) {
-			t.Parallel()
-
-			dir := t.TempDir()
-			path, lock := filepath.Join(dir, claudeConfigName), filepath.Join(dir, claudeConfigName+".lock")
-			writeMode(t, path, `{"mine":1}`, 0o600)
-
-			f := &fakeTrustClock{at: time.Now()}
-			o := trustOptions{clock: f.clock(), beforePublish: func(int) { lose(t, f, lock) }}
-
-			if wrote, err := trustCheckout(dir, trustedCheckout, o); !errors.Is(err, errTrustLockLost) || wrote {
-				t.Fatalf("trustCheckout with its lock lost = %t, %v; want errTrustLockLost", wrote, err)
-			}
-
-			if raw, err := os.ReadFile(path); err != nil || string(raw) != `{"mine":1}` {
-				t.Errorf("a trust that lost its lock wrote %q, %v", raw, err)
-			}
-
-			// AND WHAT IS AT THE LOCK'S NAME NOW IS LEFT: another's, or its own held too long.
-			if st, err := os.Stat(lock); err != nil || !st.IsDir() {
-				t.Errorf("letting go removed a lock it could not prove its own: %v", err)
-			}
-		})
+	if err := os.Mkdir(lock, 0o700); err != nil {
+		t.Fatal(err)
 	}
 }
 
@@ -414,8 +543,9 @@ func TestAMergePastTheBoundIsNotWritten(t *testing.T) {
 
 	writeMode(t, path, body, 0o600)
 
-	if wrote, err := trustCheckout(dir, trustedCheckout, realTrust); err == nil || wrote {
-		t.Fatalf("trustCheckout past the bound = %t, %v; want a refusal", wrote, err)
+	if wrote, err := trustCheckout(dir, trustedCheckout, still()); err == nil || wrote ||
+		!strings.Contains(err.Error(), "would grow past") {
+		t.Fatalf("trustCheckout past the bound = %t, %v; want it refused as growing past the bound", wrote, err)
 	}
 
 	if st, err := os.Stat(path); err != nil || st.Size() != int64(len(body)) {
@@ -423,7 +553,7 @@ func TestAMergePastTheBoundIsNotWritten(t *testing.T) {
 	}
 }
 
-// A LINK AT THE FILE IS NEVER FOLLOWED, nor replaced: the start answers it, and what the link
+// A LINK AT THE FILE IS NEVER FOLLOWED, nor replaced: refused as it is read, and what the link
 // names is untouched.
 func TestALinkedClaudeConfigIsRefused(t *testing.T) {
 	t.Parallel()
@@ -437,9 +567,8 @@ func TestALinkedClaudeConfigIsRefused(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// REFUSED AT ITS READ, never read through and then caught at the publish.
-	if wrote, err := trustCheckout(dir, trustedCheckout, realTrust); err == nil || wrote ||
-		errors.Is(err, errTrustFileChanged) {
+	if wrote, err := trustCheckout(dir, trustedCheckout, still()); err == nil || wrote ||
+		!strings.Contains(err.Error(), "read the home's .claude.json") || errors.Is(err, errTrustFileChanged) {
 		t.Fatalf("trustCheckout through a link = %t, %v; want it refused as it is read", wrote, err)
 	}
 
@@ -462,7 +591,7 @@ func TestOnlyACheckoutsPathIsTrusted(t *testing.T) {
 		"/work/Acme/test", "work/acme/test", "/work/acme/test/", ""} {
 		dir := t.TempDir()
 
-		if wrote, err := trustCheckout(dir, path, realTrust); !errors.Is(err, errTrustNotCheckout) || wrote {
+		if wrote, err := trustCheckout(dir, path, still()); !errors.Is(err, errTrustNotCheckout) || wrote {
 			t.Errorf("trustCheckout(%q) = %t, %v; want errTrustNotCheckout", path, wrote, err)
 		}
 
@@ -473,7 +602,7 @@ func TestOnlyACheckoutsPathIsTrusted(t *testing.T) {
 }
 
 // THE READ BACK IS THE VERDICT: a file holding the trust is written, even when its publish said
-// it failed after its rename; one without it, or no file, is not, and says why.
+// it failed after its rename; one without it, or no file, is not, and says which.
 func TestTheReadBackIsTheVerdict(t *testing.T) {
 	t.Parallel()
 
@@ -483,14 +612,15 @@ func TestTheReadBackIsTheVerdict(t *testing.T) {
 		name, body string
 		published  error
 		wrote      bool
+		says       string
 	}{
 		{name: "trusted", body: `{"projects":{"/work/acme/test":{"hasTrustDialogAccepted":true}}}`, wrote: true},
 		{name: "trusted, its directory's sync failed",
 			body: `{"projects":{"/work/acme/test":{"hasTrustDialogAccepted":true}}}`, published: afterRename,
 			wrote: true},
-		{name: "not trusted", body: `{"projects":{}}`},
-		{name: "not trusted, its publish failed", body: `{"projects":{}}`, published: afterRename},
-		{name: "absent"},
+		{name: "not trusted", body: `{"projects":{}}`, says: "was not in"},
+		{name: "not trusted, its publish failed", body: `{"projects":{}}`, published: afterRename, says: "was not in"},
+		{name: "absent", says: "was absent when read back"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
@@ -502,7 +632,11 @@ func TestTheReadBackIsTheVerdict(t *testing.T) {
 
 			wrote, err := readBack(path, trustedCheckout, tc.published)
 			if wrote != tc.wrote || (err == nil) != tc.wrote {
-				t.Errorf("readBack = %t, %v; want wrote %t, and an error only when not", wrote, err, tc.wrote)
+				t.Fatalf("readBack = %t, %v; want wrote %t, and an error only when not", wrote, err, tc.wrote)
+			}
+
+			if !tc.wrote && !strings.Contains(err.Error(), tc.says) {
+				t.Errorf("readBack said %v, want it to say %q", err, tc.says)
 			}
 
 			if !tc.wrote && tc.published != nil && !errors.Is(err, afterRename) {
@@ -514,29 +648,24 @@ func TestTheReadBackIsTheVerdict(t *testing.T) {
 
 // CLAUDE CODE'S LOCK IS TAKEN AS 2.1.331 TAKES IT, AND NEVER PUBLISHED WITHOUT: a lock its holder
 // keeps setting is waited for, sleeping between asks, up to trustLockWait and then refused, and
-// left; one this trust saw unchanged for trustLockStale, by its own clock and whatever its time
-// says, is broken and taken; a stale one that will not go, or anything at its name that is not a
-// directory, is waited out the same way and left as it is; and a mkdir that fails otherwise is
-// said at once.
+// left; one this trust saw unchanged for exactly trustLockStale, by its own clock and whatever its
+// time says, is broken and taken; a look that stalled proves nothing; a stale one that will not
+// go, or anything at its name that is not a directory, is waited out the same way and left as it
+// is; and a mkdir that fails otherwise is said at once.
 func TestClaudeCodesLockIsTakenAsItTakesIt(t *testing.T) {
 	t.Parallel()
 
-	waitedOut := func(t *testing.T, lock string, onSleep func(time.Time)) {
+	waitedOut := func(t *testing.T, lock string, f *fakeTrustClock) {
 		t.Helper()
 
-		f := &fakeTrustClock{at: time.Now(), onSleep: onSleep}
 		start := f.at
 
 		if held, err := takeClaudeLock(lock, f.clock()); !errors.Is(err, errTrustLockHeld) || held != nil {
 			t.Fatalf("a lock held by another = %v; want errTrustLockHeld and nothing held", err)
 		}
 
-		if waited := f.at.Sub(start); waited < trustLockWait || waited > trustLockWait+trustLockPoll {
+		if waited := f.at.Sub(start); waited < trustLockWait || waited > trustLockWait+trustLockPoll+time.Minute {
 			t.Errorf("the lock was waited for %s, want %s", waited, trustLockWait)
-		}
-
-		if want := int(trustLockWait / trustLockPoll); f.slept != want {
-			t.Errorf("the wait slept %d times, want %d: it does not wait between asks", f.slept, want)
 		}
 	}
 
@@ -551,21 +680,58 @@ func TestClaudeCodesLockIsTakenAsItTakesIt(t *testing.T) {
 		}
 
 		// ITS HOLDER SETS ITS TIME as the wait goes on.
-		waitedOut(t, lock, refreshing(t, lock))
+		f := newFakeTrustClock()
+		f.onSleep = refreshing(t, lock)
+		waitedOut(t, lock, f)
+
+		if want := int(trustLockWait / trustLockPoll); f.slept != want {
+			t.Errorf("the wait slept %d times, want %d: it does not wait between asks", f.slept, want)
+		}
 
 		if st, err := os.Stat(lock); err != nil || !st.IsDir() {
 			t.Errorf("a lock held by another was removed: %v", err)
 		}
 
 		// AND THE WHOLE TRUST WRITES NOTHING BEHIND IT.
-		f := &fakeTrustClock{at: time.Now(), onSleep: refreshing(t, lock)}
-		if wrote, err := trustCheckout(dir, trustedCheckout, trustOptions{clock: f.clock()}); !errors.Is(err,
+		g := newFakeTrustClock()
+		g.onSleep = refreshing(t, lock)
+
+		if wrote, err := trustCheckout(dir, trustedCheckout, trustOptions{clock: g.clock()}); !errors.Is(err,
 			errTrustLockHeld) || wrote {
 			t.Errorf("trustCheckout behind a held lock = %t, %v; want errTrustLockHeld", wrote, err)
 		}
 
 		if _, err := os.Stat(filepath.Join(dir, claudeConfigName)); !errors.Is(err, os.ErrNotExist) {
 			t.Errorf("a trust wrote behind a lock held by another: %v", err)
+		}
+	})
+
+	t.Run("a look that stalled", func(t *testing.T) {
+		t.Parallel()
+
+		lock := filepath.Join(t.TempDir(), "x.lock")
+		if err := os.Mkdir(lock, 0o700); err != nil {
+			t.Fatal(err)
+		}
+
+		// ITS HOLDER SETS ITS TIME at every sleep but the first, so the second look finds it as
+		// the first did; that look's open stalls past the stale bound (the clock's ninth reading
+		// is its after: one for the deadline, then four a pass, asked, the deadline's check,
+		// before and after), and proves nothing beyond its start, so the holder, setting its time
+		// again after it, is never broken.
+		f := newFakeTrustClock()
+		refresh := refreshing(t, lock)
+		f.onSleep = func(now time.Time) {
+			if f.slept > 1 {
+				refresh(now)
+			}
+		}
+		f.jumpOn = map[int]time.Duration{9: trustLockStale + time.Second}
+
+		waitedOut(t, lock, f)
+
+		if st, err := os.Stat(lock); err != nil || !st.IsDir() {
+			t.Errorf("a lock its holder kept setting was broken on a look that stalled: %v", err)
 		}
 	})
 
@@ -589,7 +755,7 @@ func TestClaudeCodesLockIsTakenAsItTakesIt(t *testing.T) {
 				t.Fatal(err)
 			}
 
-			f := &fakeTrustClock{at: time.Now()}
+			f := newFakeTrustClock()
 			start := f.at
 
 			held, err := takeClaudeLock(lock, f.clock())
@@ -597,8 +763,9 @@ func TestClaudeCodesLockIsTakenAsItTakesIt(t *testing.T) {
 				t.Fatalf("a lock nobody set for %s was not broken and taken: %v", trustLockStale, err)
 			}
 
-			if waited := f.at.Sub(start); waited < trustLockStale || waited > trustLockStale+2*trustLockPoll {
-				t.Errorf("a stale lock was broken after %s of this trust's clock, want %s", waited, trustLockStale)
+			if waited := f.at.Sub(start); waited != trustLockStale {
+				t.Errorf("a stale lock was broken after %s of this trust's clock, want exactly %s", waited,
+					trustLockStale)
 			}
 
 			held.release()
@@ -608,6 +775,41 @@ func TestClaudeCodesLockIsTakenAsItTakesIt(t *testing.T) {
 			}
 		})
 	}
+
+	t.Run("a holder that died during the wait", func(t *testing.T) {
+		t.Parallel()
+
+		lock := filepath.Join(t.TempDir(), "x.lock")
+		if err := os.Mkdir(lock, 0o700); err != nil {
+			t.Fatal(err)
+		}
+
+		// ITS HOLDER SETS ITS TIME FOR THE FIRST HALF OF A STALE SPAN, then dies: its lock is broken
+		// a stale span after its last set, within the wait.
+		f := newFakeTrustClock()
+		refresh := refreshing(t, lock)
+		died := int(trustLockStale / 2 / trustLockPoll)
+		f.onSleep = func(now time.Time) {
+			if f.slept <= died {
+				refresh(now)
+			}
+		}
+
+		start := f.at
+
+		held, err := takeClaudeLock(lock, f.clock())
+		if err != nil {
+			t.Fatalf("the lock of a holder that died %s into the wait was not broken within it: %v",
+				trustLockStale/2, err)
+		}
+
+		if waited := f.at.Sub(start); waited != trustLockStale/2+trustLockStale {
+			t.Errorf("a holder's lock was broken %s into the wait, want a stale span after its last set, %s",
+				waited, trustLockStale/2+trustLockStale)
+		}
+
+		held.release()
+	})
 
 	t.Run("stale and not removable", func(t *testing.T) {
 		t.Parallel()
@@ -621,7 +823,7 @@ func TestClaudeCodesLockIsTakenAsItTakesIt(t *testing.T) {
 			t.Fatal(err)
 		}
 
-		waitedOut(t, lock, nil)
+		waitedOut(t, lock, newFakeTrustClock())
 
 		if st, err := os.Stat(lock); err != nil || !st.IsDir() {
 			t.Errorf("a stale lock that would not go is gone: %v", err)
@@ -641,7 +843,7 @@ func TestClaudeCodesLockIsTakenAsItTakesIt(t *testing.T) {
 				t.Fatal(err)
 			}
 
-			waitedOut(t, lock, nil)
+			waitedOut(t, lock, newFakeTrustClock())
 
 			if _, err := os.Lstat(lock); err != nil {
 				t.Errorf("what was at the lock's name was removed: %v", err)
@@ -654,8 +856,7 @@ func TestClaudeCodesLockIsTakenAsItTakesIt(t *testing.T) {
 
 		lock := filepath.Join(t.TempDir(), "missing", "x.lock")
 
-		if held, err := takeClaudeLock(lock, realTrustClock); err == nil || errors.Is(err, errTrustLockHeld) ||
-			held != nil {
+		if held, err := takeClaudeLock(lock, realTrustClock); !errors.Is(err, os.ErrNotExist) || held != nil {
 			t.Errorf("a lock in no directory = %v; want the mkdir's own error, at once", err)
 		}
 	})
@@ -663,7 +864,8 @@ func TestClaudeCodesLockIsTakenAsItTakesIt(t *testing.T) {
 
 // LETTING GO REMOVES ONLY THE LOCK A TRUST TOOK, WHILE IT IS STILL ITS OWN: one another put at the
 // name meanwhile stays, and so does the trust's own once it went unset as long as another calls
-// a lock stale; a lock set again as it is held is let go.
+// a lock stale; a lock set again as it is held is let go, and a set that itself stalled past the
+// margin is not one.
 func TestLettingGoRemovesOnlyTheLockItTook(t *testing.T) {
 	t.Parallel()
 
@@ -672,7 +874,7 @@ func TestLettingGoRemovesOnlyTheLockItTook(t *testing.T) {
 
 		lock := filepath.Join(t.TempDir(), "x.lock")
 
-		held, err := takeClaudeLock(lock, realTrustClock)
+		held, err := takeClaudeLock(lock, newFakeTrustClock().clock())
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -697,7 +899,7 @@ func TestLettingGoRemovesOnlyTheLockItTook(t *testing.T) {
 		t.Parallel()
 
 		lock := filepath.Join(t.TempDir(), "x.lock")
-		f := &fakeTrustClock{at: time.Now()}
+		f := newFakeTrustClock()
 
 		held, err := takeClaudeLock(lock, f.clock())
 		if err != nil {
@@ -717,7 +919,7 @@ func TestLettingGoRemovesOnlyTheLockItTook(t *testing.T) {
 		t.Parallel()
 
 		lock := filepath.Join(t.TempDir(), "x.lock")
-		f := &fakeTrustClock{at: time.Now()}
+		f := newFakeTrustClock()
 
 		held, err := takeClaudeLock(lock, f.clock())
 		if err != nil {
@@ -730,8 +932,8 @@ func TestLettingGoRemovesOnlyTheLockItTook(t *testing.T) {
 			t.Fatal("a lock of its own, set within its bound, is not held")
 		}
 
-		if st, err := os.Stat(lock); err != nil || !st.ModTime().Equal(f.at.Truncate(time.Microsecond)) {
-			t.Errorf("held did not set the lock's time to its clock's %s: %v", f.at, err)
+		if st, err := os.Stat(lock); err != nil || !st.ModTime().Equal(f.at) {
+			t.Errorf("held did not set the lock's time to its clock's %s: %v, %v", f.at, st.ModTime(), err)
 		}
 
 		f.at = f.at.Add(trustLockStale / 2)
@@ -742,11 +944,33 @@ func TestLettingGoRemovesOnlyTheLockItTook(t *testing.T) {
 			t.Errorf("a lock set again as it was held was not let go: %v", err)
 		}
 	})
+
+	t.Run("a set that stalled", func(t *testing.T) {
+		t.Parallel()
+
+		lock := filepath.Join(t.TempDir(), "x.lock")
+		f := newFakeTrustClock()
+
+		held, err := takeClaudeLock(lock, f.clock())
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		// THE SECOND READING HELD MAKES, after its set, comes the margin later.
+		f.reads, f.jumpOn = 0, map[int]time.Duration{2: trustLockStale - trustLockMargin}
+
+		if held.held() {
+			t.Error("a lock whose set stalled past the margin was taken as held")
+		}
+
+		held.release()
+	})
 }
 
-// AN UNATTENDED ATTEMPT RECORDS THE TRUST AND BEGINS NOTHING WITHOUT IT; AN ATTENDED ONE NEVER
-// SPENDS ON IT THE TIME ITS LAUNCH AND WATCH NEED: it skips the trust, saying so, when none is
-// left, bounds it otherwise, and says why one it could not record failed and goes on.
+// AN UNATTENDED ATTEMPT RECORDS THE TRUST AND BEGINS NOTHING WITHOUT IT; NO ATTEMPT SPENDS ON IT
+// THE TIME ITS LAUNCH AND WATCH NEED: an attended one skips the trust, saying so, when none is
+// left, bounds it otherwise, and says why one it could not record failed and goes on; an
+// unattended one with no time left begins nothing.
 func TestAnAttemptRecordsTheTrustBeforeItBegins(t *testing.T) {
 	t.Parallel()
 
@@ -758,24 +982,26 @@ func TestAnAttemptRecordsTheTrustBeforeItBegins(t *testing.T) {
 		left      time.Duration // the attempt's context's time left; zero is none set
 		trustErr  error
 		wantAsked bool
-		wantErr   bool
-		wantSaid  bool
+		wantErr   error
+		wantSaid  string
 	}{
 		{name: "attended, recorded", c: agentStartConfig{home: true}, wantAsked: true},
 		{name: "attended, without a home, recorded", c: agentStartConfig{}, wantAsked: true},
 		{name: "attended, not recorded", c: agentStartConfig{home: true}, trustErr: failed, wantAsked: true,
-			wantSaid: true},
+			wantSaid: failed.Error()},
 		{name: "attended, no time left for it", c: agentStartConfig{home: true}, left: trustLaunchReserve / 2,
-			wantSaid: true},
+			wantSaid: "no time was left"},
 		{name: "attended, time left", c: agentStartConfig{home: true}, left: trustLaunchReserve + time.Minute,
 			wantAsked: true},
 		{name: "a scheduled begin, not recorded", c: agentStartConfig{home: true, prompt: "p"}, trustErr: failed,
-			wantAsked: true, wantErr: true},
-		{name: "a scheduled begin with little time, asked all the same", c: agentStartConfig{prompt: "p"},
-			left: trustLaunchReserve / 2, wantAsked: true},
+			wantAsked: true, wantErr: failed},
+		{name: "a scheduled begin with no time left", c: agentStartConfig{prompt: "p"}, left: trustLaunchReserve / 2,
+			wantErr: errTrustNoTime},
+		{name: "a scheduled begin, time left", c: agentStartConfig{prompt: "p"}, left: trustLaunchReserve + time.Minute,
+			wantAsked: true},
 		{name: "a scheduled restart in Claude Code's default mode, not recorded",
 			c:        agentStartConfig{home: true, resume: true, conversation: "c", scheduled: true},
-			trustErr: failed, wantAsked: true, wantErr: true},
+			trustErr: failed, wantAsked: true, wantErr: failed},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
@@ -807,37 +1033,52 @@ func TestAnAttemptRecordsTheTrustBeforeItBegins(t *testing.T) {
 					return tc.trustErr
 				})
 
-			if asked != tc.wantAsked || (err != nil) != tc.wantErr || (said.Len() > 0) != tc.wantSaid {
-				t.Errorf("trustBefore asked %t, answered %v, said %q; want asked %t, an error %t, said %t", asked, err,
-					said.String(), tc.wantAsked, tc.wantErr, tc.wantSaid)
+			if asked != tc.wantAsked || !errors.Is(err, tc.wantErr) || (tc.wantErr == nil) != (err == nil) {
+				t.Errorf("trustBefore asked %t, answered %v; want asked %t and %v", asked, err, tc.wantAsked,
+					tc.wantErr)
 			}
 
-			if tc.wantErr && !errors.Is(err, failed) {
-				t.Errorf("trustBefore answered %v, want the trust's own error", err)
+			if (tc.wantSaid == "") != (said.Len() == 0) || !strings.Contains(said.String(), tc.wantSaid) {
+				t.Errorf("trustBefore said %q, want %q", said.String(), tc.wantSaid)
 			}
 
-			// AN ATTENDED TRUST LEAVES ITS LAUNCH ITS RESERVE.
-			if !tc.c.unattended() && tc.left > 0 && asked && (!hasBound || bound > tc.left-trustLaunchReserve) {
-				t.Errorf("an attended trust had %s of the attempt's %s, want at most %s", bound, tc.left,
-					tc.left-trustLaunchReserve)
+			// THE TRUST LEAVES ITS LAUNCH ITS RESERVE, and no less than the rest.
+			if tc.left > 0 && asked && (!hasBound || bound > tc.left-trustLaunchReserve ||
+				bound < tc.left-trustLaunchReserve-5*time.Second) {
+				t.Errorf("a trust had %s of the attempt's %s, want about %s", bound, tc.left, tc.left-trustLaunchReserve)
 			}
 		})
 	}
 }
 
-// THE TRUST IS RUN AND ITS FAILURE SAID IN ITS OWN WORDS, BOUNDED: a command that fails is an
-// error carrying what it wrote, cut short; one that succeeds is none.
+// THE TRUST IS RUN WITHIN ITS BOUND AND ITS FAILURE SAID IN ITS OWN WORDS, BOUNDED: a command that
+// fails is an error carrying what it wrote, of which only so much was kept; one that succeeds is
+// none; one that says nothing leaves nothing dangling.
 func TestTheTrustCommandIsRunAndItsFailureSaid(t *testing.T) {
 	t.Parallel()
 
+	var (
+		built    *exec.Cmd
+		deadline time.Time
+	)
+
 	command := func(script string) func(context.Context, agentStartConfig, agentUser) *exec.Cmd {
 		return func(ctx context.Context, _ agentStartConfig, _ agentUser) *exec.Cmd {
-			return exec.CommandContext(ctx, "/bin/sh", "-c", script)
+			deadline, _ = ctx.Deadline()
+			built = exec.CommandContext(ctx, "/bin/sh", "-c", script)
+
+			return built
 		}
 	}
 
+	asked := time.Now()
+
 	if err := trustWith(t.Context(), agentStartConfig{}, agentUser{}, command("exit 0")); err != nil {
 		t.Errorf("a trust that succeeded answered %v", err)
+	}
+
+	if deadline.IsZero() || deadline.After(asked.Add(trustBound+time.Second)) {
+		t.Errorf("the trust ran with a deadline of %s, want within %s", deadline, trustBound)
 	}
 
 	err := trustWith(t.Context(), agentStartConfig{}, agentUser{},
@@ -848,6 +1089,15 @@ func TestTheTrustCommandIsRunAndItsFailureSaid(t *testing.T) {
 
 	if len(err.Error()) > 600 {
 		t.Errorf("a trust's failure is %d bytes, want it bounded", len(err.Error()))
+	}
+
+	if kept, ok := built.Stderr.(*cappedBuffer); !ok || kept.kept.Len() > trustSaidBound {
+		t.Errorf("the trust's words were kept to %v, want at most %d bytes", built.Stderr, trustSaidBound)
+	}
+
+	err = trustWith(t.Context(), agentStartConfig{}, agentUser{}, command("exit 4"))
+	if err == nil || strings.HasSuffix(err.Error(), ": ") {
+		t.Errorf("a trust that failed saying nothing answered %q", err)
 	}
 }
 
@@ -934,33 +1184,81 @@ func TestTheTrustIsRecordedWhereTheAgentReadsIt(t *testing.T) {
 }
 
 // THE START RUNS THE TRUST AS THE ACCOUNT, through this binary's own subcommand, from an
-// environment of its own: never root writing into the owner's home.
+// environment of its own, in the directory where the agent reads it, its streams let go soon
+// after a kill: never root writing into the owner's home.
 func TestTheTrustRunsAsTheAccount(t *testing.T) {
 	t.Parallel()
 
-	c := agentStartConfig{billet: "/usr/libexec/billet/billet", checkout: trustedCheckout, home: true}
 	account := agentUser{name: "runner", home: "/home/runner", uid: 1001, gid: 1001, groups: []uint32{1001, 27}}
 
-	cmd := trustCommand(t.Context(), c, account)
+	for config, home := range map[string]bool{"/var/lib/billet/home/claude": true, "/home/runner": false} {
+		c := agentStartConfig{billet: "/usr/libexec/billet/billet", checkout: trustedCheckout, home: home}
+		cmd := trustCommand(t.Context(), c, account)
 
-	if want := []string{"/usr/libexec/billet/billet", "guest", "agent", "trust", "--config",
-		"/var/lib/billet/home/claude", "--checkout", trustedCheckout}; !slices.Equal(cmd.Args, want) {
-		t.Errorf("the trust runs %q, want %q", cmd.Args, want)
+		if want := []string{"/usr/libexec/billet/billet", "guest", "agent", "trust", "--config", config,
+			"--checkout", trustedCheckout}; !slices.Equal(cmd.Args, want) {
+			t.Errorf("with a home %t the trust runs %q, want %q", home, cmd.Args, want)
+		}
+
+		cred := cmd.SysProcAttr.Credential
+		if cred == nil || cred.Uid != 1001 || cred.Gid != 1001 || !slices.Equal(cred.Groups, []uint32{1001, 27}) {
+			t.Errorf("the trust runs as %+v, want the account", cred)
+		}
+
+		if cmd.Dir != "/" || !slices.Equal(cmd.Env, []string{agentPath, "HOME=/home/runner", "LANG=C.UTF-8"}) ||
+			cmd.WaitDelay != time.Second {
+			t.Errorf("the trust runs in %q with %q and a wait delay of %s, want /, an environment of its own and 1s",
+				cmd.Dir, cmd.Env, cmd.WaitDelay)
+		}
+	}
+}
+
+// THE TRUST'S COMMAND RECORDS THE TRUST WHERE IT IS TOLD, AND SAYS SO; it refuses a configuration
+// directory that is not an absolute, clean path. Run as the test's account, which is never root
+// here; a root's run is refused by the command's own first check.
+func TestTheTrustsCommandRecordsTheTrust(t *testing.T) {
+	t.Parallel()
+
+	if os.Geteuid() == 0 {
+		t.Skip("the trust's command refuses root, and this runs as root")
 	}
 
-	cred := cmd.SysProcAttr.Credential
-	if cred == nil || cred.Uid != 1001 || cred.Gid != 1001 || !slices.Equal(cred.Groups, []uint32{1001, 27}) {
-		t.Errorf("the trust runs as %+v, want the account", cred)
+	dir := t.TempDir()
+
+	var out bytes.Buffer
+
+	env := cli.Env{Stdout: &out, Stderr: &bytes.Buffer{}, Stdin: strings.NewReader("")}
+
+	if err := agent(t.Context(), env, []string{"trust", "--config", dir, "--checkout", trustedCheckout}); err != nil {
+		t.Fatalf("billet guest agent trust: %v", err)
 	}
 
-	if cmd.Dir != "/" || !slices.Equal(cmd.Env, []string{agentPath, "HOME=/home/runner", "LANG=C.UTF-8"}) {
-		t.Errorf("the trust runs in %q with %q, want / and an environment of its own", cmd.Dir, cmd.Env)
+	if got := trustedIn(t, configOf(t, dir)); !slices.Equal(got, []string{trustedCheckout}) {
+		t.Errorf("the command trusted %q, want %q", got, trustedCheckout)
+	}
+
+	if !strings.Contains(out.String(), "recorded Claude Code's trust of /work/acme/test in "+dir) {
+		t.Errorf("the command said %q", out.String())
+	}
+
+	for _, bad := range []string{"relative", "", dir + "/../" + filepath.Base(dir)} {
+		if err := agent(t.Context(), env, []string{"trust", "--config", bad, "--checkout", trustedCheckout}); err == nil ||
+			!strings.Contains(err.Error(), "absolute, clean path") {
+			t.Errorf("billet guest agent trust --config %q = %v, want it refused", bad, err)
+		}
+	}
+
+	body := bodyOf(t, "agenttrust.go", "func agentTrust(")
+	if !strings.Contains(body, "case os.Geteuid() == 0:\n\t\treturn errors.New(\"billet guest agent trust runs as the "+
+		"workspace's account, never root\")") {
+		t.Errorf("agentTrust does not refuse root first:\n%s", body)
 	}
 }
 
 // EVERY ATTEMPT RECORDS THE TRUST BEFORE IT BEGINS, the fallback resume a begin that ended at once
 // makes among them, as the account (#1520); the start takes whether it is scheduled from its
-// request; and the account's trust is this binary's own command.
+// request; the account's trust is this binary's own command; and a trust's verdict is its read
+// back, unless it published nothing.
 func TestEveryAttemptRecordsTheTrustBeforeItBegins(t *testing.T) {
 	t.Parallel()
 
@@ -984,6 +1282,13 @@ func TestEveryAttemptRecordsTheTrustBeforeItBegins(t *testing.T) {
 	if body := bodyOf(t, "agenttrust.go", "func trustAsAccount("); !strings.Contains(body,
 		"return trustWith(ctx, c, account, trustCommand)") {
 		t.Errorf("trustAsAccount does not run trustCommand:\n%s", body)
+	}
+
+	if body := bodyOf(t, "agenttrust.go", "func trustCheckout("); !strings.Contains(body,
+		"if ierr != nil && !*pub.attempted {\n\t\t\treturn false, trustedBy(path, checkout, ierr)\n\t\t}\n\n\t\treturn "+
+			"readBack(path, checkout, ierr)") {
+		t.Errorf("trustCheckout does not judge a publish by its read back, or one that published nothing by "+
+			"trustedBy:\n%s", body)
 	}
 
 	dispatch := bodyOf(t, "agent.go", "func agent(")
