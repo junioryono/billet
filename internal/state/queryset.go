@@ -771,9 +771,13 @@ type WriteOps interface {
 	UpdateApplicationWebhook(ctx context.Context, arg ledgerdb.UpdateApplicationWebhookParams) (int64, error)
 	DeleteApplicationWebhook(ctx context.Context, applicationID string) (int64, error)
 	InsertApplicationWebhookDelivery(ctx context.Context, arg ledgerdb.InsertApplicationWebhookDeliveryParams) error
-	RetryApplicationWebhookDelivery(ctx context.Context, arg ledgerdb.RetryApplicationWebhookDeliveryParams) (int64,
-		error)
+	RetryApplicationWebhookDeliveries(ctx context.Context,
+		arg ledgerdb.RetryApplicationWebhookDeliveriesParams) (int64, error)
+	GiveUpSpentApplicationWebhookDeliveries(ctx context.Context,
+		arg ledgerdb.GiveUpSpentApplicationWebhookDeliveriesParams) (int64, error)
 	SettleApplicationWebhookDelivery(ctx context.Context, arg ledgerdb.SettleApplicationWebhookDeliveryParams) (int64,
+		error)
+	GiveUpApplicationWebhookDelivery(ctx context.Context, arg ledgerdb.GiveUpApplicationWebhookDeliveryParams) (int64,
 		error)
 	FailApplicationWebhookDeliveriesOf(ctx context.Context,
 		arg ledgerdb.FailApplicationWebhookDeliveriesOfParams) (int64, error)

@@ -113,31 +113,41 @@ func webhookDataKey(ctx context.Context, a *alloc.Allocator, ring sealing.Ring, 
 		"attempts: %w", applicationID, prepareAttempts, alloc.ErrSealingKeyMoved)
 }
 
+// sealedWebhook is a webhook's values as sealWebhook sealed them.
+type sealedWebhook struct {
+	url, secret, prior string
+}
+
 // sealWebhook seals a webhook's values bound to version under dk: the address, the secret
 // and, when it has one, the prior secret.
 func sealWebhook(ctx context.Context, ring sealing.Ring, dk alloc.DataKey, applicationID string, version int64,
 	address alerts.URL, secret, prior appevent.Secret,
-) (url, current, priorSealed string, err error) {
+) (sealedWebhook, error) {
 	seal := func(field, text string) (string, error) {
 		return ring.SealValue(ctx, dataKeyPlace(dk), dk.Wrapped, webhookPlace(dk, applicationID, version, field),
 			sealing.NewValue([]byte(text)))
 	}
 
-	if url, err = seal(webhookFieldURL, string(address)); err != nil {
-		return "", "", "", fmt.Errorf("seal application %s's webhook: %w", applicationID, err)
+	var (
+		out sealedWebhook
+		err error
+	)
+
+	if out.url, err = seal(webhookFieldURL, string(address)); err != nil {
+		return sealedWebhook{}, fmt.Errorf("seal application %s's webhook: %w", applicationID, err)
 	}
 
-	if current, err = seal(webhookFieldSecret, secret.Text()); err != nil {
-		return "", "", "", fmt.Errorf("seal application %s's webhook: %w", applicationID, err)
+	if out.secret, err = seal(webhookFieldSecret, secret.Text()); err != nil {
+		return sealedWebhook{}, fmt.Errorf("seal application %s's webhook: %w", applicationID, err)
 	}
 
 	if prior.Valid() {
-		if priorSealed, err = seal(webhookFieldPriorSecret, prior.Text()); err != nil {
-			return "", "", "", fmt.Errorf("seal application %s's webhook: %w", applicationID, err)
+		if out.prior, err = seal(webhookFieldPriorSecret, prior.Text()); err != nil {
+			return sealedWebhook{}, fmt.Errorf("seal application %s's webhook: %w", applicationID, err)
 		}
 	}
 
-	return url, current, priorSealed, nil
+	return out, nil
 }
 
 // SetApplicationWebhook sets a standing application's webhook to address with a new
@@ -176,14 +186,13 @@ func SetApplicationWebhook(ctx context.Context, a *alloc.Allocator, ring sealing
 			return appevent.Secret{}, err
 		}
 
-		url, sealedSecret, _, err := sealWebhook(ctx, ring, dk, applicationID, prior+1, address, secret,
-			appevent.Secret{})
+		sealed, err := sealWebhook(ctx, ring, dk, applicationID, prior+1, address, secret, appevent.Secret{})
 		if err != nil {
 			return appevent.Secret{}, err
 		}
 
 		_, err = a.PutApplicationWebhook(ctx, alloc.SealedWebhook{ApplicationID: applicationID, PriorVersion: prior,
-			DataKeyID: dk.ID, SealedURL: url, SealedSecret: sealedSecret}, alloc.WebhookSet, by)
+			DataKeyID: dk.ID, SealedURL: sealed.url, SealedSecret: sealed.secret}, alloc.WebhookSet, by)
 
 		switch {
 		case err == nil:
@@ -251,15 +260,15 @@ func rotateFrom(ctx context.Context, a *alloc.Allocator, ring sealing.Ring, appl
 		return appevent.Secret{}, err
 	}
 
-	url, sealedSecret, sealedPrior, err := sealWebhook(ctx, ring, dk, applicationID, opened.Version()+1,
+	sealed, err := sealWebhook(ctx, ring, dk, applicationID, opened.Version()+1,
 		opened.URL(), secret, secrets[0])
 	if err != nil {
 		return appevent.Secret{}, err
 	}
 
 	if _, err := a.PutApplicationWebhook(ctx, alloc.SealedWebhook{ApplicationID: applicationID,
-		PriorVersion: opened.Version(), DataKeyID: dk.ID, SealedURL: url, SealedSecret: sealedSecret,
-		SealedPriorSecret: sealedPrior, PriorUntil: a.Now().Add(WebhookRotationGrace)}, alloc.WebhookRotate,
+		PriorVersion: opened.Version(), DataKeyID: dk.ID, SealedURL: sealed.url, SealedSecret: sealed.secret,
+		SealedPriorSecret: sealed.prior, PriorUntil: a.Now().Add(WebhookRotationGrace)}, alloc.WebhookRotate,
 		by); err != nil {
 		return appevent.Secret{}, err
 	}
@@ -335,6 +344,19 @@ func (OpenedWebhook) MarshalText() ([]byte, error) { return []byte(redactedWebho
 // LogValue is the slog-safe rendering.
 func (OpenedWebhook) LogValue() slog.Value { return slog.StringValue(redactedWebhook) }
 
+// sealedValueRefused says whether a sealed value's open failed on a proof it never opens:
+// its key, its data key or its place refused it, never a service that did not answer.
+func sealedValueRefused(err error) bool {
+	for _, proved := range []error{sealing.ErrWrongKey, sealing.ErrKeyAbsent, sealing.ErrDataKeyUnopened,
+		sealing.ErrBadPlace, sealing.ErrKeyMismatch, sealing.ErrNotThisDeployment, sealing.ErrKeyUnusable} {
+		if errors.Is(err, proved) {
+			return true
+		}
+	}
+
+	return false
+}
+
 // errWebhookUnopened is a webhook whose sealed values did not open as billet sealed them:
 // its data key is not the one they name, or they are not what billet wrote.
 var errWebhookUnopened = errors.New("app: the application's webhook could not be opened")
@@ -351,7 +373,12 @@ func OpenApplicationWebhook(ctx context.Context, a *alloc.Allocator, ring sealin
 	}
 
 	dk, err := a.ExistingDataKey(ctx, string(sealing.DomainApplicationWebhooks), applicationID)
-	if err != nil {
+
+	switch {
+	case errors.Is(err, alloc.ErrNoDataKey):
+		// A WEBHOOK WHOSE DATA KEY IS GONE never opens: read, and absent.
+		return OpenedWebhook{}, fmt.Errorf("%w: its data key is gone", errWebhookUnopened)
+	case err != nil:
 		return OpenedWebhook{}, err
 	}
 
@@ -362,16 +389,22 @@ func OpenApplicationWebhook(ctx context.Context, a *alloc.Allocator, ring sealin
 	open := func(field, sealed string) (string, error) {
 		v, err := ring.OpenValue(ctx, dataKeyPlace(dk), dk.Wrapped,
 			webhookPlace(dk, applicationID, w.Version, field), sealed)
-		if err != nil {
-			return "", err
-		}
 
-		return string(v.Reveal()), nil
+		switch {
+		case err == nil:
+			return string(v.Reveal()), nil
+		case sealedValueRefused(err):
+			return "", fmt.Errorf("%w: its %s: %w", errWebhookUnopened, field, err)
+		default:
+			// COULD NOT TELL (a key-management service not answering) is no webhook that
+			// does not open.
+			return "", fmt.Errorf("app: open application %s's webhook's %s: %w", applicationID, field, err)
+		}
 	}
 
 	raw, err := open(webhookFieldURL, w.SealedURL)
 	if err != nil {
-		return OpenedWebhook{}, fmt.Errorf("%w: its address: %w", errWebhookUnopened, err)
+		return OpenedWebhook{}, err
 	}
 
 	// THE ADDRESS IS HELD TO ITS RULES AGAIN, never sent because it was sealed.
@@ -392,7 +425,7 @@ func OpenApplicationWebhook(ctx context.Context, a *alloc.Allocator, ring sealin
 
 		text, err := open(s.field, s.sealed)
 		if err != nil {
-			return OpenedWebhook{}, fmt.Errorf("%w: its %s: %w", errWebhookUnopened, s.field, err)
+			return OpenedWebhook{}, err
 		}
 
 		secret, err := appevent.ParseSecret(text)
@@ -499,71 +532,113 @@ func (d *webhookDeliverer) pass(ctx context.Context) {
 	}
 }
 
-// deliverTo is one application's turn: what is due to it now, in its stream's order, until
-// its turn's bound. A try that fails is tried again later and ends the turn, so a
-// destination that does not answer is asked at most once a look, never once for each
-// event it is owed.
+// deliverTo is one application's turn: what is due to it now, in its stream's order, a
+// page at a time until nothing is due or its turn's bound. A try that fails is counted
+// against everything its webhook is owed and ends the turn, so a destination that does
+// not answer is asked at most once a look, never once for each event it is owed.
 func (d *webhookDeliverer) deliverTo(ctx context.Context, applicationID string) {
 	began := time.Now()
 
-	due, err := d.a.DueWebhookDeliveries(ctx, applicationID, d.now(), webhookDeliveriesATurn)
-	if err != nil || len(due) == 0 {
-		if err != nil && ctx.Err() == nil {
-			d.log.Warn("could not read what an application's webhook is owed; trying again",
-				"application", applicationID, "error", err)
+	var (
+		hook   OpenedWebhook
+		opened bool
+	)
+
+	for ctx.Err() == nil && time.Since(began) < d.turn {
+		due, err := d.a.DueWebhookDeliveries(ctx, applicationID, d.now(), webhookDeliveriesATurn)
+		if err != nil || len(due) == 0 {
+			if err != nil && ctx.Err() == nil {
+				d.log.Warn("could not read what an application's webhook is owed; trying again",
+					"application", applicationID, "error", err)
+			}
+
+			return
 		}
 
-		return
-	}
+		if !opened {
+			if hook, opened = d.open(ctx, applicationID, due); !opened {
+				return
+			}
+		}
 
+		for i := range due {
+			if ctx.Err() != nil || time.Since(began) >= d.turn {
+				return
+			}
+
+			if !d.deliver(ctx, &hook, &due[i]) {
+				return
+			}
+		}
+
+		if len(due) < webhookDeliveriesATurn {
+			return
+		}
+	}
+}
+
+// open opens applicationID's webhook for a turn, and says whether the turn goes on;
+// due is what the turn read it is owed.
+func (d *webhookDeliverer) open(ctx context.Context, applicationID string, due []alloc.WebhookDelivery,
+) (OpenedWebhook, bool) {
 	hook, err := OpenApplicationWebhook(ctx, d.a, d.ring(ctx), applicationID, d.now())
 
 	switch {
+	case err == nil:
+		return hook, true
+	case ctx.Err() != nil:
+		return OpenedWebhook{}, false
 	case errors.Is(err, alloc.ErrApplicationWebhookNotFound):
 		// NO WEBHOOK: a removal settles what its webhook was owed in its own transaction, so
 		// only what this turn read is given up on, never a delivery owed to a webhook set
-		// since.
+		// since, and no try is counted, since none was made.
 		for i := range due {
-			d.settle(ctx, &due[i], false, "its webhook was removed")
+			if err := d.a.GiveUpWebhookDelivery(ctx, due[i].EventID, "its webhook was removed"); err != nil &&
+				ctx.Err() == nil {
+				d.log.Warn("could not give up on a webhook delivery; it is read again", "application",
+					applicationID, "event", due[i].EventID, "error", err)
+			}
 		}
 
-		return
-	case err != nil:
-		// A WEBHOOK THAT CANNOT BE OPENED NOW is a failed try of each delivery due, so one
-		// that never opens is given up on after its attempts and reported, never owed for
-		// ever, and one that opens again (a key file put back) is delivered.
-		if ctx.Err() != nil {
-			return
-		}
-
-		d.log.Warn("an application's webhook could not be opened; its deliveries wait", "application",
+		return OpenedWebhook{}, false
+	case !errors.Is(err, errWebhookUnopened):
+		// COULD NOT TELL (the ledger, the key's custody) counts against nothing: the turn
+		// ends and the next look reads it again.
+		d.log.Warn("could not open an application's webhook; its deliveries wait", "application",
 			applicationID, "error", err)
 
-		for i := range due {
-			d.failed(ctx, &due[i], "its webhook could not be opened", false)
-		}
-
-		return
+		return OpenedWebhook{}, false
 	}
 
-	for i := range due {
-		if ctx.Err() != nil || time.Since(began) >= d.turn {
-			return
-		}
+	// A WEBHOOK WHOSE VALUES DO NOT OPEN counts as a failed try of what it is owed, so one
+	// that never opens is given up on after its tries and reported, never owed for ever,
+	// and one that opens again (a key file put back) is delivered. It is the webhook as
+	// it stands, by its version and data key, that failed.
+	d.log.Warn("an application's webhook could not be opened; its deliveries wait", "application",
+		applicationID, "error", err)
 
-		if !d.deliver(ctx, &hook, &due[i]) {
-			return
-		}
+	w, readErr := d.a.ReadApplicationWebhook(ctx, applicationID)
+	if readErr != nil {
+		return OpenedWebhook{}, false
 	}
+
+	d.retry(ctx, alloc.WebhookTry{ApplicationID: applicationID, Version: w.Version, DataKeyID: w.DataKeyID},
+		&due[0], "its webhook could not be opened")
+
+	return OpenedWebhook{}, false
 }
 
 // deliver sends one delivery and records what became of it, and says whether the next of
 // its application's may be sent this turn.
 func (d *webhookDeliverer) deliver(ctx context.Context, hook *OpenedWebhook, w *alloc.WebhookDelivery) bool {
 	if w.Payload == "" {
-		// AN EVENT THE LOG NO LONGER HOLDS has nothing to send, and is settled rather than
-		// owed for ever.
-		d.settle(ctx, w, false, "its event is no longer kept")
+		// AN EVENT THE LOG NO LONGER HOLDS has nothing to send, and is given up on rather
+		// than owed for ever, counting no try.
+		if err := d.a.GiveUpWebhookDelivery(ctx, w.EventID, "its event is no longer kept"); err != nil &&
+			ctx.Err() == nil {
+			d.log.Warn("could not give up on a webhook delivery; it is read again", "application",
+				w.ApplicationID, "event", w.EventID, "error", err)
+		}
 
 		return true
 	}
@@ -581,11 +656,12 @@ func (d *webhookDeliverer) deliver(ctx context.Context, hook *OpenedWebhook, w *
 		return false
 	}
 
+	try := alloc.WebhookTry{ApplicationID: w.ApplicationID, Version: hook.Version(), DataKeyID: hook.DataKeyID()}
 	at := d.now()
 
 	signature, err := appevent.Sign(hook.Secrets(), w.EventID, at, []byte(w.Payload))
 	if err != nil {
-		d.failed(ctx, w, "its webhook has no secret to sign with", true)
+		d.settle(ctx, try, w, false, "its webhook has no secret to sign with")
 
 		return true
 	}
@@ -595,51 +671,61 @@ func (d *webhookDeliverer) deliver(ctx context.Context, hook *OpenedWebhook, w *
 	header.Set(appevent.HeaderTimestamp, appevent.Timestamp(at))
 	header.Set(appevent.HeaderSignature, signature)
 
+	// ONE SEND MAY STILL REACH A WEBHOOK REMOVED OR REPLACED WHILE IT IS UNDER WAY, which no
+	// ledger write can hold back; its answer is recorded only while that webhook stands.
 	err = d.send(ctx, "application "+w.ApplicationID, hook.URL(), []byte(w.Payload), header)
 
 	switch {
 	case err == nil:
-		d.settle(ctx, w, true, "")
+		d.settle(ctx, try, w, true, "")
 
 		return true
 	case ctx.Err() != nil:
 		return false
 	case errors.Is(err, alerts.ErrPermanent):
-		d.failed(ctx, w, webhookFailureText(err), true)
+		d.settle(ctx, try, w, false, webhookFailureText(err))
 
 		return true
 	default:
-		d.failed(ctx, w, webhookFailureText(err), false)
+		d.retry(ctx, try, w, webhookFailureText(err))
 
 		return false
 	}
 }
 
-// failed records a failed try of w: given up on when permanent or its attempts are
-// spent, and tried again after its wait otherwise.
-func (d *webhookDeliverer) failed(ctx context.Context, w *alloc.WebhookDelivery, why string, permanent bool) {
-	if permanent || w.Attempts+1 >= webhookMaxAttempts {
-		d.log.Warn("gave up on an application's webhook delivery; it is reported, and never sent again",
-			"application", w.ApplicationID, "event", w.EventID, "attempts", w.Attempts+1, "why", why)
-		d.settle(ctx, w, false, why)
+// retry records a failed try of webhook made with w: counted against everything it is owed
+// now, tried again after w's wait, and given up on where its tries are spent.
+func (d *webhookDeliverer) retry(ctx context.Context, webhook alloc.WebhookTry, w *alloc.WebhookDelivery, why string) {
+	now := d.now()
 
-		return
-	}
+	gaveUp, err := d.a.RetryWebhookDeliveries(ctx, webhook, now, now.Add(webhookRetryAfter(w.Attempts)), why,
+		webhookMaxAttempts)
 
-	if err := d.a.RetryWebhookDelivery(ctx, w.EventID, d.now().Add(webhookRetryAfter(w.Attempts)), why); err != nil &&
-		ctx.Err() == nil {
-		d.log.Warn("could not record a failed webhook delivery; it is tried again", "application", w.ApplicationID,
-			"event", w.EventID, "error", err)
+	switch {
+	case err != nil && ctx.Err() == nil:
+		d.log.Warn("could not record a failed webhook delivery; it is tried again", "application",
+			webhook.ApplicationID, "event", w.EventID, "error", err)
+	case gaveUp > 0:
+		d.log.Warn("gave up on an application's webhook deliveries; they are reported, and never sent again",
+			"application", webhook.ApplicationID, "deliveries", gaveUp, "why", why)
 	}
 }
 
-// settle ends w, delivered or given up on.
-func (d *webhookDeliverer) settle(ctx context.Context, w *alloc.WebhookDelivery, delivered bool, why string) {
-	if err := d.a.SettleWebhookDelivery(ctx, w.EventID, delivered, why); err != nil && ctx.Err() == nil {
+// settle ends w by its try's answer, delivered or given up on, while webhook stands.
+func (d *webhookDeliverer) settle(ctx context.Context, webhook alloc.WebhookTry, w *alloc.WebhookDelivery,
+	delivered bool, why string,
+) {
+	ended, err := d.a.SettleWebhookDelivery(ctx, webhook, w.EventID, delivered, why)
+
+	switch {
+	case err != nil && ctx.Err() == nil:
 		// DELIVERED AND NOT RECORDED: the next pass sends it again, and the receiver
 		// deduplicates it by its webhook-id.
 		d.log.Warn("could not record a webhook delivery's end; it may be sent again", "application",
 			w.ApplicationID, "event", w.EventID, "error", err)
+	case ended && !delivered:
+		d.log.Warn("gave up on an application's webhook delivery; it is reported, and never sent again",
+			"application", w.ApplicationID, "event", w.EventID, "why", why)
 	}
 }
 

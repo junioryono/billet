@@ -134,12 +134,15 @@
             "description": "Quotas are what the application may hold at once, and start in a minute."
           },
           "webhook": {
-            "allOf": [
+            "anyOf": [
               {
                 "$ref": "#/components/schemas/api.ApplicationWebhookResponse"
+              },
+              {
+                "type": "null"
               }
             ],
-            "description": "Webhook is where the application's events' deliveries stand (#1028): its operator sets the webhook, and its address and secrets are never shown here."
+            "description": "Webhook is where the application's events' deliveries stand (#1028), shown to a key that reads its events (events:read) and absent for any other: its operator sets the webhook, and its address and secrets are never shown here."
           }
         },
         "required": [
@@ -148,8 +151,7 @@
           "key",
           "name",
           "owner",
-          "quotas",
-          "webhook"
+          "quotas"
         ],
         "type": "object"
       },

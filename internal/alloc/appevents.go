@@ -640,56 +640,94 @@ func (a *Allocator) WebhookDeliveryStillOwed(ctx context.Context, eventID string
 	return owed, err
 }
 
-// RetryWebhookDelivery records a failed try of a delivery still owed, to be made again at
-// next.
-func (a *Allocator) RetryWebhookDelivery(ctx context.Context, eventID string, next time.Time, why string) error {
-	return a.db.Tx(ctx, func(tx *sql.Tx) error {
-		if _, err := state.WriteQueries(tx).RetryApplicationWebhookDelivery(ctx,
-			ledgerdb.RetryApplicationWebhookDeliveryParams{NextAt: ts(next), LastError: why, EventID: eventID}); err != nil {
-			return fmt.Errorf("alloc: record a failed try of webhook delivery %s: %w", eventID, err)
+// WebhookTry names the webhook a try was sent to: its application, version and data key.
+// A try's answer is recorded only while that webhook stands, so an answer of one removed
+// or replaced since changes nothing the webhook that stands is owed.
+type WebhookTry struct {
+	ApplicationID string
+	Version       int64
+	DataKeyID     string
+}
+
+// RetryWebhookDeliveries records a try of webhook's destination that may succeed if made
+// again (why), counted against every delivery it is owed at now, each moved to next, and
+// gives up on those whose tries reach maxAttempts; it answers how many were given up on.
+// Its destination failed, not one event, so it is asked again once, its backlog ages
+// together and is given up on together, and no application owed less waits behind it.
+func (a *Allocator) RetryWebhookDeliveries(ctx context.Context, webhook WebhookTry, now, next time.Time, why string,
+	maxAttempts int64,
+) (int64, error) {
+	var gaveUp int64
+
+	err := a.db.Tx(ctx, func(tx *sql.Tx) error {
+		q := state.WriteQueries(tx)
+
+		tried, err := q.RetryApplicationWebhookDeliveries(ctx, ledgerdb.RetryApplicationWebhookDeliveriesParams{
+			NextAt: ts(next), LastError: why, ApplicationID: webhook.ApplicationID, Now: ts(now),
+			Version: webhook.Version, DataKeyID: webhook.DataKeyID,
+		})
+		if err != nil {
+			return fmt.Errorf("alloc: record a failed try of application %s's webhook: %w", webhook.ApplicationID, err)
+		}
+
+		if tried == 0 {
+			return nil
+		}
+
+		gaveUp, err = q.GiveUpSpentApplicationWebhookDeliveries(ctx,
+			ledgerdb.GiveUpSpentApplicationWebhookDeliveriesParams{SettledAt: ts(a.now()),
+				ApplicationID: webhook.ApplicationID, MaxAttempts: maxAttempts})
+		if err != nil {
+			return fmt.Errorf("alloc: give up on application %s's spent webhook deliveries: %w",
+				webhook.ApplicationID, err)
 		}
 
 		return nil
 	})
+
+	return gaveUp, err
 }
 
-// SettleWebhookDelivery ends a delivery still owed, delivered or given up on with why.
-func (a *Allocator) SettleWebhookDelivery(ctx context.Context, eventID string, delivered bool, why string) error {
+// SettleWebhookDelivery ends a delivery by its try's answer, delivered or given up on
+// with why, once, and only while webhook stands: it answers whether it ended it.
+func (a *Allocator) SettleWebhookDelivery(ctx context.Context, webhook WebhookTry, eventID string, delivered bool,
+	why string,
+) (bool, error) {
 	settled := DeliveryFailed
 	if delivered {
 		settled = DeliveryDelivered
 	}
 
-	return a.db.Tx(ctx, func(tx *sql.Tx) error {
-		if _, err := state.WriteQueries(tx).SettleApplicationWebhookDelivery(ctx,
+	var ended bool
+
+	err := a.db.Tx(ctx, func(tx *sql.Tx) error {
+		n, err := state.WriteQueries(tx).SettleApplicationWebhookDelivery(ctx,
 			ledgerdb.SettleApplicationWebhookDeliveryParams{State: string(settled), LastError: why,
-				SettledAt: ts(a.now()), EventID: eventID}); err != nil {
+				SettledAt: ts(a.now()), EventID: eventID, Version: webhook.Version, DataKeyID: webhook.DataKeyID})
+		if err != nil {
 			return fmt.Errorf("alloc: settle webhook delivery %s: %w", eventID, err)
 		}
 
+		ended = n > 0
+
 		return nil
 	})
+
+	return ended, err
 }
 
-// FailWebhookDeliveriesOf gives up on every delivery still owed to one application's
-// webhook, with why, and answers how many: its webhook is gone or cannot be used.
-func (a *Allocator) FailWebhookDeliveriesOf(ctx context.Context, applicationID, why string) (int64, error) {
-	var failed int64
-
-	err := a.db.Tx(ctx, func(tx *sql.Tx) error {
-		n, err := state.WriteQueries(tx).FailApplicationWebhookDeliveriesOf(ctx,
-			ledgerdb.FailApplicationWebhookDeliveriesOfParams{LastError: why, SettledAt: ts(a.now()),
-				ApplicationID: applicationID})
-		if err != nil {
-			return fmt.Errorf("alloc: give up on application %s's webhook deliveries: %w", applicationID, err)
+// GiveUpWebhookDelivery gives up on a delivery with nothing to try, its webhook or its
+// event gone, with why, once, counting no try.
+func (a *Allocator) GiveUpWebhookDelivery(ctx context.Context, eventID, why string) error {
+	return a.db.Tx(ctx, func(tx *sql.Tx) error {
+		if _, err := state.WriteQueries(tx).GiveUpApplicationWebhookDelivery(ctx,
+			ledgerdb.GiveUpApplicationWebhookDeliveryParams{LastError: why, SettledAt: ts(a.now()),
+				EventID: eventID}); err != nil {
+			return fmt.Errorf("alloc: give up on webhook delivery %s: %w", eventID, err)
 		}
-
-		failed = n
 
 		return nil
 	})
-
-	return failed, err
 }
 
 // WebhookDeliveryOf reads one event's delivery: ErrApplicationWebhookNotFound for an event

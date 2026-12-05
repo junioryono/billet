@@ -69,5 +69,9 @@ CREATE INDEX application_webhook_deliveries_settled_idx ON application_webhook_d
 -- +billet:end
 
 -- +billet:statement
+CREATE INDEX application_webhook_deliveries_of_idx ON application_webhook_deliveries(application_id, state, settled_at);
+-- +billet:end
+
+-- +billet:statement
 ALTER TABLE browser_live_views ADD COLUMN opened_at text NOT NULL DEFAULT '';
 -- +billet:end

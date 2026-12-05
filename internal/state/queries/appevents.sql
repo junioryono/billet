@@ -103,16 +103,43 @@ SELECT d.event_id, d.attempts, CAST(COALESCE(l.payload, '') AS TEXT) AS payload,
  ORDER BY CAST(COALESCE(l.seq, 0) AS BIGINT), d.event_id
  LIMIT CAST(@max_rows AS BIGINT);
 
--- name: RetryApplicationWebhookDelivery :execrows
--- A try that may succeed if made again; only one still owed.
+-- name: RetryApplicationWebhookDeliveries :execrows
+-- A try of an application's webhook that may succeed if made again, counted against
+-- every delivery it is owed at @now and moving each to @next_at: its destination failed,
+-- not one event, so it is asked again once rather than once an event, and its backlog
+-- ages together. Only while the webhook the try was sent to stands, by its version and
+-- data key: an answer of a webhook replaced since changes nothing the new one is owed.
 UPDATE application_webhook_deliveries
    SET attempts = attempts + 1, next_at = @next_at, last_error = @last_error
- WHERE event_id = @event_id AND state = 'pending';
+ WHERE application_webhook_deliveries.application_id = @application_id AND state = 'pending'
+   AND next_at <= CAST(@now AS TEXT)
+   AND EXISTS (SELECT 1 FROM application_webhooks w
+                WHERE w.application_id = application_webhook_deliveries.application_id
+                  AND w.version = @version AND w.data_key_id = @data_key_id);
+
+-- name: GiveUpSpentApplicationWebhookDeliveries :execrows
+-- Gives up on an application's deliveries whose tries are spent, with the try's words.
+UPDATE application_webhook_deliveries
+   SET state = 'failed', settled_at = @settled_at
+ WHERE application_id = @application_id AND state = 'pending'
+   AND attempts >= CAST(@max_attempts AS BIGINT);
 
 -- name: SettleApplicationWebhookDelivery :execrows
--- Ends a delivery, delivered or given up on, once: an answer stands.
+-- Ends a delivery by its try's answer, delivered or given up on, once, and only while the
+-- webhook it was sent to stands, by its version and data key: an answer of a webhook
+-- replaced since leaves it owed to the one that stands.
 UPDATE application_webhook_deliveries
    SET state = @state, attempts = attempts + 1, last_error = @last_error, settled_at = @settled_at
+ WHERE event_id = @event_id AND state = 'pending'
+   AND EXISTS (SELECT 1 FROM application_webhooks w
+                WHERE w.application_id = application_webhook_deliveries.application_id
+                  AND w.version = @version AND w.data_key_id = @data_key_id);
+
+-- name: GiveUpApplicationWebhookDelivery :execrows
+-- Gives up on a delivery with nothing to try (its webhook or its event gone), once,
+-- counting no try.
+UPDATE application_webhook_deliveries
+   SET state = 'failed', last_error = @last_error, settled_at = @settled_at
  WHERE event_id = @event_id AND state = 'pending';
 
 -- name: FailApplicationWebhookDeliveriesOf :execrows

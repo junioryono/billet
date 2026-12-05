@@ -72,6 +72,10 @@ type ViewStream struct {
 	Life   context.Context //nolint:containedctx // the session's running, which the view ends with
 	End    func()
 	Abort  func()
+	// Opened records the view's open, once its viewer's connection is upgraded and never
+	// before, so nothing is recorded of a view the edge refused; a view whose open could
+	// not be recorded is ended (#1028). Nil records nothing.
+	Opened func(context.Context) error
 }
 
 // The live view's bounds: the views an application and the edge hold at once, the
@@ -328,6 +332,17 @@ func (s *Server) view(w http.ResponseWriter, r *http.Request) {
 		st.Abort()
 
 		return
+	}
+
+	// RECORDED ONLY ONCE OPEN, within the admission's bound and the grant: an open the
+	// ledger did not take is no view, and its viewer may connect again.
+	if st.Opened != nil {
+		if err := st.Opened(bound); err != nil {
+			st.Abort()
+			conn.Close(websocket.CloseRelayLost, "the live view's open could not be recorded; connect again")
+
+			return
+		}
 	}
 
 	s.relayView(r.Context(), conn, g, st, ref.Input)

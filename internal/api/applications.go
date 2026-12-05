@@ -53,7 +53,8 @@ type ApplicationView struct {
 	// EmbedOriginsUnreadable says the ledger holds a list billet did not write.
 	EmbedOrigins           []string
 	EmbedOriginsUnreadable bool
-	// Webhook is where its events' deliveries stand (#1028).
+	// Webhook is where its events' deliveries stand (#1028), read only for a key that
+	// reads its events.
 	Webhook WebhookView
 }
 
@@ -86,9 +87,10 @@ type ApplicationResponse struct {
 	// EmbedOriginsUnreadable says the ledger holds a list of embed origins billet did not
 	// write: the live view is framed nowhere until they are set again. Absent otherwise.
 	EmbedOriginsUnreadable bool `json:"embed_origins_unreadable,omitempty"`
-	// Webhook is where the application's events' deliveries stand (#1028): its operator
-	// sets the webhook, and its address and secrets are never shown here.
-	Webhook ApplicationWebhookResponse `json:"webhook"`
+	// Webhook is where the application's events' deliveries stand (#1028), shown to a key
+	// that reads its events (events:read) and absent for any other: its operator sets the
+	// webhook, and its address and secrets are never shown here.
+	Webhook *ApplicationWebhookResponse `json:"webhook,omitempty"`
 }
 
 // ApplicationWebhookResponse is how an application's webhook's deliveries stand.
@@ -233,10 +235,12 @@ func (a *API) application(w http.ResponseWriter, r *http.Request, g *webauth.Gra
 		out.EmbedOrigins = []string{}
 	}
 
-	out.Webhook = ApplicationWebhookResponse{Configured: v.Webhook.Configured, Pending: v.Webhook.Pending,
-		Failed: v.Webhook.Failed, LastFailure: v.Webhook.LastFailure}
-	if !v.Webhook.LastFailureAt.IsZero() {
-		out.Webhook.LastFailureAt = v.Webhook.LastFailureAt.UTC().Format(time.RFC3339)
+	if g.Permits(webauth.ScopeEventsRead) {
+		out.Webhook = &ApplicationWebhookResponse{Configured: v.Webhook.Configured, Pending: v.Webhook.Pending,
+			Failed: v.Webhook.Failed, LastFailure: v.Webhook.LastFailure}
+		if !v.Webhook.LastFailureAt.IsZero() {
+			out.Webhook.LastFailureAt = v.Webhook.LastFailureAt.UTC().Format(time.RFC3339)
+		}
 	}
 
 	WriteJSON(w, http.StatusOK, out)

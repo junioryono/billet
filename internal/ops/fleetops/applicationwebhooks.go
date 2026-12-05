@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"net/url"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
@@ -75,11 +76,16 @@ func cmdApplicationsWebhook(ctx context.Context, env cli.Env, args []string) err
 }
 
 // webhookApplication parses a webhook command's flags and its application's name, which
-// it requires.
+// it requires. A refusal quotes none of its arguments, since one may be an address.
 func webhookApplication(fs *flag.FlagSet, args []string) (string, error) {
 	named, err := cli.ParseWithName(fs, args)
-	if err != nil {
+
+	switch {
+	case errors.Is(err, flag.ErrHelp):
 		return "", err
+	case err != nil:
+		return "", errors.New("its arguments are not ones it takes (none is quoted here, since one may be an " +
+			"address); " + webhookUsage)
 	}
 
 	if named == "" {
@@ -89,17 +95,47 @@ func webhookApplication(fs *flag.FlagSet, args []string) (string, error) {
 	return named, nil
 }
 
-// looksLikeAddress says arg reads as a URL with a scheme and a host: what a webhook's
-// address is, never anything the commands take.
+// looksLikeAddress says arg reads as a URL with a scheme and a host, or as a host name
+// followed by a path: what a webhook's address is, never anything the commands take.
 func looksLikeAddress(arg string) bool {
 	_, value, isFlag := strings.Cut(arg, "=")
 	if isFlag && strings.HasPrefix(arg, "-") {
 		arg = value
 	}
 
-	u, err := url.Parse(strings.TrimSpace(arg))
+	arg = strings.TrimSpace(arg)
+	if hostAndPath.MatchString(arg) {
+		return true
+	}
+
+	u, err := url.Parse(arg)
 
 	return err == nil && u.Scheme != "" && u.Host != ""
+}
+
+// hostAndPath is a host name with a top-level domain, a port or not, and a path after it:
+// an address written without its scheme.
+var hostAndPath = regexp.MustCompile(`^[A-Za-z0-9-]+(\.[A-Za-z0-9-]+)*\.[A-Za-z]{2,63}(:[0-9]{1,5})?/`)
+
+// webhookApplicationNamed is the application a webhook command names, by its id or its
+// name; one that is not found is said so without quoting what was given, which may be an
+// address given in the application's place.
+func webhookApplicationNamed(ctx context.Context, a *alloc.Allocator, name string) (alloc.Application, error) {
+	if name == "" {
+		return alloc.Application{}, errors.New("name an application by its id or its name")
+	}
+
+	found, err := a.Application(ctx, name)
+	if errors.Is(err, alloc.ErrApplicationNotFound) {
+		found, err = a.ApplicationNamed(ctx, name)
+	}
+
+	if errors.Is(err, alloc.ErrApplicationNotFound) {
+		return alloc.Application{}, errors.New("no application has that id or name; `billet applications list` " +
+			"shows them")
+	}
+
+	return found, err
 }
 
 // readWebhookAddress reads a webhook's address from the file path names, held to the
@@ -185,7 +221,7 @@ func cmdWebhookSet(ctx context.Context, env cli.Env, args []string) error {
 	}
 	defer closeDB()
 
-	ap, err := applicationNamed(ctx, a, named)
+	ap, err := webhookApplicationNamed(ctx, a, named)
 	if err != nil {
 		return err
 	}
@@ -230,7 +266,7 @@ func cmdWebhookRotate(ctx context.Context, env cli.Env, args []string) error {
 	}
 	defer closeDB()
 
-	ap, err := applicationNamed(ctx, a, named)
+	ap, err := webhookApplicationNamed(ctx, a, named)
 	if err != nil {
 		return err
 	}
@@ -271,7 +307,7 @@ func cmdWebhookRemove(ctx context.Context, env cli.Env, args []string) error {
 	}
 	defer closeDB()
 
-	ap, err := applicationNamed(ctx, a, named)
+	ap, err := webhookApplicationNamed(ctx, a, named)
 	if err != nil {
 		return err
 	}
@@ -377,15 +413,15 @@ func queueWebhookTest(ctx context.Context, env cli.Env, cfgPath, named string) (
 	}
 	defer closeDB()
 
-	ap, err := applicationNamed(ctx, a, named)
+	ap, err := webhookApplicationNamed(ctx, a, named)
 	if err != nil {
 		return "", alloc.Application{}, err
 	}
 
 	id, err := a.QueueWebhookTest(ctx, ap.ID, operatorBy())
 	if errors.Is(err, alloc.ErrApplicationWebhookNotFound) {
-		return "", alloc.Application{}, fmt.Errorf("application %s has no webhook; `billet applications webhook %s "+
-			"set` sets one", strconv.Quote(ap.Name), ap.ID)
+		return "", alloc.Application{}, fmt.Errorf("application %s has no webhook; `billet applications webhook "+
+			"set %s` sets one", strconv.Quote(ap.Name), ap.ID)
 	}
 
 	return id, ap, err
@@ -429,7 +465,7 @@ func cmdWebhookShow(ctx context.Context, env cli.Env, args []string) error {
 	}
 	defer closeDB()
 
-	ap, err := applicationNamed(ctx, a, named)
+	ap, err := webhookApplicationNamed(ctx, a, named)
 	if err != nil {
 		return err
 	}
@@ -464,7 +500,8 @@ func cmdWebhookShow(ctx context.Context, env cli.Env, args []string) error {
 		return err
 	}
 
-	for _, f := range failed {
+	for i := range failed {
+		f := &failed[i]
 		out.Failures = append(out.Failures, failureJSON{Event: f.EventID, Type: string(f.EventType),
 			Attempts: f.Attempts, At: appStamp(f.SettledAt), Why: f.LastError})
 	}

@@ -158,6 +158,50 @@ func (q *Queries) FailApplicationWebhookDeliveriesOf(ctx context.Context, arg Fa
 	return result.RowsAffected()
 }
 
+const giveUpApplicationWebhookDelivery = `-- name: GiveUpApplicationWebhookDelivery :execrows
+UPDATE application_webhook_deliveries
+   SET state = 'failed', last_error = $1, settled_at = $2
+ WHERE event_id = $3 AND state = 'pending'
+`
+
+type GiveUpApplicationWebhookDeliveryParams struct {
+	LastError string
+	SettledAt string
+	EventID   string
+}
+
+// Gives up on a delivery with nothing to try (its webhook or its event gone), once,
+// counting no try.
+func (q *Queries) GiveUpApplicationWebhookDelivery(ctx context.Context, arg GiveUpApplicationWebhookDeliveryParams) (int64, error) {
+	result, err := q.db.ExecContext(ctx, giveUpApplicationWebhookDelivery, arg.LastError, arg.SettledAt, arg.EventID)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected()
+}
+
+const giveUpSpentApplicationWebhookDeliveries = `-- name: GiveUpSpentApplicationWebhookDeliveries :execrows
+UPDATE application_webhook_deliveries
+   SET state = 'failed', settled_at = $1
+ WHERE application_id = $2 AND state = 'pending'
+   AND attempts >= CAST($3 AS BIGINT)
+`
+
+type GiveUpSpentApplicationWebhookDeliveriesParams struct {
+	SettledAt     string
+	ApplicationID string
+	MaxAttempts   int64
+}
+
+// Gives up on an application's deliveries whose tries are spent, with the try's words.
+func (q *Queries) GiveUpSpentApplicationWebhookDeliveries(ctx context.Context, arg GiveUpSpentApplicationWebhookDeliveriesParams) (int64, error) {
+	result, err := q.db.ExecContext(ctx, giveUpSpentApplicationWebhookDeliveries, arg.SettledAt, arg.ApplicationID, arg.MaxAttempts)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected()
+}
+
 const insertApplicationEvent = `-- name: InsertApplicationEvent :exec
 INSERT INTO application_event_log (id, application_id, seq, event_type, at, payload)
 VALUES ($1, $2, $3, $4, $5, $6)
@@ -535,21 +579,39 @@ func (q *Queries) ReadApplicationWebhookDelivery(ctx context.Context, eventID st
 	return i, err
 }
 
-const retryApplicationWebhookDelivery = `-- name: RetryApplicationWebhookDelivery :execrows
+const retryApplicationWebhookDeliveries = `-- name: RetryApplicationWebhookDeliveries :execrows
 UPDATE application_webhook_deliveries
    SET attempts = attempts + 1, next_at = $1, last_error = $2
- WHERE event_id = $3 AND state = 'pending'
+ WHERE application_webhook_deliveries.application_id = $3 AND state = 'pending'
+   AND next_at <= CAST($4 AS TEXT)
+   AND EXISTS (SELECT 1 FROM application_webhooks w
+                WHERE w.application_id = application_webhook_deliveries.application_id
+                  AND w.version = $5 AND w.data_key_id = $6)
 `
 
-type RetryApplicationWebhookDeliveryParams struct {
-	NextAt    string
-	LastError string
-	EventID   string
+type RetryApplicationWebhookDeliveriesParams struct {
+	NextAt        string
+	LastError     string
+	ApplicationID string
+	Now           string
+	Version       int64
+	DataKeyID     string
 }
 
-// A try that may succeed if made again; only one still owed.
-func (q *Queries) RetryApplicationWebhookDelivery(ctx context.Context, arg RetryApplicationWebhookDeliveryParams) (int64, error) {
-	result, err := q.db.ExecContext(ctx, retryApplicationWebhookDelivery, arg.NextAt, arg.LastError, arg.EventID)
+// A try of an application's webhook that may succeed if made again, counted against
+// every delivery it is owed at @now and moving each to @next_at: its destination failed,
+// not one event, so it is asked again once rather than once an event, and its backlog
+// ages together. Only while the webhook the try was sent to stands, by its version and
+// data key: an answer of a webhook replaced since changes nothing the new one is owed.
+func (q *Queries) RetryApplicationWebhookDeliveries(ctx context.Context, arg RetryApplicationWebhookDeliveriesParams) (int64, error) {
+	result, err := q.db.ExecContext(ctx, retryApplicationWebhookDeliveries,
+		arg.NextAt,
+		arg.LastError,
+		arg.ApplicationID,
+		arg.Now,
+		arg.Version,
+		arg.DataKeyID,
+	)
 	if err != nil {
 		return 0, err
 	}
@@ -560,6 +622,9 @@ const settleApplicationWebhookDelivery = `-- name: SettleApplicationWebhookDeliv
 UPDATE application_webhook_deliveries
    SET state = $1, attempts = attempts + 1, last_error = $2, settled_at = $3
  WHERE event_id = $4 AND state = 'pending'
+   AND EXISTS (SELECT 1 FROM application_webhooks w
+                WHERE w.application_id = application_webhook_deliveries.application_id
+                  AND w.version = $5 AND w.data_key_id = $6)
 `
 
 type SettleApplicationWebhookDeliveryParams struct {
@@ -567,15 +632,21 @@ type SettleApplicationWebhookDeliveryParams struct {
 	LastError string
 	SettledAt string
 	EventID   string
+	Version   int64
+	DataKeyID string
 }
 
-// Ends a delivery, delivered or given up on, once: an answer stands.
+// Ends a delivery by its try's answer, delivered or given up on, once, and only while the
+// webhook it was sent to stands, by its version and data key: an answer of a webhook
+// replaced since leaves it owed to the one that stands.
 func (q *Queries) SettleApplicationWebhookDelivery(ctx context.Context, arg SettleApplicationWebhookDeliveryParams) (int64, error) {
 	result, err := q.db.ExecContext(ctx, settleApplicationWebhookDelivery,
 		arg.State,
 		arg.LastError,
 		arg.SettledAt,
 		arg.EventID,
+		arg.Version,
+		arg.DataKeyID,
 	)
 	if err != nil {
 		return 0, err

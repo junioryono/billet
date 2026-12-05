@@ -1,6 +1,7 @@
 package api_test
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -62,7 +63,7 @@ func rendered(t *testing.T, seq int64, typ appevent.Type, data appevent.Data) ap
 		t.Fatalf("Render: %v", err)
 	}
 
-	return api.LoggedEvent{Seq: seq, Payload: body}
+	return api.LoggedEvent{Seq: seq, ID: e.ID, Payload: body}
 }
 
 func eventsAPI(t *testing.T, events api.Events) *api.API {
@@ -192,18 +193,20 @@ func TestAnEventBilletDidNotRenderIsNeverAnswered(t *testing.T) {
 	t.Parallel()
 
 	good := string(rendered(t, 1, appevent.SessionStarted, appevent.Data{}).Payload)
+	id := strings.Repeat("1", 32)
 
 	for name, stored := range map[string]api.LoggedEvent{
-		"another application's": {Seq: 1, Payload: []byte(strings.Replace(good, wsID(7), wsID(9), 1))},
-		"another place":         {Seq: 2, Payload: []byte(good)},
-		"no JSON":               {Seq: 1, Payload: []byte("guest said this")},
-		"something after it":    {Seq: 1, Payload: []byte(good + ` "guest said this"`)},
-		"a type billet never told": {Seq: 1, Payload: []byte(strings.Replace(good, `"session.started"`,
+		"another application's": {Seq: 1, ID: id, Payload: []byte(strings.Replace(good, wsID(7), wsID(9), 1))},
+		"another place":         {Seq: 2, ID: id, Payload: []byte(good)},
+		"another row's":         {Seq: 1, ID: strings.Repeat("2", 32), Payload: []byte(good)},
+		"no JSON":               {Seq: 1, ID: id, Payload: []byte("guest said this")},
+		"something after it":    {Seq: 1, ID: id, Payload: []byte(good + ` "guest said this"`)},
+		"a type of no shape": {Seq: 1, ID: id, Payload: []byte(strings.Replace(good, `"session.started"`,
 			`"guest said this"`, 1))},
-		"an id that is no id": {Seq: 1, Payload: []byte(strings.Replace(good, `"id":"`+strings.Repeat("1", 32)+`"`,
-			`"id":"guest said this"`, 1))},
+		"an id that is no id": {Seq: 1, ID: "guest said this", Payload: []byte(strings.Replace(good,
+			`"id":"`+id+`"`, `"id":"guest said this"`, 1))},
 	} {
-		if stored.Payload == nil || string(stored.Payload) == good && name != "another place" {
+		if stored.Payload == nil || string(stored.Payload) == good && name != "another place" && name != "another row's" {
 			t.Fatalf("%s: the payload was not changed", name)
 		}
 
@@ -230,13 +233,53 @@ func TestAFieldANewerBilletAddedIsLeftOut(t *testing.T) {
 		t.Fatal("the payload was not changed")
 	}
 
-	a := eventsAPI(t, &fakeEvents{stream: []api.LoggedEvent{{Seq: 1, Payload: []byte(newer)}}})
+	a := eventsAPI(t, &fakeEvents{stream: []api.LoggedEvent{{Seq: 1, ID: strings.Repeat("1", 32),
+		Payload: []byte(newer)}}})
 
 	code, body := get(t, a, keyGrant(t, wsID(7), wsID(8), webauth.ScopeEventsRead), "/api/v1/events",
 		"/api/v1/events")
 	if page := eventList(t, body); code != http.StatusOK || len(page.Events) != 1 ||
 		page.Events[0].Data.SessionID != wsID(1) || strings.Contains(string(body), "newer") {
 		t.Fatalf("an event with a newer field answered %d %s", code, body)
+	}
+}
+
+// A TYPE A NEWER BILLET TOLD IS ANSWERED AS IT READS, never a refusal, where it has the
+// shape of billet's types.
+func TestATypeANewerBilletToldIsAnswered(t *testing.T) {
+	t.Parallel()
+
+	stored := rendered(t, 1, appevent.SessionStarted, appevent.Data{})
+	stored.Payload = []byte(strings.Replace(string(stored.Payload), `"session.started"`, `"session.newer_kind"`, 1))
+
+	a := eventsAPI(t, &fakeEvents{stream: []api.LoggedEvent{stored}})
+
+	code, body := get(t, a, keyGrant(t, wsID(7), wsID(8), webauth.ScopeEventsRead), "/api/v1/events",
+		"/api/v1/events")
+	if page := eventList(t, body); code != http.StatusOK || len(page.Events) != 1 ||
+		page.Events[0].Type != "session.newer_kind" {
+		t.Fatalf("an event of a newer type answered %d %s", code, body)
+	}
+}
+
+// AN EVENT THAT DOES NOT READ ENDS THE PAGE BEFORE IT: the events before it are answered,
+// with next at the last of them, so a reader is held at that event and never past it.
+func TestAnEventThatDoesNotReadEndsThePageBeforeIt(t *testing.T) {
+	t.Parallel()
+
+	broken := rendered(t, 2, appevent.SessionEnded, appevent.Data{})
+	broken.Payload = []byte("guest said this")
+
+	a := eventsAPI(t, &fakeEvents{stream: []api.LoggedEvent{
+		rendered(t, 1, appevent.SessionStarted, appevent.Data{}), broken,
+		rendered(t, 3, appevent.SessionEnded, appevent.Data{}),
+	}})
+
+	code, body := get(t, a, keyGrant(t, wsID(7), wsID(8), webauth.ScopeEventsRead), "/api/v1/events",
+		"/api/v1/events")
+	if page := eventList(t, body); code != http.StatusOK || len(page.Events) != 1 || page.Events[0].Seq != 1 ||
+		page.Next != "1" || strings.Contains(string(body), "said this") {
+		t.Fatalf("a page holding an event that does not read answered %d %s", code, body)
 	}
 }
 
@@ -284,7 +327,7 @@ func TestTheStreamAnswersEveryFieldOfAnEventsData(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if string(again) != string(stored.Payload) {
+	if !bytes.Equal(again, stored.Payload) {
 		t.Fatalf("the stream answered\n%s\nand the webhook is sent\n%s", again, stored.Payload)
 	}
 }

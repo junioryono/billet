@@ -497,11 +497,10 @@ linters:
               desc: "internal/browser is words a ledger writer imports, and runs no program (#1022)."
 
         # AN APPLICATION'S EVENTS' WORDS ARE A LEAF (#1028). The ledger writer renders
-        # an event in the transaction that records it, the controller's delivery signs
-        # it, and the API holds the stream's events to its types (answering them in a
-        # mirror of its own, which the schema generator reads), so whatever this imported
-        # each would; the standard library only, and no network, since a ledger writer
-        # imports it.
+        # an event in the transaction that records it and the controller's delivery signs
+        # it (the API answers it in a mirror of its own, which the schema generator
+        # reads), so whatever this imported each would; the standard library only, and
+        # no network, since a ledger writer imports it.
         appevent:
           list-mode: strict
           files:
@@ -1268,7 +1267,6 @@ linters:
             - $gostd
             - github.com/junioryono/billet/internal/alloc$
             - github.com/junioryono/billet/internal/api/apiwire$
-            - github.com/junioryono/billet/internal/appevent$
             - github.com/junioryono/billet/internal/application$
             - github.com/junioryono/billet/internal/browser$
             - github.com/junioryono/billet/internal/guestclone$

@@ -10,7 +10,6 @@ import (
 	"regexp"
 	"strconv"
 
-	"github.com/junioryono/billet/internal/appevent"
 	"github.com/junioryono/billet/internal/webauth"
 )
 
@@ -25,10 +24,11 @@ type Events interface {
 	After(ctx context.Context, applicationID string, after int64, limit int) ([]LoggedEvent, error)
 }
 
-// LoggedEvent is one event: its place in its application's stream, and its body as its
-// log keeps it.
+// LoggedEvent is one event: its place in its application's stream, its id, and its body
+// as its log keeps it.
 type LoggedEvent struct {
 	Seq     int64
+	ID      string
 	Payload []byte
 }
 
@@ -139,9 +139,16 @@ func (a *API) listEvents(w http.ResponseWriter, r *http.Request, g *webauth.Gran
 	for _, e := range logged {
 		event, ok := readEvent(e, g.Principal.ApplicationID)
 		if !ok {
-			a.writeRefusal(w, refuseEventsUnread)
+			// AN EVENT THAT DOES NOT READ ends the page before it: the events before it are
+			// answered, with next at the last of them, and the stream is refused only at that
+			// event itself, never answered past it.
+			if len(out.Events) == 0 {
+				a.writeRefusal(w, refuseEventsUnread)
 
-			return
+				return
+			}
+
+			break
 		}
 
 		out.Events = append(out.Events, event)
@@ -154,12 +161,15 @@ func (a *API) listEvents(w http.ResponseWriter, r *http.Request, g *webauth.Gran
 // idShape is billet's ids: 32 lower-case hexadecimal digits.
 var idShape = regexp.MustCompile(`^[0-9a-f]{32}$`)
 
+// typeShape is an event type's: words of billet's, a full stop between two of them.
+var typeShape = regexp.MustCompile(`^[a-z][a-z_]{0,31}\.[a-z][a-z_]{0,31}$`)
+
 // readEvent is the body the webhook is sent, as the stream answers it: one JSON object and
-// nothing after it, of the application's own at its place, with an id and a type of the
-// event's shapes. A FIELD THIS BILLET DOES NOT KNOW IS LEFT OUT, never a refusal: a newer
-// billet adds fields, and an older one serving its stream after a rollback answers what it
-// knows rather than holding the stream at that event until its retention. Anything else
-// is could-not-tell, never a partial event.
+// nothing after it, of the application's own at its place, with its row's id and a type of
+// the event types' shape. A FIELD OR A TYPE THIS BILLET DOES NOT KNOW IS ANSWERED AS IT
+// READS, never a refusal: a newer billet adds them, and an older one serving its stream
+// after a rollback answers what it can rather than holding the stream at that event until
+// its retention. Anything else is could-not-tell, never a partial event.
 func readEvent(e LoggedEvent, applicationID string) (EventResponse, bool) {
 	var event EventResponse
 
@@ -173,8 +183,8 @@ func readEvent(e LoggedEvent, applicationID string) (EventResponse, bool) {
 		return EventResponse{}, false
 	}
 
-	if event.Seq != e.Seq || event.ApplicationID != applicationID || !idShape.MatchString(event.ID) ||
-		!appevent.Type(event.Type).Valid() {
+	if event.Seq != e.Seq || event.ApplicationID != applicationID || event.ID != e.ID ||
+		!idShape.MatchString(event.ID) || !typeShape.MatchString(event.Type) {
 		return EventResponse{}, false
 	}
 

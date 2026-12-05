@@ -311,10 +311,11 @@ func TestASaveLostWithItsComputeIsToldOnce(t *testing.T) {
 	}
 }
 
-// A LIVE VIEW'S OPEN IS TOLD ONLY WHEN IT IS ADMITTED, in the transaction that admits it:
-// a token refused (another session's, revoked), or a session not running where its stream
-// opened, tells nothing and records no use; an admitted open tells exactly one event.
-func TestALiveViewsOpenIsToldOnlyWhenAdmitted(t *testing.T) {
+// A LIVE VIEW'S OPEN IS TOLD ONLY ONCE IT OPENED: its admission, of a token refused
+// (another session's, revoked), a session not running where its stream opened, or one
+// admitted, records and tells nothing; the edge's record of the open tells one event a
+// token.
+func TestALiveViewsOpenIsToldOnlyOnceItOpened(t *testing.T) {
 	// EACH REFUSAL, against a real ledger: it answers its sentinel, records no use and tells
 	// nothing.
 	for name, c := range map[string]struct {
@@ -323,22 +324,22 @@ func TestALiveViewsOpenIsToldOnlyWhenAdmitted(t *testing.T) {
 		want error
 	}{
 		"another application's stream": {open: func(r *viewRig, v browser.LiveView) error {
-			_, err := r.a.OpenBrowserView(t.Context(), strings.Repeat("6", 32), v.ID, r.session.ID, r.compute.ID)
+			_, err := r.a.AdmitBrowserView(t.Context(), strings.Repeat("6", 32), v.ID, r.session.ID, r.compute.ID)
 
 			return err
 		}, want: ErrBrowserLiveViewNotFound},
 		"another session": {open: func(r *viewRig, v browser.LiveView) error {
-			_, err := r.a.OpenBrowserView(t.Context(), r.app.ID, v.ID, strings.Repeat("9", 32), r.compute.ID)
+			_, err := r.a.AdmitBrowserView(t.Context(), r.app.ID, v.ID, strings.Repeat("9", 32), r.compute.ID)
 
 			return err
 		}, want: ErrBrowserLiveViewNotFound},
 		"another compute": {open: func(r *viewRig, v browser.LiveView) error {
-			_, err := r.a.OpenBrowserView(t.Context(), r.app.ID, v.ID, r.session.ID, strings.Repeat("8", 32))
+			_, err := r.a.AdmitBrowserView(t.Context(), r.app.ID, v.ID, r.session.ID, strings.Repeat("8", 32))
 
 			return err
 		}, want: ErrBrowserViewNotRunning},
 		"no such token": {open: func(r *viewRig, _ browser.LiveView) error {
-			_, err := r.a.OpenBrowserView(t.Context(), r.app.ID, strings.Repeat("7", 32), r.session.ID, r.compute.ID)
+			_, err := r.a.AdmitBrowserView(t.Context(), r.app.ID, strings.Repeat("7", 32), r.session.ID, r.compute.ID)
 
 			return err
 		}, want: ErrBrowserLiveViewNotFound},
@@ -386,7 +387,7 @@ func TestALiveViewsOpenIsToldOnlyWhenAdmitted(t *testing.T) {
 		open := c.open
 		if open == nil {
 			open = func(r *viewRig, v browser.LiveView) error {
-				_, err := r.a.OpenBrowserView(t.Context(), r.app.ID, v.ID, r.session.ID, r.compute.ID)
+				_, err := r.a.AdmitBrowserView(t.Context(), r.app.ID, v.ID, r.session.ID, r.compute.ID)
 
 				return err
 			}
@@ -405,7 +406,7 @@ func TestALiveViewsOpenIsToldOnlyWhenAdmitted(t *testing.T) {
 		}
 	}
 
-	// ADMITTED: its use recorded, and its first open told once, however often it reopens.
+	// ADMITTED: nothing recorded and nothing told until the edge records the view open.
 	r := newViewRig(t)
 
 	v, err := r.mint(t, hashOf("view-1"), browser.ViewInput)
@@ -415,16 +416,31 @@ func TestALiveViewsOpenIsToldOnlyWhenAdmitted(t *testing.T) {
 
 	before := len(eventsOf(t, r.a, r.app.ID))
 
+	*r.now = r.now.Add(time.Second)
+
+	s, err := r.a.AdmitBrowserView(t.Context(), r.app.ID, v.ID, r.session.ID, r.compute.ID)
+	if err != nil || s.ID != r.session.ID || s.State != browser.StateRunning {
+		t.Fatalf("the open answered %+v, %v", s, err)
+	}
+
+	if got := eventsOf(t, r.a, r.app.ID)[before:]; len(got) != 0 {
+		t.Fatalf("an admission the edge has not opened told %v", typesOf(got))
+	}
+
+	// ANOTHER APPLICATION'S RECORD OF IT IS REFUSED, and records nothing.
+	if err := wantErr(r.a.MarkBrowserViewOpened(t.Context(), strings.Repeat("6", 32), v.ID),
+		ErrBrowserLiveViewNotFound); err != nil {
+		t.Errorf("another application's record: %v", err)
+	}
+
+	if got := eventsOf(t, r.a, r.app.ID)[before:]; len(got) != 0 {
+		t.Fatalf("another application's record told %v", typesOf(got))
+	}
+
+	// OPENED: told once, however often its viewer reopens.
 	for i := range 3 {
-		*r.now = r.now.Add(time.Second)
-
-		s, err := r.a.OpenBrowserView(t.Context(), r.app.ID, v.ID, r.session.ID, r.compute.ID)
-		if err != nil || s.ID != r.session.ID || s.State != browser.StateRunning {
-			t.Fatalf("open %d answered %+v, %v", i, s, err)
-		}
-
-		if use := sessionOf(t, r.a, r.session.ID).LastActivity; !use.Equal(*r.now) {
-			t.Errorf("open %d recorded its use at %v, not %v", i, use, *r.now)
+		if err := r.a.MarkBrowserViewOpened(t.Context(), r.app.ID, v.ID); err != nil {
+			t.Fatalf("record %d: %v", i, err)
 		}
 	}
 
@@ -440,8 +456,8 @@ func TestALiveViewsOpenIsToldOnlyWhenAdmitted(t *testing.T) {
 		t.Fatalf("mint: %v", err)
 	}
 
-	if _, err := r.a.OpenBrowserView(t.Context(), r.app.ID, other.ID, r.session.ID, r.compute.ID); err != nil {
-		t.Fatalf("the second token's open: %v", err)
+	if err := r.a.MarkBrowserViewOpened(t.Context(), r.app.ID, other.ID); err != nil {
+		t.Fatalf("the second token's record: %v", err)
 	}
 
 	if got := eventsOf(t, r.a, r.app.ID)[before:]; len(got) != 2 || got[1].Data["view_id"] != other.ID ||
@@ -576,9 +592,28 @@ func TestAWebhookIsOwedTheEventsToldWhileItIsSet(t *testing.T) {
 		t.Fatalf("applications owed %v, %v", owed, err)
 	}
 
+	// A TRY OF A WEBHOOK REPLACED SINCE CHANGES NOTHING: its answer is not the standing one's.
+	stale := WebhookTry{ApplicationID: app.ID, Version: 1, DataKeyID: dk.ID}
+	try := WebhookTry{ApplicationID: app.ID, Version: 2, DataKeyID: dk.ID}
+
+	if n, err := a.RetryWebhookDeliveries(t.Context(), stale, time.Now().Add(time.Minute), time.Now().Add(time.Hour),
+		"it timed out", 10); err != nil || n != 0 {
+		t.Fatalf("a stale try: %d, %v", n, err)
+	}
+
+	if ended, err := a.SettleWebhookDelivery(t.Context(), stale, due[0].EventID, true, ""); err != nil || ended {
+		t.Fatalf("a stale try's answer settled it: %v, %v", ended, err)
+	}
+
+	if again, err := a.DueWebhookDeliveries(t.Context(), app.ID, time.Now().Add(time.Minute), 10); err != nil ||
+		len(again) != 1 || again[0].Attempts != 0 {
+		t.Fatalf("after a stale try: %+v, %v", again, err)
+	}
+
 	// A FAILED TRY IS OWED AGAIN AT ITS WAIT, and a settled one never again.
-	if err := a.RetryWebhookDelivery(t.Context(), due[0].EventID, time.Now().Add(time.Hour), "it timed out"); err != nil {
-		t.Fatalf("RetryWebhookDelivery: %v", err)
+	if _, err := a.RetryWebhookDeliveries(t.Context(), try, time.Now().Add(time.Minute), time.Now().Add(time.Hour),
+		"it timed out", 10); err != nil {
+		t.Fatalf("RetryWebhookDeliveries: %v", err)
 	}
 
 	if again, err := a.DueWebhookDeliveries(t.Context(), app.ID, time.Now().Add(time.Minute), 10); err != nil ||
@@ -591,17 +626,22 @@ func TestAWebhookIsOwedTheEventsToldWhileItIsSet(t *testing.T) {
 		t.Fatalf("after its wait: %+v, %v", later, err)
 	}
 
-	if err := a.SettleWebhookDelivery(t.Context(), later[0].EventID, true, ""); err != nil {
-		t.Fatalf("SettleWebhookDelivery: %v", err)
+	if ended, err := a.SettleWebhookDelivery(t.Context(), try, later[0].EventID, true, ""); err != nil || !ended {
+		t.Fatalf("SettleWebhookDelivery: %v, %v", ended, err)
 	}
 
-	// SETTLED ONCE: a retry or a failure recorded after it changes nothing.
-	if err := a.RetryWebhookDelivery(t.Context(), later[0].EventID, time.Now(), "late"); err != nil {
-		t.Fatalf("RetryWebhookDelivery: %v", err)
+	// SETTLED ONCE: a retry, a failure or a give-up recorded after it changes nothing.
+	if _, err := a.RetryWebhookDeliveries(t.Context(), try, time.Now().Add(3*time.Hour), time.Now(), "late",
+		10); err != nil {
+		t.Fatalf("RetryWebhookDeliveries: %v", err)
 	}
 
-	if err := a.SettleWebhookDelivery(t.Context(), later[0].EventID, false, "late"); err != nil {
-		t.Fatalf("SettleWebhookDelivery: %v", err)
+	if ended, err := a.SettleWebhookDelivery(t.Context(), try, later[0].EventID, false, "late"); err != nil || ended {
+		t.Fatalf("SettleWebhookDelivery: %v, %v", ended, err)
+	}
+
+	if err := a.GiveUpWebhookDelivery(t.Context(), later[0].EventID, "late"); err != nil {
+		t.Fatalf("GiveUpWebhookDelivery: %v", err)
 	}
 
 	d, err := a.WebhookDeliveryOf(t.Context(), later[0].EventID)
@@ -744,9 +784,18 @@ func TestTheStreamIsDenseAndOutlivesItsLog(t *testing.T) {
 	}
 
 	for _, d := range due[1:] {
-		if err := a.SettleWebhookDelivery(t.Context(), d.EventID, true, ""); err != nil {
+		if err := a.GiveUpWebhookDelivery(t.Context(), d.EventID, "test"); err != nil {
 			t.Fatal(err)
 		}
+	}
+
+	// NOTHING NEWER THAN THE CUTOFF IS FORGOTTEN.
+	if n, err := a.ForgetApplicationEventsBefore(t.Context(), time.Now().Add(-time.Hour)); err != nil || n != 0 {
+		t.Fatalf("a cutoff an hour ago forgot %d events, %v", n, err)
+	}
+
+	if n, err := a.ForgetWebhookDeliveriesBefore(t.Context(), time.Now().Add(-time.Hour)); err != nil || n != 0 {
+		t.Fatalf("a cutoff an hour ago forgot %d deliveries, %v", n, err)
 	}
 
 	forgot, err := a.ForgetApplicationEventsBefore(t.Context(), time.Now().Add(time.Hour))
@@ -829,5 +878,135 @@ func TestARemovedApplicationIsToldNothing(t *testing.T) {
 
 	if got := eventsOf(t, a, app.ID); len(got) != before {
 		t.Fatalf("a removed application was told %v", typesOf(got[before:]))
+	}
+}
+
+// A FAILED TRY IS COUNTED AGAINST EVERYTHING ITS WEBHOOK IS OWED NOW, moving each to its
+// wait, and what reaches its last try is given up on together, what is short of it kept.
+func TestAFailedTryCountsAgainstEverythingItsWebhookIsOwed(t *testing.T) {
+	a, _ := newBrowserAllocator(t, nil)
+	app := newApp(t, a)
+	ring, _, keyID := keyed(t, a)
+
+	dk, err := webhookKey(t, a, ring, keyID, app.ID)
+	if err != nil {
+		t.Fatalf("RecordApplicationWebhookDataKey: %v", err)
+	}
+
+	if _, err := a.PutApplicationWebhook(t.Context(), SealedWebhook{ApplicationID: app.ID, DataKeyID: dk.ID,
+		SealedURL: "u", SealedSecret: "s"}, WebhookSet, "operator ops"); err != nil {
+		t.Fatalf("PutApplicationWebhook: %v", err)
+	}
+
+	for range 3 {
+		if _, err := a.QueueWebhookTest(t.Context(), app.ID, "operator ops"); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	try := WebhookTry{ApplicationID: app.ID, Version: 1, DataKeyID: dk.ID}
+	now := time.Now().Add(time.Minute)
+
+	if n, err := a.RetryWebhookDeliveries(t.Context(), try, now, now.Add(time.Hour), "it timed out", 2); err != nil ||
+		n != 0 {
+		t.Fatalf("the first failed try gave up on %d, %v", n, err)
+	}
+
+	if due, err := a.DueWebhookDeliveries(t.Context(), app.ID, now, 10); err != nil || len(due) != 0 {
+		t.Fatalf("after a failed try, owed now: %+v, %v", due, err)
+	}
+
+	later, err := a.DueWebhookDeliveries(t.Context(), app.ID, now.Add(time.Hour), 10)
+	if err != nil || len(later) != 3 {
+		t.Fatalf("after its wait: %+v, %v", later, err)
+	}
+
+	for _, d := range later {
+		if d.Attempts != 1 {
+			t.Fatalf("a delivery owed when its webhook failed reads %d tries", d.Attempts)
+		}
+	}
+
+	// ONE TOLD SINCE IS OWED TOO, and the try counts against it, short of its last.
+	fresh, err := a.QueueWebhookTest(t.Context(), app.ID, "operator ops")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	now = now.Add(time.Hour)
+
+	if n, err := a.RetryWebhookDeliveries(t.Context(), try, now, now.Add(time.Hour), "it timed out", 2); err != nil ||
+		n != 3 {
+		t.Fatalf("the last try gave up on %d, %v; want the three it was the last of", n, err)
+	}
+
+	for _, d := range later {
+		got, err := a.WebhookDeliveryOf(t.Context(), d.EventID)
+		if err != nil || got.State != DeliveryFailed || got.Attempts != 2 || got.LastError != "it timed out" {
+			t.Errorf("a spent delivery reads %+v, %v", got, err)
+		}
+	}
+
+	if got, err := a.WebhookDeliveryOf(t.Context(), fresh); err != nil || got.State != DeliveryPending ||
+		got.Attempts != 1 {
+		t.Errorf("a delivery told before the last try reads %+v, %v", got, err)
+	}
+}
+
+// A RELEASE FOR ANY TIMEOUT BUT IDLENESS TELLS NO IDLE TIMEOUT: a session past both its
+// idle bound and its deadline, released for its deadline, is recorded releasing for that
+// and told nothing until its end.
+func TestOnlyAnIdleReleaseIsToldAsOne(t *testing.T) {
+	now := time.Date(2026, 12, 4, 12, 0, 0, 0, time.UTC)
+	clock := func() time.Time { return now }
+
+	a, epoch := newBrowserAllocator(t, clock)
+	g := publishedBrowserGolden(t, a, epoch)
+	app := newApp(t, a)
+
+	s, _ := startedSession(t, a, app, g)
+	if s.Deadline.IsZero() {
+		t.Fatal("the session has no deadline, so the test proves nothing")
+	}
+
+	now = s.Deadline.Add(time.Hour)
+
+	if err := a.RequestBrowserRelease(t.Context(), s.ID, browser.ReleaseAbsoluteTimeout, "controller"); err != nil {
+		t.Fatalf("RequestBrowserRelease: %v", err)
+	}
+
+	if got := sessionOf(t, a, s.ID); got.State != browser.StateReleasing ||
+		got.Reason != browser.ReleaseAbsoluteTimeout {
+		t.Fatalf("the session reads %s for %s, so the test proves nothing", got.State, got.Reason)
+	}
+
+	if got := eventsOf(t, a, app.ID); !sameTypes(got, appevent.SessionStarted) {
+		t.Fatalf("a release for its deadline told %v", typesOf(got))
+	}
+}
+
+// A PERSISTING SESSION RELEASED WITHOUT ITS SAVE BEFORE IT EVER STARTED HAD NO PROFILE TO
+// LOSE, and tells no lost save.
+func TestASaveLostBeforeItsSessionStartedIsNotTold(t *testing.T) {
+	a, epoch := newContextAllocator(t, nil)
+	g := publishedBrowserGolden(t, a, epoch)
+	app := newApp(t, a)
+	c := newContext(t, a, app, "user-4")
+
+	s, _, err := a.CreateBrowserSession(t.Context(), contextSessionRequest(t, a, app, g, c.ID, true))
+	if err != nil {
+		t.Fatalf("CreateBrowserSession: %v", err)
+	}
+
+	if err := a.ReleasedWithoutSave(t.Context(), s.ID, "contexts are not kept"); err != nil {
+		t.Fatalf("ReleasedWithoutSave: %v", err)
+	}
+
+	if got := sessionOf(t, a, s.ID); got.Persist {
+		t.Fatalf("the session still persists, so the test proves nothing: %+v", got)
+	}
+
+	if got := eventsOf(t, a, app.ID); len(got) != 0 {
+		t.Fatalf("a session that never started told %v", typesOf(got))
 	}
 }

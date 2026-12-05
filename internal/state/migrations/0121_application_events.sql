@@ -36,7 +36,8 @@
 -- delivered, or failed after its attempts or at once on a refusal no try can change. It
 -- keeps its event's type, so a delivery given up on still says what it was after the log
 -- forgot its event. The partial indexes serve the loop's look for what is due and the
--- retention of what is settled.
+-- retention of what is settled, and the third one application's counts by state and its recent
+-- failures, which its show and the API's view of it read.
 --
 -- browser_live_views.opened_at is when a live view's token first opened a view: its
 -- live_view.opened event is told once a token, so a viewer that reconnects in a loop
@@ -106,6 +107,10 @@ CREATE INDEX application_webhook_deliveries_due_idx ON application_webhook_deliv
 -- +billet:statement
 CREATE INDEX application_webhook_deliveries_settled_idx ON application_webhook_deliveries(settled_at)
     WHERE state <> 'pending'
+-- +billet:end
+
+-- +billet:statement
+CREATE INDEX application_webhook_deliveries_of_idx ON application_webhook_deliveries(application_id, state, settled_at)
 -- +billet:end
 
 -- +billet:statement

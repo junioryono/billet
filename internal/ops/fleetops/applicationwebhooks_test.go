@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -76,10 +77,30 @@ func TestAnOperatorSetsAWebhookAndSeesItsSecretOnce(t *testing.T) {
 		{"webhook", "set", "backend", hookAddress},
 		{"webhook", "set", "backend", "--url-file=" + hookAddress},
 		{"webhook", "show", hookAddress},
+		{"webhook", "set", "backend", "hooks.example/v1/s3cr3t-path"},
+		{"webhook", "show", "hooks.example:8443/s3cr3t-path"},
 	} {
 		err := appsErr(t, cfg, "", args...)
 		if err == nil || !strings.Contains(err.Error(), "never given as an argument") || leaksAddress(err.Error()) {
 			t.Errorf("%v answered %v", args, err)
+		}
+	}
+
+	// ANY OTHER ARGUMENT A COMMAND DOES NOT TAKE, OR A NAME NO APPLICATION HAS, IS REFUSED
+	// WITHOUT BEING QUOTED, since what was given may be an address however it is written.
+	for args, want := range map[[5]string]string{
+		{"webhook", "set", "backend", "--url-stdin", "s3cr3t-stray"}:  "not ones it takes",
+		{"webhook", "show", "backend", "--wait=s3cr3t", ""}:           "not ones it takes",
+		{"webhook", "show", "hooks.example-s3cr3t", "", ""}:           "no application has that id or name",
+		{"webhook", "rotate-secret", "s3cr3t.example", "", ""}:        "no application has that id or name",
+		{"webhook", "remove", "t0k3n", "", ""}:                        "no application has that id or name",
+		{"webhook", "test", "hooks.example/no-scheme-s3cr3t", "", ""}: "never given as an argument",
+	} {
+		given := slices.DeleteFunc(slices.Clone(args[:]), func(s string) bool { return s == "" })
+
+		err := appsErr(t, cfg, "", given...)
+		if err == nil || !strings.Contains(err.Error(), want) || leaksAddress(err.Error()) {
+			t.Errorf("%v answered %v; want %q, quoting nothing", given, err, want)
 		}
 	}
 

@@ -199,10 +199,12 @@ type cdpLedgerFake struct {
 	keyReads int
 	onKey    func(read int)
 	// openAnswer, when set, is a view's last admission's scripted answer; opens is what
-	// each admission was asked, and opened counts those admitted with no script.
+	// each admission was asked, and opened counts those admitted with no script. marked is
+	// each view whose open was recorded, by its application and id.
 	openAnswer func(ctx context.Context) (browser.Session, error)
 	opens      []openAsked
 	opened     int
+	marked     [][2]string
 }
 
 // BrowserSessionEmbedOrigins answers the one session's application as embedded nowhere.
@@ -272,23 +274,17 @@ func (l *cdpLedgerFake) ApplicationKey(_ context.Context, id string) (alloc.Appl
 	return k, nil
 }
 
-// BrowserViewAdmission is the token, its session and its key as one read, which the edge
-// no longer asks: its open is judged and recorded in one transaction (OpenBrowserView).
-func (l *cdpLedgerFake) BrowserViewAdmission(context.Context, string) (alloc.BrowserViewAdmission, error) {
-	return alloc.BrowserViewAdmission{}, errors.New("the edge reads a view's admission through OpenBrowserView")
-}
-
 // openAsked is what the edge asked of a view's last admission.
 type openAsked struct {
 	applicationID, viewID, sessionID, computeID string
 }
 
-// OpenBrowserView answers a view's last admission as the test scripted it, judging
-// nothing: what the ledger admits is alloc.OpenBrowserView's, whose own tests hold it
+// AdmitBrowserView answers a view's last admission as the test scripted it, judging
+// nothing: what the ledger admits is alloc.AdmitBrowserView's, whose own tests hold it
 // against a real ledger, and what the edge does with each answer is what these test. It
 // records what was asked; with no script it admits, answering the session, and counts the
 // open.
-func (l *cdpLedgerFake) OpenBrowserView(ctx context.Context, applicationID, id, sessionID, computeID string,
+func (l *cdpLedgerFake) AdmitBrowserView(ctx context.Context, applicationID, id, sessionID, computeID string,
 ) (browser.Session, error) {
 	l.mu.Lock()
 	l.opens = append(l.opens, openAsked{applicationID: applicationID, viewID: id, sessionID: sessionID,
@@ -306,6 +302,16 @@ func (l *cdpLedgerFake) OpenBrowserView(ctx context.Context, applicationID, id, 
 	l.opened++
 
 	return session, nil
+}
+
+// MarkBrowserViewOpened records that the edge recorded a view's open.
+func (l *cdpLedgerFake) MarkBrowserViewOpened(_ context.Context, applicationID, id string) error {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+
+	l.marked = append(l.marked, [2]string{applicationID, id})
+
+	return nil
 }
 
 func newCDPLedger() *cdpLedgerFake {
@@ -761,13 +767,28 @@ func TestALiveViewsTokenOpensItsModesStream(t *testing.T) {
 			t.Fatalf("%s: OpenView: %v", hash, refused)
 		}
 
-		st.End()
-
 		l, ok := e.a.(*cdpLedgerFake)
 		if !ok || l.opened != 1 || len(l.opens) != 1 || l.opens[0] != (openAsked{applicationID: "app1",
 			viewID: ref.ViewID, sessionID: "s1", computeID: "c1"}) {
 			t.Errorf("%s: the open's admission was asked %+v", hash, l.opens)
 		}
+
+		// ITS OPEN IS RECORDED ONLY BY THE STREAM'S OPENED, which the edge calls once it
+		// upgraded the viewer, of the token's own application and id.
+		if len(l.marked) != 0 {
+			t.Errorf("%s: an admission recorded the open before the edge upgraded: %v", hash, l.marked)
+		}
+
+		if st.Opened == nil {
+			t.Fatalf("%s: the view's stream records no open", hash)
+		}
+
+		if err := st.Opened(t.Context()); err != nil || len(l.marked) != 1 ||
+			l.marked[0] != [2]string{"app1", ref.ViewID} {
+			t.Errorf("%s: Opened recorded %v, %v", hash, l.marked, err)
+		}
+
+		st.End()
 
 		if len(streams.kinds) != 1 || streams.kinds[0] != want || ref.KeyID != "k1" || ref.ApplicationID != "app1" ||
 			ref.ViewID == "" || ref.Input != (want == nodeapi.StreamBrowserInput) {
@@ -813,7 +834,7 @@ func TestATokenThatMayNotOpenTheViewIsRefusedAlike(t *testing.T) {
 // closed: the ledger's refusal of the token or its key is no such live view, a session
 // not running on the stream's compute is not running, and a ledger that did not answer
 // (a transaction whose context ended within it among them) could not be read. What the
-// ledger refuses is alloc.OpenBrowserView's, held by its own tests against a real ledger.
+// ledger refuses is alloc.AdmitBrowserView's, held by its own tests against a real ledger.
 func TestAViewItsLastAdmissionRefusesOpensNone(t *testing.T) {
 	t.Parallel()
 
@@ -922,66 +943,52 @@ func TestATokenAlreadyExpiredIsRefusedBeforeItsKeyIsRead(t *testing.T) {
 	}
 }
 
-// A LAST ADMISSION THAT ANSWERS PAST THE OPEN'S BOUND ADMITS NO VIEW: its transaction ran
-// under the open's bound and could not commit, and the stream is reset.
+// A LAST ADMISSION THAT ANSWERS PAST THE OPEN'S BOUND ADMITS NO VIEW, however it
+// answered, and the stream is reset: one that failed with its context, and one that
+// admitted, but only once the bound had passed.
 func TestALastAdmissionPastTheOpensBoundAdmitsNone(t *testing.T) {
 	t.Parallel()
 
-	l := viewLedger()
+	for name, answer := range map[string]func(ctx context.Context, s browser.Session) (browser.Session, error){
+		"failed with its context": func(ctx context.Context, _ browser.Session) (browser.Session, error) {
+			<-ctx.Done()
 
-	// A TRANSACTION WHOSE CONTEXT ENDS WITHIN IT answers that context's error.
-	l.openAnswer = func(ctx context.Context) (browser.Session, error) {
-		<-ctx.Done()
+			return browser.Session{}, ctx.Err()
+		},
+		"admitted late": func(ctx context.Context, s browser.Session) (browser.Session, error) {
+			<-ctx.Done()
 
-		return browser.Session{}, ctx.Err()
-	}
+			return s, nil
+		},
+	} {
+		l := viewLedger()
+		session := l.session
+		l.openAnswer = func(ctx context.Context) (browser.Session, error) { return answer(ctx, session) }
 
-	streams := &cdpStreamsFake{}
-	e := &edgeBrowserCDP{a: l, plane: streams, base: t.Context(), every: time.Minute,
-		openWait: 100 * time.Millisecond, log: slog.New(slog.DiscardHandler)}
+		streams := &cdpStreamsFake{}
+		e := &edgeBrowserCDP{a: l, plane: streams, base: t.Context(), every: time.Minute,
+			openWait: 100 * time.Millisecond, log: slog.New(slog.DiscardHandler)}
 
-	ref, refused := e.ResolveView(t.Context(), "s1", "h-input")
-	if refused != nil {
-		t.Fatalf("ResolveView: %v", refused)
-	}
+		ref, refused := e.ResolveView(t.Context(), "s1", "h-input")
+		if refused != nil {
+			t.Fatalf("%s: ResolveView: %v", name, refused)
+		}
 
-	if st, refused := e.OpenView(t.Context(), ref); st != nil || refused != refuseCDPUnread {
-		t.Fatalf("a view whose last admission answered late = %v, %v", st, refused)
-	}
+		if st, refused := e.OpenView(t.Context(), ref); st != nil || refused != refuseCDPUnread {
+			t.Fatalf("%s: a view whose last admission answered late = %v, %v", name, st, refused)
+		}
 
-	streams.mu.Lock()
-	defer streams.mu.Unlock()
+		streams.mu.Lock()
+		got := streams.streams[0]
+		streams.mu.Unlock()
 
-	if got := streams.streams[0]; len(got.resets) != 1 || got.resets[0] != mux.ResetLost {
-		t.Errorf("the stream was reset %v, want reset as lost", got.resets)
-	}
-}
+		if len(got.resets) != 1 || got.resets[0] != mux.ResetLost {
+			t.Errorf("%s: the stream was reset %v, want reset as lost", name, got.resets)
+		}
 
-// A VIEW'S OPEN IS NOT RECORDED PAST THE OPEN'S BOUND (#1028): its last admission writes
-// what it admits, so the bound is asked before it, and a stream that took its whole bound
-// to open is refused with its admission never asked, never recorded and then refused.
-func TestAViewsOpenIsNeverRecordedPastItsBound(t *testing.T) {
-	t.Parallel()
-
-	l := viewLedger()
-	streams := &cdpStreamsFake{during: func() { time.Sleep(300 * time.Millisecond) }}
-	e := &edgeBrowserCDP{a: l, plane: streams, base: t.Context(), every: time.Minute,
-		openWait: 100 * time.Millisecond, log: slog.New(slog.DiscardHandler)}
-
-	ref, refused := e.ResolveView(t.Context(), "s1", "h-input")
-	if refused != nil {
-		t.Fatalf("ResolveView: %v", refused)
-	}
-
-	if st, refused := e.OpenView(t.Context(), ref); st != nil || refused != refuseCDPUnread {
-		t.Fatalf("a view whose stream opened past its bound = %v, %v", st, refused)
-	}
-
-	l.mu.Lock()
-	defer l.mu.Unlock()
-
-	if len(l.opens) != 0 || l.opened != 0 {
-		t.Fatalf("a view past its bound asked its admission %d times", len(l.opens))
+		if len(l.opens) != 1 || len(l.marked) != 0 {
+			t.Errorf("%s: asked %d admissions and recorded %v", name, len(l.opens), l.marked)
+		}
 	}
 }
 

@@ -165,6 +165,12 @@ func TestASecretIsNeverRendered(t *testing.T) {
 				strings.Contains(out, fmt.Sprintf("%x", raw)) {
 				t.Errorf("%s rendered %s showed the secret: %s", name, how, out)
 			}
+
+			// AND IT SAYS SO wherever a rendering reaches its methods: a struct printed field
+			// by field, or as {}, is not a redaction. An unexported field is the residual.
+			if how != "%p" && name != "struct" && name != "struct pointer" && !strings.Contains(out, redactedSecret) {
+				t.Errorf("%s rendered %s without its redaction: %s", name, how, out)
+			}
 		}
 	}
 }
@@ -219,6 +225,7 @@ func TestADataFieldOutsideItsShapeIsLeftOut(t *testing.T) {
 		"reason":           func(d *Data) { d.ReleaseReason = sentence },
 		"mode":             func(d *Data) { d.Mode = "View" },
 		"external, long":   func(d *Data) { d.ExternalID = strings.Repeat("guest said this ", 20) },
+		"external, 257":    func(d *Data) { d.ExternalID = "guest said" + strings.Repeat("x", 247) },
 		"external, ctl":    func(d *Data) { d.ExternalID = "guest said this\n" },
 		"external, broken": func(d *Data) { d.ExternalID = "guest said this \xff" },
 	} {
@@ -230,6 +237,19 @@ func TestADataFieldOutsideItsShapeIsLeftOut(t *testing.T) {
 			strings.Contains(string(body), "View") || !strings.Contains(string(body), `"type":"session.ended"`) {
 			t.Errorf("%s: rendered %s, %v", name, body, err)
 		}
+	}
+}
+
+// AN EXTERNAL ID AT ITS BOUND IS KEPT, a byte past it left out.
+func TestAnExternalIDAtItsBoundIsKept(t *testing.T) {
+	t.Parallel()
+
+	e := event()
+	e.Data.ExternalID = strings.Repeat("x", 256)
+
+	body, err := Render(&e)
+	if err != nil || !strings.Contains(string(body), `"external_id":"`+e.Data.ExternalID+`"`) {
+		t.Fatalf("an external id of 256 bytes rendered %s, %v", body, err)
 	}
 }
 

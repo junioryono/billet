@@ -423,18 +423,17 @@ func viewAdmissionTx(ctx context.Context, q state.ReadOps, id string) (BrowserVi
 // compute its stream was opened to.
 var ErrBrowserViewNotRunning = errors.New("alloc: the live view's session is not running there")
 
-// OpenBrowserView is a live view's last admission and its record, in one transaction
-// (#1028): token id read with its session and its key, judged by the allocator's clock
-// (application applicationID's token for session sessionID, of a mode billet knows,
-// opening now, minted by a key of its application that stands, and the session that
-// application's and running on computeID), and only once admitted the session's use
-// recorded and, on the token's first open, live_view.opened told to its application. A
-// view this refuses records nothing, and a token's first admitted view tells exactly one
-// event however often it reopens. It answers the session as the transaction read it.
+// AdmitBrowserView is a live view's last admission, one read: token id with its session
+// and its key, judged by the allocator's clock (application applicationID's token for
+// session sessionID, of a mode billet knows, opening now, minted by a key of its
+// application that stands, and the session that application's and running on
+// computeID). It writes nothing and answers the session as it read it. The open is told
+// by MarkBrowserViewOpened, once the edge has upgraded the viewer's connection, so no
+// event names a view the edge refused (#1028).
 //
 // ErrBrowserLiveViewNotFound is every refusal of the token or its key, alike;
 // ErrBrowserViewNotRunning a session that is not running on computeID.
-func (a *Allocator) OpenBrowserView(ctx context.Context, applicationID, id, sessionID, computeID string,
+func (a *Allocator) AdmitBrowserView(ctx context.Context, applicationID, id, sessionID, computeID string,
 ) (browser.Session, error) {
 	if !edgeSessionID.MatchString(id) || !edgeSessionID.MatchString(applicationID) {
 		return browser.Session{}, ErrBrowserLiveViewNotFound
@@ -442,10 +441,8 @@ func (a *Allocator) OpenBrowserView(ctx context.Context, applicationID, id, sess
 
 	var out browser.Session
 
-	err := a.db.Tx(ctx, func(tx *sql.Tx) error {
-		q := state.WriteQueries(tx)
-
-		adm, err := viewAdmissionTx(ctx, q, id)
+	err := a.db.View(ctx, func(q querier) error {
+		adm, err := viewAdmissionTx(ctx, state.ReadQueries(q), id)
 		if err != nil {
 			return err
 		}
@@ -461,17 +458,40 @@ func (a *Allocator) OpenBrowserView(ctx context.Context, applicationID, id, sess
 			return fmt.Errorf("%w: session %s is %s", ErrBrowserViewNotRunning, s.ID, s.State)
 		}
 
-		if _, err := q.RecordBrowserSessionActivity(ctx, ledgerdb.RecordBrowserSessionActivityParams{
-			ID: s.ID, At: ts(now)}); err != nil {
-			return fmt.Errorf("alloc: record browser session %s's activity: %w", s.ID, err)
-		}
-
 		out = adm.Session
 
-		// TOLD ON THE TOKEN'S FIRST OPEN ALONE: a viewer that reconnects, which anyone holding
-		// the token may do in a loop, writes no event past it.
+		return nil
+	})
+
+	return out, err
+}
+
+// MarkBrowserViewOpened records that application applicationID's live view token id
+// opened a view, once the edge upgraded the viewer's connection after AdmitBrowserView
+// admitted it, and on the token's first open tells live_view.opened (#1028). A viewer
+// that reconnects, which anyone holding the token may do in a loop, tells nothing past
+// the first. It judges nothing again: the view is open. A token not of applicationID
+// answers ErrBrowserLiveViewNotFound and records nothing.
+func (a *Allocator) MarkBrowserViewOpened(ctx context.Context, applicationID, id string) error {
+	if !edgeSessionID.MatchString(id) || !edgeSessionID.MatchString(applicationID) {
+		return ErrBrowserLiveViewNotFound
+	}
+
+	return a.db.Tx(ctx, func(tx *sql.Tx) error {
+		q := state.WriteQueries(tx)
+
+		adm, err := viewAdmissionTx(ctx, q, id)
+		if err != nil {
+			return err
+		}
+
+		v := &adm.View
+		if v.ApplicationID != applicationID {
+			return ErrBrowserLiveViewNotFound
+		}
+
 		first, err := q.MarkBrowserLiveViewOpened(ctx, ledgerdb.MarkBrowserLiveViewOpenedParams{
-			OpenedAt: ts(now), ViewID: v.ID})
+			OpenedAt: ts(a.now()), ViewID: v.ID})
 		if err != nil {
 			return fmt.Errorf("alloc: record live view %s's open: %w", v.ID, err)
 		}
@@ -481,8 +501,6 @@ func (a *Allocator) OpenBrowserView(ctx context.Context, applicationID, id, sess
 		}
 
 		return a.appendEventTx(ctx, q, appevent.Event{ApplicationID: v.ApplicationID, Type: appevent.LiveViewOpened,
-			Data: appevent.Data{SessionID: s.ID, ViewID: v.ID, Mode: string(v.Mode)}})
+			Data: appevent.Data{SessionID: v.SessionID, ViewID: v.ID, Mode: string(v.Mode)}})
 	})
-
-	return out, err
 }
