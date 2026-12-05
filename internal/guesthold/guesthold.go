@@ -135,8 +135,8 @@ const BarrierRevision = 10
 // UnattendedRevision is the first revision whose start records Claude Code's trust of its
 // checkout (#1520) and gives git its owner's GitHub identity (#1521), so a scheduled run's
 // agent neither stops at the folder-trust dialog with nobody there nor fails its first
-// commit. A golden captured before would do neither, so a scheduled run is refused on it
-// before its fork is released.
+// commit. A golden captured before gives git no identity, and may not trust its checkout,
+// so a scheduled run is refused on it before its fork is released.
 const UnattendedRevision = 10
 
 // RunsUnattended reports whether a fork whose barrier ran revision may start a scheduled

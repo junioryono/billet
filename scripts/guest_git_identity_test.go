@@ -2,6 +2,7 @@ package scripts_test
 
 import (
 	"errors"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -22,12 +23,17 @@ func TestTheWorkspaceAgentGivesGitItsOwnersIdentityBeforeItsCheckout(t *testing.
 	}
 
 	script := string(raw)
+
 	branch := strings.Index(script, `[ "$workload" = workspace ]; then`)
+	if branch < 0 {
+		t.Fatal("the agent has no workspace branch")
+	}
+
 	helper := strings.Index(script[branch:], "\tconfigure_git\n")
 	identity := strings.Index(script[branch:], "\tconfigure_git_identity\n")
 	mounted := strings.Index(script[branch:], "if ! mount_checkout; then")
 
-	if branch < 0 || helper < 0 || identity < helper || mounted < identity {
+	if helper < 0 || identity < helper || mounted < identity {
 		t.Errorf("git is given its identity at %d of the workspace's branch, want after its helper (%d) and before "+
 			"its checkout (%d)", identity, helper, mounted)
 	}
@@ -44,9 +50,7 @@ func TestTheWorkspaceAgentGivesGitItsOwnersIdentityBeforeItsCheckout(t *testing.
 func TestGitIsGivenTheOwnersIdentity(t *testing.T) {
 	t.Parallel()
 
-	if _, err := exec.LookPath("git"); err != nil {
-		t.Skip("no git here")
-	}
+	requireSystemGit(t)
 
 	block := agentBlock(t, "BILLET_GUEST_GIT_IDENTITY")
 	longest := strings.Repeat("a", 39)
@@ -68,6 +72,21 @@ func TestGitIsGivenTheOwnersIdentity(t *testing.T) {
 			wantName: longest, wantEmail: "1+" + longest + "@users.noreply.github.com"},
 		{name: "a hyphenated login", meta: map[string]string{"owner": "mona-lisa-1", "owner-id": "9"},
 			wantName: "mona-lisa-1", wantEmail: "9+mona-lisa-1@users.noreply.github.com"},
+		// AS CHECKLOGIN TAKES IT: a hyphen anywhere but first.
+		{name: "a login that ends with a hyphen", meta: map[string]string{"owner": "octo-", "owner-id": "1"},
+			wantName: "octo-", wantEmail: "1+octo-@users.noreply.github.com"},
+		{name: "a login with two hyphens", meta: map[string]string{"owner": "octo--cat", "owner-id": "1"},
+			wantName: "octo--cat", wantEmail: "1+octo--cat@users.noreply.github.com"},
+		// CAPITALS, A DIGIT FIRST, AND A MANAGED USER'S UNDERSCORE.
+		{name: "a managed user's login", meta: map[string]string{"owner": "Octo_Cat", "owner-id": "7"},
+			wantName: "Octo_Cat", wantEmail: "7+Octo_Cat@users.noreply.github.com"},
+		{name: "a login led by a digit", meta: map[string]string{"owner": "1mona_Lisa", "owner-id": "8"},
+			wantName: "1mona_Lisa", wantEmail: "8+1mona_Lisa@users.noreply.github.com"},
+		{name: "a login led by an underscore", meta: map[string]string{"owner": "_octo", "owner-id": "8"},
+			wantName: "_octo", wantEmail: "8+_octo@users.noreply.github.com"},
+		// THE LONGEST ID THE NODE CAN SEND, an int64's largest.
+		{name: "the longest id", meta: map[string]string{"owner": "octocat", "owner-id": "9223372036854775807"},
+			wantName: "octocat", wantEmail: "9223372036854775807+octocat@users.noreply.github.com"},
 		{name: "no id sent", meta: map[string]string{"owner": "octocat"}, says: "no identity"},
 		{name: "no owner sent", meta: map[string]string{"owner-id": "583231"}, says: "no identity"},
 		{name: "the id unread", meta: map[string]string{"owner": "octocat", "owner-id": "UNREAD"}, says: "no identity"},
@@ -76,9 +95,9 @@ func TestGitIsGivenTheOwnersIdentity(t *testing.T) {
 		{name: "a login too long", meta: map[string]string{"owner": longest + "a", "owner-id": "1"}, says: "no identity"},
 		{name: "a login that starts with a hyphen", meta: map[string]string{"owner": "-octo", "owner-id": "1"},
 			says: "no identity"},
-		{name: "a login that ends with a hyphen", meta: map[string]string{"owner": "octo-", "owner-id": "1"},
+		{name: "a login with a letter not ASCII", meta: map[string]string{"owner": "octo\u00e7at", "owner-id": "1"},
 			says: "no identity"},
-		{name: "a login with two hyphens", meta: map[string]string{"owner": "octo--cat", "owner-id": "1"},
+		{name: "a login with a dot", meta: map[string]string{"owner": "octo.cat", "owner-id": "1"},
 			says: "no identity"},
 		{name: "a login with a space", meta: map[string]string{"owner": "octo cat", "owner-id": "1"},
 			says: "no identity"},
@@ -106,10 +125,15 @@ func TestGitIsGivenTheOwnersIdentity(t *testing.T) {
 				t.Fatal(err)
 			}
 
+			// AN UNREAD KEY STILL PRINTS A VALUE, a whole and valid one: fetch answers 1 for a
+			// value it could not write whole, after writing what it could, so only its status
+			// may say it was not read.
+			whole := map[string]string{"owner": "octocat", "owner-id": "583231"}
+
 			for key, value := range tc.meta {
 				name := filepath.Join(meta, key)
 				if value == "UNREAD" {
-					name += ".unread"
+					name, value = name+".unread", whole[key]
 				}
 
 				if err := os.WriteFile(name, []byte(value), 0o600); err != nil {
@@ -120,7 +144,9 @@ func TestGitIsGivenTheOwnersIdentity(t *testing.T) {
 			// ANOTHER'S IDENTITY LEFT ON THIS DISK, which none given must clear.
 			env := identityEnv(dir, system)
 			identityGit(t, env, "", "config", "--system", "user.name", "someone-else")
+			identityGit(t, env, "", "config", "--system", "--add", "user.name", "someone-else-2")
 			identityGit(t, env, "", "config", "--system", "user.email", "1+someone-else@users.noreply.github.com")
+			identityGit(t, env, "", "config", "--system", "--add", "user.email", "2+someone-else-2@users.noreply.github.com")
 
 			logged := runIdentity(t, block, meta, env)
 
@@ -140,14 +166,12 @@ func TestGitIsGivenTheOwnersIdentity(t *testing.T) {
 	}
 }
 
-// AN IDENTITY IN THE OWNER'S HOME OR THE REPOSITORY WINS: billet's is the system's, the
-// level every other overrides.
+// AN IDENTITY IN THE WORKSPACE ACCOUNT'S OWN CONFIG OR THE REPOSITORY'S WINS: billet's is
+// the system's, the level every other overrides.
 func TestTheOwnersOwnGitIdentityWins(t *testing.T) {
 	t.Parallel()
 
-	if _, err := exec.LookPath("git"); err != nil {
-		t.Skip("no git here")
-	}
+	requireSystemGit(t)
 
 	dir := t.TempDir()
 	meta := filepath.Join(dir, "meta")
@@ -171,13 +195,22 @@ func TestTheOwnersOwnGitIdentityWins(t *testing.T) {
 		t.Fatalf("with nothing of the owner's, git commits as %q", got)
 	}
 
-	// THE OWNER'S HOME.
+	// BILLET'S IS THE SYSTEM'S, and nothing of the account's own.
+	if got := identitySystem(t, env, "user.email"); got != "583231+octocat@users.noreply.github.com" {
+		t.Errorf("git's system file holds %q, want billet's identity there", got)
+	}
+
+	if _, err := os.Stat(filepath.Join(dir, "global")); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("billet wrote the account's own git config: %v", err)
+	}
+
+	// THE WORKSPACE ACCOUNT'S OWN.
 	identityGit(t, env, "", "config", "--global", "user.name", "Mona Lisa")
 	identityGit(t, env, "", "config", "--global", "user.email", "mona@example.com")
 
 	if name, email := identityEffective(t, env, "", "user.name"), identityEffective(t, env, "", "user.email"); name != "Mona Lisa" ||
 		email != "mona@example.com" {
-		t.Errorf("with the home's identity, git commits as %q <%s>, want the home's", name, email)
+		t.Errorf("with the account's own identity, git commits as %q <%s>, want its own", name, email)
 	}
 
 	// THE REPOSITORY.
@@ -194,9 +227,7 @@ func TestTheOwnersOwnGitIdentityWins(t *testing.T) {
 func TestAGitIdentityThatCannotBeSetIsPassedOver(t *testing.T) {
 	t.Parallel()
 
-	if _, err := exec.LookPath("git"); err != nil {
-		t.Skip("no git here")
-	}
+	requireSystemGit(t)
 
 	dir := t.TempDir()
 	meta := filepath.Join(dir, "meta")
@@ -221,10 +252,11 @@ func TestAGitIdentityThatCannotBeSetIsPassedOver(t *testing.T) {
 }
 
 // identityEnv is an environment in which git's system file is system, its global one is under
-// dir, and nothing of this host's is read.
+// dir, and nothing of this host's is read; its locale is UTF-8's, so the block's own C locale
+// is what keeps its match to bytes.
 func identityEnv(dir, system string) []string {
 	return []string{"PATH=" + os.Getenv("PATH"), "HOME=" + dir, "GIT_CONFIG_SYSTEM=" + system,
-		"GIT_CONFIG_GLOBAL=" + filepath.Join(dir, "global"), "LC_ALL=C"}
+		"GIT_CONFIG_GLOBAL=" + filepath.Join(dir, "global"), "LC_ALL=C.UTF-8"}
 }
 
 // runIdentity runs the block's function under env, its metadata read from meta, and answers
@@ -234,7 +266,8 @@ func runIdentity(t *testing.T, block, meta string, env []string) string {
 
 	logged := filepath.Join(t.TempDir(), "logged")
 	script := "set -euo pipefail\nlog() { echo \"$*\" >>\"$LOGGED\"; }\n" +
-		"fetch() { if [ -e \"$META/$1.unread\" ]; then return 1; fi; [ -e \"$META/$1\" ] || return 3; " +
+		"fetch() { if [ -e \"$META/$1.unread\" ]; then cat \"$META/$1.unread\"; return 1; fi; " +
+		"[ -e \"$META/$1\" ] || return 3; " +
 		"cat \"$META/$1\"; }\n" + block + "\nconfigure_git_identity\necho after >>\"$LOGGED\"\n"
 
 	cmd := exec.CommandContext(t.Context(), "bash", "-c", script)
@@ -317,4 +350,30 @@ func outside(t *testing.T, dir string) string {
 	}
 
 	return t.TempDir()
+}
+
+// requireSystemGit skips without a git, and fails with one older than 2.32, which ignores
+// GIT_CONFIG_SYSTEM and would write the host's own system config.
+func requireSystemGit(t *testing.T) {
+	t.Helper()
+
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("no git here")
+	}
+
+	out, err := exec.CommandContext(t.Context(), "git", "version").Output()
+	if err != nil {
+		t.Fatalf("git version: %v", err)
+	}
+
+	var major, minor int
+	if _, err := fmt.Sscanf(strings.TrimPrefix(strings.TrimSpace(string(out)), "git version "), "%d.%d", &major,
+		&minor); err != nil {
+		t.Fatalf("git version %q: %v", out, err)
+	}
+
+	if major < 2 || major == 2 && minor < 32 {
+		t.Fatalf("git %d.%d ignores GIT_CONFIG_SYSTEM, so these tests would write this host's system config",
+			major, minor)
+	}
 }

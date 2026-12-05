@@ -15,12 +15,11 @@ var errTaskUnsupported = errors.New("its golden's guest asks its agent no schedu
 	"again from a guest image of this billet or later")
 
 // errUnattendedUnsupported is a fork asked a scheduled run's prompt whose proof says its
-// guest asks it but neither trusts its checkout for Claude Code (#1520) nor gives git its
-// owner's identity (#1521): its agent would stop at the folder-trust dialog with nobody
-// there, or fail its first commit, so the fork is ended before it is released.
-var errUnattendedUnsupported = errors.New("its golden's guest neither trusts its checkout nor gives git its " +
-	"owner's identity, so a scheduled run would stop; build the golden again from a guest image of this billet " +
-	"or later")
+// guest asks it but gives git no owner's identity (#1521), and may not trust its checkout
+// for Claude Code (#1520): its agent would fail its first commit, or stop at the
+// folder-trust dialog with nobody there, so the fork is ended before it is released.
+var errUnattendedUnsupported = errors.New("its golden's guest gives git no owner's identity and may not trust its " +
+	"checkout, so a scheduled run would stop; build the golden again from a guest image of this billet or later")
 
 // refuseUntakenTask refuses a restore whose spec asks its agent a prompt when its fork's
 // proof, u, says the guest would not ask it, or could not run it with nobody there.

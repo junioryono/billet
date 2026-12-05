@@ -2524,17 +2524,18 @@ configure_git() {
 # GIT COMMITS AS THE WORKSPACE'S OWNER (#1521): their GitHub login, and GitHub's noreply
 # address for their account, <id>+<login>@users.noreply.github.com, so a commit is theirs
 # on GitHub without billet knowing their email, and an unattended run's agent commits
-# without asking. The system's level, the lowest: an identity in the owner's home
-# (~/.gitconfig) or in the repository's own config wins. Each value is held to GitHub's
-# grammar before git is given it; one absent, unread or malformed sets none, says so, and
-# clears any identity left on this disk, so it is never another's. A failure is said and
-# passed over: the checkout must still mount.
+# without asking. The system's level, the lowest: an identity in the workspace account's
+# ~/.gitconfig or in the repository's own config wins. The id is held to GitHub's, and
+# the login to what billet takes for one (CheckLogin's, and the underscore a managed
+# user's carries), in the C locale so the match is bytes; one absent, unread or
+# malformed sets none, says so, and clears any identity left on this disk, so it is
+# never another's. A failure is said and passed over: the checkout must still mount.
 configure_git_identity() {
-	local login="" id="" read_login=0 read_id=0
+	local login="" id="" read_login=0 read_id=0 LC_ALL=C
 	login=$(fetch owner) || read_login=$?
 	id=$(fetch owner-id) || read_id=$?
 	if [ "$read_login" -ne 0 ] || [ "$read_id" -ne 0 ] ||
-		[ "${#login}" -gt 39 ] || ! [[ "$login" =~ ^[A-Za-z0-9]([A-Za-z0-9]|-[A-Za-z0-9])*$ ]] ||
+		[ "${#login}" -gt 39 ] || ! [[ "$login" =~ ^[A-Za-z0-9_][A-Za-z0-9_-]*$ ]] ||
 		! [[ "$id" =~ ^[1-9][0-9]{0,18}$ ]]; then
 		log "git is given no identity: the owner's login or id was absent, unread or not GitHub's"
 		git config --system --unset-all user.name >/dev/null 2>&1 || true
