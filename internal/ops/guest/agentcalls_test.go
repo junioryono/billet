@@ -199,7 +199,7 @@ func TestAnOwnersStartUsesItsCheckedPieces(t *testing.T) {
 	}
 
 	// WHAT BEGAN AN ATTEMPT IS NAMED BEFORE THE ATTEMPT IS RECORDED.
-	begin := bodyOf(t, "agent.go", "func beginAttempt(")
+	begin := bodyOf(t, "agent.go", "func beginAttemptAs(")
 	if named, recorded := strings.Index(begin, "writeRootRecord(c.lineage, agentLineage{"),
 		strings.Index(begin, "(durablefile.Installer{}).Install(filepath.Dir(c.attempt)"); named < 0 || recorded < 0 ||
 		named > recorded {

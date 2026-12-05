@@ -391,7 +391,8 @@ func TestEveryAttemptOfAStartBeginsItsOwnAttemptFirst(t *testing.T) {
 
 	attempt, _, _ = strings.Cut(attempt, "}, func(c agentStartConfig) (bool, error) {")
 
-	begun, started := strings.Index(attempt, "beginAttempt(ctx, c, env.Stderr)"),
+	// THE SESSION STARTS WHAT THE BEGIN DECIDED (#1464), its continuation and prompt judged again.
+	begun, started := strings.Index(attempt, "c, attempt, err := beginAttemptAs(ctx, c, env.Stderr)"),
 		strings.Index(attempt, "startAgentSession(ctx, c, account, environment, attempt)")
 	// THE ATTEMPT ITS SESSION RAN UNDER IS THE ONE WHOSE END IS READ (#1391).
 	if !strings.Contains(attempt, "return attempt.id, startAgentSession(") {
@@ -402,7 +403,8 @@ func TestEveryAttemptOfAStartBeginsItsOwnAttemptFirst(t *testing.T) {
 		t.Errorf("the start function begins the attempt at %d, want before the session's start (%d)", begun, started)
 	}
 
-	if strings.Count(body, "beginAttempt(") != 1 || strings.Contains(body, "clearRecords(") {
+	if strings.Count(body, "beginAttemptAs(") != 1 || strings.Contains(body, "beginAttempt(") ||
+		strings.Contains(body, "clearRecords(") {
 		t.Error("agentStart begins an attempt or clears the record outside the start function, which its retry " +
 			"would skip")
 	}

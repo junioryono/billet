@@ -367,15 +367,17 @@ func TestAReplacedAttemptIsAnsweredSo(t *testing.T) {
 
 	for name, c := range map[string]struct {
 		replaced, other, unread bool
-		untold                  bool
+		untold, sessionUntold   bool
 		want                    bool
 	}{
 		"replaced": {replaced: true, want: true},
 		// NEVER BESIDE AN ANSWER THAT COULD TELL NOTHING: the supervisor's record unread.
 		"replaced, the supervisor's record unread": {replaced: true, untold: true},
-		"not replaced":         {},
-		"another's lineage":    {replaced: true, other: true},
-		"a lineage unreadable": {replaced: true, unread: true},
+		// BUT BESIDE A SESSION ALONE THAT COULD NOT BE TOLD, its record read: a run is never failed then.
+		"replaced, its session untold": {replaced: true, sessionUntold: true, want: true},
+		"not replaced":                 {},
+		"another's lineage":            {replaced: true, other: true},
+		"a lineage unreadable":         {replaced: true, unread: true},
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
@@ -405,6 +407,8 @@ func TestAReplacedAttemptIsAnsweredSo(t *testing.T) {
 				if err := os.WriteFile(sc.supervision, []byte("{"), 0o644); err != nil {
 					t.Fatal(err)
 				}
+			case c.sessionUntold:
+				withEvents(t, sc, "populated 2\n")
 			}
 
 			got, held := sc.answerOnce()
@@ -471,6 +475,166 @@ func TestABeginLatchesTheFinishOfTheAttemptItReplaces(t *testing.T) {
 
 		if attempt, _ := finishedOf(latch, latchRoots); (attempt == prev.id) != c.latched {
 			t.Errorf("%s: after %s began the latch reads %q, want latched %t", name, next.id, attempt, c.latched)
+		}
+	}
+}
+
+// A SCHEDULED RUN'S ATTEMPT IS JUDGED AGAIN AS IT BEGINS (#1464): a finish recorded after its start
+// decided (a settle's wait, a fallback) strips the continuation and the prompt it would have
+// carried; so does a record that cannot be read; a begin whose agent a hook already recorded is
+// never asked the prompt again; and an attempt that cannot be read begins nothing. Not parallel: it
+// names who the begin takes for root.
+func TestAScheduledRunsAttemptIsJudgedAgainAsItBegins(t *testing.T) {
+	kept := latchRoots
+	latchRoots = func(os.FileInfo) bool { return true }
+
+	t.Cleanup(func() { latchRoots = kept })
+
+	task := "Fix the flaky test."
+
+	for name, c := range map[string]struct {
+		cfg       agentStartConfig
+		record    string
+		unread    bool
+		latched   bool
+		want      agentStartConfig
+		wantLatch bool
+	}{
+		"a restart told to go on, its agent finished since": {cfg: agentStartConfig{resume: true, continued: true},
+			record: "finished", wantLatch: true, want: agentStartConfig{resume: true, finishedRun: true}},
+		"a restart told to go on, its record unreadable": {cfg: agentStartConfig{resume: true, continued: true},
+			unread: true, want: agentStartConfig{resume: true, finishedRun: true}},
+		"a restart told to go on, a finish latched since": {cfg: agentStartConfig{resume: true, continued: true},
+			latched: true, want: agentStartConfig{resume: true, finishedRun: true}},
+		"a restart told to go on, its agent working": {cfg: agentStartConfig{resume: true, continued: true},
+			record: "working", want: agentStartConfig{resume: true, continued: true}},
+		"a begin asked its prompt, its agent finished since": {cfg: agentStartConfig{prompt: task},
+			record: "finished", wantLatch: true, want: agentStartConfig{finishedRun: true}},
+		"a begin asked its prompt, a hook recorded since": {cfg: agentStartConfig{prompt: task},
+			record: "working", want: agentStartConfig{}},
+	} {
+		sc := served(t)
+		latch := filepath.Join(filepath.Dir(sc.state), "agent-finished")
+
+		base := agentStartConfig{state: sc.state, attempt: sc.attempt, conversation: conversation, task: task,
+			finished: latch}
+
+		prev, err := beginAttempt(t.Context(), base, io.Discard)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		switch {
+		case c.record != "":
+			if err := writeAgentState(sc.state, c.record, prev, hook("Stop", conversation), time.Now()); err != nil {
+				t.Fatal(err)
+			}
+		case c.unread:
+			if err := os.WriteFile(filepath.Join(sc.state, recordName(prev.id)), []byte("{"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}
+
+		if c.latched {
+			if err := writeRootRecord(latch, agentFinish{Attempt: strings.Repeat("cd", 16), At: time.Now()}); err != nil {
+				t.Fatal(err)
+			}
+		}
+
+		cfg := c.cfg
+		cfg.state, cfg.attempt, cfg.conversation, cfg.task, cfg.finished = sc.state, sc.attempt, conversation, task, latch
+
+		got, _, err := beginAttemptAs(t.Context(), cfg, io.Discard)
+		if err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+
+		want := c.want
+		want.state, want.attempt, want.conversation, want.task, want.finished = sc.state, sc.attempt, conversation, task,
+			latch
+
+		if got != want {
+			t.Errorf("%s: the attempt began as %+v, want %+v", name, got, want)
+		}
+
+		if attempt, _ := finishedOf(latch, latchRoots); c.wantLatch && attempt != prev.id {
+			t.Errorf("%s: the latch reads %q, want the finish of %s", name, attempt, prev.id)
+		}
+	}
+
+	// AN ATTEMPT THAT CANNOT BE READ BEGINS NOTHING: its record may say the run finished. A file that is
+	// no attempt, which the begin could write over.
+	sc := served(t)
+	if err := os.WriteFile(sc.attempt, []byte("not an attempt\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, _, err := beginAttemptAs(t.Context(), agentStartConfig{state: sc.state, attempt: sc.attempt,
+		conversation: conversation, task: task, finished: filepath.Join(filepath.Dir(sc.state), "agent-finished")},
+		io.Discard); err == nil {
+		t.Error("an attempt was begun over one that could not be read")
+	}
+}
+
+// THE FIRST FINISH LATCHED STANDS (#1464): the run finished then, whatever finished after, and it is
+// never dated again.
+func TestTheFirstFinishLatchedStands(t *testing.T) {
+	t.Parallel()
+
+	path := filepath.Join(t.TempDir(), "agent-finished")
+	yes := func(os.FileInfo) bool { return true }
+	first, later := strings.Repeat("4b", 16), strings.Repeat("cd", 16)
+	at := time.Date(2026, 12, 5, 9, 0, 0, 0, time.UTC)
+
+	if err := latchFinish(path, first, yes, at); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, attempt := range []string{first, later} {
+		if err := latchFinish(path, attempt, yes, at.Add(time.Hour)); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	if attempt, when := finishedOf(path, yes); attempt != first || when != "2026-12-05T09:00:00Z" {
+		t.Errorf("the latch reads %q at %q, want the first finish at 09:00", attempt, when)
+	}
+}
+
+// A LATCH THAT CANNOT BE READ MAY SAY THE RUN FINISHED (#1464): the state service then tells
+// nothing of the session or the record, so the plane holds the run; a finished the attempt that runs
+// recorded itself is answered as it is.
+func TestALatchThatCannotBeReadIsCouldNotTell(t *testing.T) {
+	t.Parallel()
+
+	for _, own := range []bool{false, true} {
+		sc := served(t)
+		sc.finished = filepath.Join(filepath.Dir(sc.state), "agent-finished")
+
+		a := started(t, sc)
+
+		state := "working"
+		if own {
+			state = "finished"
+		}
+
+		if err := writeAgentState(sc.state, state, a, hook("Stop", conversation), time.Now()); err != nil {
+			t.Fatal(err)
+		}
+
+		withEvents(t, sc, "populated 1\n")
+
+		if err := os.WriteFile(sc.finished, []byte("{"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		got := agentAnswer(sc)(t.Context())
+
+		switch {
+		case own && got.State != guestagentstate.StateFinished:
+			t.Errorf("an attempt's own finished beside an unread latch was answered %+v", got)
+		case !own && (got.Session != guestagentstate.SessionUnknown || got.State != guestagentstate.StateUnknown):
+			t.Errorf("an unread latch was answered %+v, want could-not-tell", got)
 		}
 	}
 }

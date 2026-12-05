@@ -50,8 +50,8 @@ type Agent struct {
 	// earlier one of its start, which ended as it began.
 	Restarts int
 	Replaced bool
-	// FinishedAttempt is an attempt whose agent recorded the run finished before it ended and was
-	// started again, latched by its guest's supervisor, and FinishedAt when (#1464).
+	// FinishedAttempt is an attempt whose agent recorded the run finished before another attempt
+	// replaced it, latched by its guest, and FinishedAt when (#1464).
 	FinishedAttempt string
 	FinishedAt      time.Time
 	// StartRequest is the last start of the agent its owner asked (#1462), by its identity, and

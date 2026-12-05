@@ -70,8 +70,8 @@ var lineageMembers = map[string]bool{"attempt": true, "owner": true, "request": 
 // again (#1464), root's.
 const defaultAgentFinished = "/run/billet/agent-finished"
 
-// agentFinish is a scheduled run's attempt whose agent recorded it finished before it ended and
-// was started again, and when its supervisor saw so.
+// agentFinish is a scheduled run's attempt whose agent recorded it finished before another
+// attempt replaced it, and when the supervisor or that attempt's begin latched it.
 type agentFinish struct {
 	Attempt string    `json:"attempt"`
 	At      time.Time `json:"at"`
@@ -133,9 +133,10 @@ func finishedBefore(state, attempt string) bool {
 	return rec.State == guestagentstate.StateFinished && rec.Attempt == attempt
 }
 
-// latchFinish latches attempt's finish at path, root's, at now, where it is not latched already.
+// latchFinish latches attempt's finish at path, root's, at now, where no finish is latched already.
 func latchFinish(path, attempt string, roots func(iofs.FileInfo) bool, now time.Time) error {
-	if a, _ := finishedOf(path, roots); a == attempt {
+	// THE FIRST FINISH STANDS: the run finished then, whatever finished after.
+	if a, _ := finishedOf(path, roots); a != "" {
 		return nil
 	}
 

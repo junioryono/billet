@@ -704,16 +704,6 @@ func (s *agentSupervisor) scheduled() bool {
 	return err != nil || req.Prompt != ""
 }
 
-// conversation is the conversation the agent's start names.
-func (s *agentSupervisor) conversation() (string, error) {
-	req, err := readRequestFile(s.request, s.c.rootOnly)
-	if err != nil {
-		return "", err
-	}
-
-	return req.Conversation, nil
-}
-
 // exited records attempt as exited, how, and says why: decided only once it is recorded.
 func (s *agentSupervisor) exited(attempt, how, why string) {
 	if err := s.record(attempt, phaseExited, how, time.Time{}); err != nil {

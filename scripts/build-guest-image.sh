@@ -2734,7 +2734,7 @@ if [ "$workload_read" -eq 0 ] && [ "$workload" = workspace ]; then
 	# not, is never this workspace's.
 	agent_lineage=${BILLET_AGENT_LINEAGE_FILE:-/run/billet/agent-lineage}
 	agent_owner_start=${BILLET_AGENT_OWNER_START_FILE:-/run/billet/agent-owner-start}
-	# AND A SCHEDULED RUN'S FINISH ITS SUPERVISOR LATCHED (#1464): a snapshot's is another run's.
+	# AND A SCHEDULED RUN'S FINISH ITS GUEST LATCHED (#1464): a snapshot's is another run's.
 	agent_finished=${BILLET_AGENT_FINISHED_FILE:-/run/billet/agent-finished}
 	# EACH RECORD BY ITS OWN rm, AND ONLY A RECORD'S NAME (state.json, state.<32 hex>.json or
 	# exit.<32 hex>.json, as the agent's start judges one): no argument list a full directory
