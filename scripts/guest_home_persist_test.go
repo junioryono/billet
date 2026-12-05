@@ -7,9 +7,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"slices"
-	"strconv"
 	"strings"
-	"syscall"
 	"testing"
 	"time"
 )
@@ -18,10 +16,11 @@ import (
 // WITHIN A BOUND THE START NEVER WAITS PAST (#1339): no key asks nothing of billet, a read that
 // got no answer is asked again after a fresh token, and billet runs under timeout through
 // setpriv as runner with an environment built from nothing, in the background into a file,
-// the list as the host wrote it. A refusal, a run timeout ended, and a run that never ends at
-// all (stuck where no kill reaches it) are each said, every line billet wrote first, and the
-// workspace's branch goes on; the start signals nothing itself. Nothing here touches the
-// home: billet holds it to its mount.
+// the list as the host wrote it. Each whole line billet wrote is said, a line cut short is
+// said as cut short, and what its status proves is said after them; a run that never ends is
+// waited for only to the limit. The start signals nothing itself, by any kill but kill -0,
+// and the workspace's branch goes on. Nothing here touches the home: billet holds it to its
+// mount.
 func TestTheWorkspaceLinksItsHomesPersistedDirectoriesAsItsAccount(t *testing.T) {
 	t.Parallel()
 
@@ -32,7 +31,14 @@ func TestTheWorkspaceLinksItsHomesPersistedDirectoriesAsItsAccount(t *testing.T)
 	run := "timeout -k 5 1 setpriv --reuid=runner --regid=runner --init-groups --inh-caps=-all -- env -i " +
 		"PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin BILLET guest home persist --entries " + list
 
-	const unknown = "did not end within the bound"
+	const (
+		ended   = "billet was ended before it finished"
+		unseen  = "billet was not seen to end"
+		failed  = "billet ended with status"
+		cut     = "cut short, so it says nothing of its entry: not persisted .kube: fail"
+		linked  = "billet-agent: persisted .aws/sso"
+		unknown = "with no whole line above is unknown"
+	)
 
 	for _, tc := range []struct {
 		name string
@@ -40,28 +46,33 @@ func TestTheWorkspaceLinksItsHomesPersistedDirectoriesAsItsAccount(t *testing.T)
 		// answer first; status is what timeout ends with, "stuck" for a run that never ends.
 		persist, status string
 		calls           []string
-		said, unsaid    []string
+		// said are lines the block logs, in this order; unsaid are words it must not log.
+		said, unsaid []string
 	}{
 		{name: "no list", calls: []string{"fetch home-persist"}},
 		{name: "a list", persist: list, status: "0", calls: []string{"fetch home-persist", run},
-			said: []string{"persisted .aws/sso"}, unsaid: []string{unknown, "not all linked"}},
+			said: []string{linked}, unsaid: []string{unknown, cut}},
 		{name: "a read that got no answer, then the list", persist: "?-" + list, status: "0",
 			calls: []string{"fetch home-persist", "remint", "fetch home-persist", run},
-			said:  []string{"persisted .aws/sso"}, unsaid: []string{unknown, "not all linked"}},
+			said:  []string{linked}, unsaid: []string{unknown}},
 		{name: "a billet that refuses", persist: list, status: "1", calls: []string{"fetch home-persist", run},
-			said: []string{"the home is not mounted", "were not all linked"}, unsaid: []string{unknown}},
+			said: []string{"the home is not mounted", failed + " 1", unknown}, unsaid: []string{ended, unseen}},
 		{name: "a billet timeout ended", persist: list, status: "124", calls: []string{"fetch home-persist", run},
-			said: []string{"persisted .aws/sso", unknown}, unsaid: []string{"not all linked"}},
+			said: []string{linked, cut, ended + " (status 124)", unknown}, unsaid: []string{unseen, failed}},
+		{name: "a billet timeout killed", persist: list, status: "137", calls: []string{"fetch home-persist", run},
+			said: []string{linked, cut, ended + " (status 137)", unknown}, unsaid: []string{unseen, failed}},
 		{name: "a billet that never ends", persist: list, status: "stuck",
-			calls: []string{"fetch home-persist", run}, said: []string{"persisted .aws/sso", unknown}},
+			calls: []string{"fetch home-persist", run}, said: []string{linked, unseen, unknown},
+			unsaid: []string{ended, failed}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 
 			dir := t.TempDir()
 			calls := filepath.Join(dir, "calls")
+			kills := filepath.Join(dir, "kills")
 			billet := filepath.Join(dir, "billet")
-			stuck := filepath.Join(dir, "stuck.pid")
+			release := filepath.Join(dir, "release")
 
 			// AN EXECUTABLE AT GUEST_BILLET, which the block only tests for: timeout's stand-in
 			// below is what records the call.
@@ -73,14 +84,10 @@ func TestTheWorkspaceLinksItsHomesPersistedDirectoriesAsItsAccount(t *testing.T)
 				t.Fatal(err)
 			}
 
-			// A STUCK RUN IS ENDED BY THE TEST, never by the block, which signals nothing.
+			// A STUCK RUN ENDS ONLY WHEN THE TEST LETS IT, never by the block's hand.
 			t.Cleanup(func() {
-				if raw, err := os.ReadFile(stuck); err == nil {
-					if pid, err := strconv.Atoi(strings.TrimSpace(string(raw))); err == nil && pid > 1 {
-						if err := syscall.Kill(pid, syscall.SIGKILL); err != nil && !errors.Is(err, syscall.ESRCH) {
-							t.Errorf("end the stuck run %d: %v", pid, err)
-						}
-					}
+				if err := os.WriteFile(release, nil, 0o600); err != nil {
+					t.Errorf("release the stuck run: %v", err)
 				}
 			})
 
@@ -91,6 +98,10 @@ remint() {
 	: >"$REMINTED"
 }
 sleep() { command sleep 0.02; }
+kill() {
+	echo "kill $*" >>"$KILLS"
+	command kill "$@"
+}
 fetch() {
 	echo "fetch $1" >>"$CALLS"
 	[ "$1" = home-persist ] || return 3
@@ -109,11 +120,10 @@ timeout() {
 	case "$STATUS" in
 	0) echo "persisted .aws/sso" ;;
 	1) echo "billet guest home persist: the home is not mounted" >&2 ;;
-	124) printf 'persisted .aws/sso\nnot persisted .kube: fail' ;;
+	124 | 137) printf 'persisted .aws/sso\nnot persisted .kube: fail' ;;
 	stuck)
 		echo "persisted .aws/sso"
-		echo "$BASHPID" >"$STUCK"
-		while :; do command sleep 0.05; done
+		while [ ! -e "$RELEASE" ]; do command sleep 0.05; done
 		;;
 	esac
 	[ "$STATUS" = stuck ] || return "$STATUS"
@@ -124,16 +134,17 @@ echo after >>"$CALLS"
 `
 
 			// AN INDEPENDENT DEADLINE: a start that waits on the run is a failure here, never a
-			// test that hangs.
+			// test that hangs, and a stand-in still holding the output is not waited for either.
 			ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
 			defer cancel()
 
 			said := filepath.Join(dir, "said")
 			out := filepath.Join(dir, "run", "persist.out")
 			cmd := exec.CommandContext(ctx, "bash", "-c", script)
+			cmd.WaitDelay = 5 * time.Second
 			cmd.Env = append(os.Environ(), "CALLS="+calls, "SAID="+said, "PERSIST="+tc.persist, "STATUS="+tc.status,
 				"GUEST_BILLET="+billet, "REMINTED="+filepath.Join(dir, "reminted"), "BILLET_PERSIST_OUT="+out,
-				"BILLET_PERSIST_BOUND=1", "STUCK="+stuck)
+				"BILLET_PERSIST_BOUND=1", "RELEASE="+release, "KILLS="+kills)
 
 			if raw, err := cmd.CombinedOutput(); err != nil {
 				t.Fatalf("the block failed the workspace's branch, or waited past its bound: %v\n%s", err, raw)
@@ -153,31 +164,47 @@ echo after >>"$CALLS"
 				t.Errorf("the outcome's file is left: %v", err)
 			}
 
+			// THE START SIGNALS NOTHING: every kill it ran only asks whether a pid is there.
+			if raw, err := os.ReadFile(kills); err == nil {
+				for _, k := range strings.Split(strings.TrimSpace(string(raw)), "\n") {
+					if !strings.HasPrefix(k, "kill -0 ") {
+						t.Errorf("the start signalled: %q", k)
+					}
+				}
+			} else if !errors.Is(err, os.ErrNotExist) {
+				t.Fatal(err)
+			}
+
 			// NOTHING SAID IS NO FILE AT ALL.
 			saidRaw, err := os.ReadFile(said)
 			if err != nil && !errors.Is(err, os.ErrNotExist) {
 				t.Fatal(err)
 			}
 
+			text := string(saidRaw)
+
+			// IN THEIR ORDER: what billet said, then what its status proves of it.
+			at := 0
+
 			for _, want := range tc.said {
-				if !strings.Contains(string(saidRaw), want) {
-					t.Errorf("the block said %q, want it to say %q", saidRaw, want)
+				i := strings.Index(text[at:], want)
+				if i < 0 {
+					t.Errorf("the block said %q, want %q after what came before it", text, want)
+
+					break
 				}
+
+				at += i + len(want)
 			}
 
 			for _, not := range tc.unsaid {
-				if strings.Contains(string(saidRaw), not) {
-					t.Errorf("the block said %q, which must not say %q", saidRaw, not)
+				if strings.Contains(text, not) {
+					t.Errorf("the block said %q, which must not say %q", text, not)
 				}
 			}
 
 			if len(tc.said) == 0 && len(saidRaw) > 0 {
 				t.Errorf("the block said %q, want nothing", saidRaw)
-			}
-
-			// A LAST LINE WITH NO NEWLINE, as a run ended mid-write leaves, is said too.
-			if tc.status == "124" && !strings.Contains(string(saidRaw), "not persisted .kube: fail") {
-				t.Errorf("the block dropped a last line with no newline: %q", saidRaw)
 			}
 		})
 	}

@@ -2027,15 +2027,22 @@ check_home() {
 # nothing here touches it); and a link that cannot be made is said and the workspace goes
 # on. BOUNDED, since what runs before the checkout service and the terminal must end: a
 # hard-mounted home whose node's tunnel stalls would otherwise hold them for as long. billet
-# runs under timeout, which alone signals it (its own child, which nothing else reaps, so
-# never a pid reused), in the background writing to a file of root's on the guest's own
-# /run, never a pipe this shell waits to close; and this shell signals nothing, stopping its
-# wait a little past the bound whatever happens, since a billet stuck where even a kill
-# cannot end it holds timeout too. An entry with no line said by then is one whose outcome is
+# runs under timeout, which alone signals it and its own process group (never a pid this
+# shell polls, which bash may reap and the kernel reuse), and ends by the bound and its kill's
+# grace whatever billet does, in the background writing to a file of root's on the guest's
+# own /run, never a pipe this shell waits to close. This shell signals nothing, and stops its
+# wait ten seconds past that, a backstop for a timeout that never ends. Only a whole line
+# billet wrote is an outcome: an entry with none by then, or with a line cut short, is
 # unknown. A read that got no answer is asked again after a fresh token, as the home's is.
 persist_home() {
 	local billet=${GUEST_BILLET:-/usr/libexec/billet/billet} persist persist_read persist_line persist_status
 	local persist_out=${BILLET_PERSIST_OUT:-/run/billet/persist.out} persist_pid persist_waited=0
+	# THE BOUND, one decimal number of seconds both timeout and this shell read alike: anything
+	# else (1m, 060, 0) is the default.
+	local persist_bound=${BILLET_PERSIST_BOUND:-60}
+	if ! [[ "$persist_bound" =~ ^[1-9][0-9]{0,3}$ ]]; then
+		persist_bound=60
+	fi
 	if [ ! -x "$billet" ]; then
 		return 0
 	fi
@@ -2056,7 +2063,7 @@ persist_home() {
 		log "the directories the owner's home persists were not linked: their outcome could not be written"
 		return 0
 	fi
-	timeout -k 5 "${BILLET_PERSIST_BOUND:-60}" setpriv --reuid=runner --regid=runner --init-groups \
+	timeout -k 5 "$persist_bound" setpriv --reuid=runner --regid=runner --init-groups \
 		--inh-caps=-all -- env -i PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
 		"$billet" guest home persist --entries "$persist" >"$persist_out" 2>&1 &
 	persist_pid=$!
@@ -2069,22 +2076,29 @@ persist_home() {
 			wait "$persist_pid" || persist_status=$?
 			break
 		fi
-		if [ "$persist_waited" -ge "$((${BILLET_PERSIST_BOUND:-60} + 10))" ]; then
+		if [ "$persist_waited" -ge "$((persist_bound + 15))" ]; then
 			break
 		fi
 		sleep 1
 		persist_waited=$((persist_waited + 1))
 	done
-	while IFS= read -r persist_line || [ -n "$persist_line" ]; do
+	# A LAST LINE WITH NO NEWLINE IS ONE CUT SHORT (billet writes each whole): said as that,
+	# never as the outcome it begins like, which may name another entry.
+	while IFS= read -r persist_line; do
 		[ -z "$persist_line" ] || log "$persist_line"
 	done <"$persist_out" || log "what billet said of the directories the owner's home persists could not be read"
+	if [ -n "${persist_line:-}" ]; then
+		log "billet's last line was cut short, so it says nothing of its entry: $persist_line"
+	fi
 	if ! rm -f "$persist_out"; then
 		log "what billet said of the directories the owner's home persists could not be removed"
 	fi
-	if [ -z "$persist_status" ] || [ "$persist_status" -eq 124 ] || [ "$persist_status" -eq 137 ]; then
-		log "billet did not end within the bound, so an entry of the owner's home's persisted directories with no line above is unknown"
+	if [ -z "$persist_status" ]; then
+		log "billet was not seen to end, so an entry of the owner's home's persisted directories with no whole line above is unknown"
+	elif [ "$persist_status" -eq 124 ] || [ "$persist_status" -eq 137 ]; then
+		log "billet was ended before it finished (status $persist_status), so an entry of the owner's home's persisted directories with no whole line above is unknown"
 	elif [ "$persist_status" -ne 0 ]; then
-		log "the directories the owner's home persists were not all linked, and an entry with no line above is unknown"
+		log "billet ended with status $persist_status, so an entry of the owner's home's persisted directories with no whole line above is unknown"
 	fi
 }
 # BILLET_GUEST_WORKSPACE_PERSIST_END

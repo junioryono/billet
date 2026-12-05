@@ -50,10 +50,15 @@ func homePersist(env cli.Env, args []string) error {
 
 	// EACH LINE AS IT IS HAD: every entry reported before a run was ended is as it says, and
 	// one never reported is unknown. A line that could not be written (a full /run) is a run
-	// that failed, never one that said nothing because nothing happened.
+	// that failed, never one that said nothing because nothing happened; and nothing is
+	// written after it, which would join what it left of a line.
 	var unsaid error
 
-	if _, err := agentguest.PersistHome(*home, *accountHome, list, func(o agentguest.PersistOutcome) {
+	if _, err := persistHome(*home, *accountHome, list, func(o agentguest.PersistOutcome) {
+		if unsaid != nil {
+			return
+		}
+
 		var werr error
 		if o.Persisted() {
 			_, werr = fmt.Fprintf(env.Stdout, "persisted %s\n", o.Entry)
@@ -61,7 +66,7 @@ func homePersist(env cli.Env, args []string) error {
 			_, werr = fmt.Fprintf(env.Stdout, "not persisted %s: %s\n", o.Entry, o.Reason)
 		}
 
-		if werr != nil && unsaid == nil {
+		if werr != nil {
 			unsaid = fmt.Errorf("billet guest home persist: what became of %s could not be said: %w", o.Entry, werr)
 		}
 	}); err != nil {
@@ -70,6 +75,9 @@ func homePersist(env cli.Env, args []string) error {
 
 	return unsaid
 }
+
+// persistHome is agentguest.PersistHome; a variable so a test steers what it reports.
+var persistHome = agentguest.PersistHome
 
 // parsePersistList is the list the host wrote: one JSON array of strings, bounded, with
 // nothing after it, held to config.CheckHomePersist. Its errors never quote it.
