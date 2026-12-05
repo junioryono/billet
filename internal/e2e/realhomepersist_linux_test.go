@@ -107,15 +107,19 @@ func signInThroughTheHome(t *testing.T, name string, sh *homeShell, marker strin
 
 	before := cacheListing(t, name, sh)
 
-	// THE CLI'S OWN WRITE: what it caches before it prints the device's code, whatever the
-	// portal answers after. Its status is no verdict, since it ends waiting for a person or
-	// refused by a portal that is no one's; what it cached is.
+	// THE CLI'S OWN WRITE: its client's registration, which it caches before it asks for a
+	// device's authorization, whatever the portal answers after. THE DEVICE-CODE GRANT: its
+	// registration names no issuer, where the default authorization-code grant's names the
+	// start URL and is refused for one that is no one's before anything is cached (measured,
+	// AWS CLI 2.43.3, 2026-12-05: RegisterClient answered InvalidRequestException without
+	// --use-device-code, and with it cached one 0600 file, StartDeviceAuthorization then
+	// refused). Its status is no verdict; what it cached is.
 	if _, status := sh.run(t, "mkdir -p ~/.aws && printf '"+awsSSOSession+"' > ~/.aws/config"); status != "0" {
 		t.Fatalf("%s's ~/.aws/config could not be written (%s)", name, status)
 	}
 
-	said, _ := sh.run(t, "timeout 60 aws sso login --no-browser --sso-session billet-probe </dev/null 2>&1 | "+
-		"tail -c 2000; sync")
+	said, _ := sh.run(t, "timeout 60 aws sso login --no-browser --use-device-code --sso-session billet-probe "+
+		"</dev/null 2>&1 | tail -c 2000; sync")
 
 	for _, f := range cacheListing(t, name, sh) {
 		if !slices.Contains(before, f) {
