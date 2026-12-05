@@ -35,6 +35,9 @@ func poolPolicies(pc *config.PoolConfig) map[config.Arch]pool.Policy {
 			if host, ok := pc.ChoiceHost(c); ok {
 				choice.VCPU, choice.Memory = host.Offers()
 			}
+			if t, ok := pc.ChoiceType(c); ok {
+				choice.WholeVCPU, choice.WholeMemory = t.VCPU, t.Memory
+			}
 			choices = append(choices, choice)
 		}
 		archs[arch] = pool.Policy{Floor: pa.Floor, Max: pa.Max, Choices: choices}

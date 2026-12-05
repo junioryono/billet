@@ -2338,3 +2338,26 @@ func TestADeclaredSizeIsNotHeldToThisMachinesType(t *testing.T) {
 			vars.Config.Server.Memory, wantVCPU, wantMemory)
 	}
 }
+
+// A DOCKER CONFIG ON A PROBED EC2 TYPE KEEPS THE NOMINAL HEADROOM: the measured share is
+// a Firecracker host's (its own Ceph, its node's guests), not a docker one's.
+func TestInitGivesADockerConfigTheNominalHeadroomOnAProbedType(t *testing.T) {
+	prevCapacity, prevType := detectHostCapacity, readHostType
+	t.Cleanup(func() { detectHostCapacity, readHostType = prevCapacity, prevType })
+	detectHostCapacity = func() (int, config.ByteSize, error) { return 4, 16078396 * config.KiB, nil }
+	readHostType = func() hosttype.Answer { return hosttype.Answer{Kind: hosttype.EC2, Type: "m8id.xlarge"} }
+
+	path := filepath.Join(t.TempDir(), "billet.yaml")
+	if err := Init(t.Context(), processEnv(), []string{
+		"--config", path, "--org", "acme", "--provider", "docker", "--profile", "local-service",
+		"--runner-group", testTrialGroup, "--workflow", testTrialWorkflow,
+	}); err != nil {
+		t.Fatalf("init: %v", err)
+	}
+	cfg := loadWrittenConfig(t, path)
+	wantVCPU, wantMemory := initconfig.CeilingVCPU(4), initconfig.CeilingMemory(16078396*config.KiB)
+	if cfg.Server.MaxVCPU != wantVCPU || cfg.Server.MaxMemory != wantMemory {
+		t.Fatalf("a docker config on an m8id.xlarge: ceiling %d vCPU and %s, want %d and %s",
+			cfg.Server.MaxVCPU, cfg.Server.MaxMemory, wantVCPU, wantMemory)
+	}
+}

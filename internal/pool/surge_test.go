@@ -171,18 +171,15 @@ func TestASurgeStopsAtARefusal(t *testing.T) {
 	}
 }
 
-// joinPlaced marks a placed order joined at the rig's now: its node admitted, and, when
-// idle, holding nothing since.
-func (r *rig) joinPlaced(id string, idle bool) {
+// joinPlaced marks a placed order joined at the rig's now: its node admitted, and holding
+// nothing since.
+func (r *rig) joinPlaced(id string) {
 	r.ledger.mu.Lock()
 	defer r.ledger.mu.Unlock()
 	for i := range r.ledger.orders {
 		if o := &r.ledger.orders[i]; o.ID == id {
 			o.NodeName = alloc.PoolNodeName(id)
 		}
-	}
-	if !idle {
-		return
 	}
 	if r.ledger.idleSince == nil {
 		r.ledger.idleSince, r.ledger.joinedAt = map[string]time.Time{}, map[string]time.Time{}
@@ -203,8 +200,8 @@ func TestASurgesHostsJoiningOrderNothingMoreUntilTheDemandHasSeenThem(t *testing
 	if got := len(r.first.requests()); got != 2 {
 		t.Fatalf("eight jobs ordered %d hosts, want 2", got)
 	}
-	r.joinPlaced("o-1", true)
-	r.joinPlaced("o-2", true)
+	r.joinPlaced("o-1")
+	r.joinPlaced("o-2")
 	step(t, r)
 	if got := len(r.first.requests()); got != 2 {
 		t.Fatalf("two hosts just joined, the report unchanged: %d ordered in all, want 2", got)
@@ -372,8 +369,8 @@ func TestAJoinedHostThatRanWorkIsNotStillComing(t *testing.T) {
 	r := newRig(t, Policy{Max: 20, Choices: []Choice{sizedChoice()}}, shapedTier("t"))
 	r.reportShort("t", jobs(8))
 	step(t, r)
-	r.joinPlaced("o-1", true)
-	r.joinPlaced("o-2", true)
+	r.joinPlaced("o-1")
+	r.joinPlaced("o-2")
 	r.now = r.now.Add(time.Minute)
 	r.ledger.idleSince["o-1"], r.ledger.idleSince["o-2"] = r.now, r.now
 	r.reportShort("t", jobs(8))
@@ -417,14 +414,15 @@ func TestAHostComingIsFilledOnce(t *testing.T) {
 // failed could hide a host about to take the work, so the step orders nothing for it.
 func TestAJoinThatCannotBeReadOrdersNothingForDemand(t *testing.T) {
 	t.Parallel()
-	r := newRig(t, Policy{Max: 20, Choices: []Choice{sizedChoice()}}, shapedTier("t"))
+	r := newRig(t, Policy{Floor: 1, Max: 20, Choices: []Choice{sizedChoice()}}, shapedTier("t"))
 	r.ledger.idleErr = errors.New("the ledger is busy")
 	r.reportShort("t", jobs(8))
-	if err := r.pool.Step(t.Context()); err == nil {
-		t.Fatal("a step that could not read the joined hosts answered no error")
+	if err := r.pool.Step(t.Context()); !errors.Is(err, r.ledger.idleErr) {
+		t.Fatalf("a step that could not read the joined hosts answered %v", err)
 	}
-	if got := len(r.first.requests()); got != 0 {
-		t.Fatalf("ordered %d hosts with the joins not known, want 0", got)
+	// THE FLOOR IS STILL KEPT, and nothing more ordered for the work.
+	if got := len(r.first.requests()); got != 1 {
+		t.Fatalf("ordered %d hosts with the joins not known, want the floor's 1", got)
 	}
 }
 
@@ -446,7 +444,7 @@ func TestAStepWithNothingToOrderSaysNothingOfRefusals(t *testing.T) {
 	}
 	r.reportShort("t", jobs(8))
 	step(t, r)
-	if !strings.Contains(logs.String(), "refused recently") {
+	if !strings.Contains(logs.String(), "every choice for this architecture was refused recently") {
 		t.Fatalf("a step with work to order and its only choice refused said nothing:\n%s", logs.String())
 	}
 	// AT ITS MAXIMUM, work waiting orders nothing either, so says nothing.
@@ -462,5 +460,216 @@ func TestAStepWithNothingToOrderSaysNothingOfRefusals(t *testing.T) {
 	step(t, r)
 	if strings.Contains(logs.String(), "refused recently") {
 		t.Fatalf("a step at its maximum warned of refusals:\n%s", logs.String())
+	}
+}
+
+// metalChoice is an unsized choice whose type's own size is known: a z1d.metal, 48 vCPU
+// and 384 GiB, its share never measured.
+func metalChoice() Choice {
+	return Choice{Source: "first", Shape: "z1d.metal", WholeVCPU: 48, WholeMemory: 384 * config.GiB}
+}
+
+// A TIER NO CHOICE HOLDS BLOCKS NO OTHER: each tier's work is judged apart, so a tier
+// wider than every pool host (one the deployment's own hosts run) waiting beside a narrow
+// one leaves the narrow one's hosts ordered.
+func TestATierNoChoiceHoldsDoesNotStopTheOthers(t *testing.T) {
+	t.Parallel()
+	nested := Choice{Source: "first", Shape: "m8id.xlarge", VCPU: 3, Memory: 10 * config.GiB,
+		WholeVCPU: 4, WholeMemory: 16 * config.GiB}
+	small := firecrackerTier("small")
+	small.VCPU, small.Memory = 2, 8*config.GiB
+	wide := firecrackerTier("wide")
+	wide.VCPU, wide.Memory = 64, 256*config.GiB
+	r := newRig(t, Policy{Max: 20, Choices: []Choice{nested}}, small, wide)
+	r.reportShort("small", jobs(8))
+	r.reportShort("wide", jobs(4))
+	step(t, r)
+	if got := len(r.first.requests()); got != 8 {
+		t.Fatalf("eight narrow jobs beside a tier no host holds: ordered %d hosts, want 8", got)
+	}
+}
+
+// AN UNSIZED CHOICE IS STILL HELD TO ITS TYPE'S OWN SIZE: a shape larger than the whole
+// host is never ordered for, one at a time or otherwise, counted or not; a shape it could
+// hold is ordered one at a time, its share unmeasured.
+func TestAnUnsizedChoiceIsHeldToItsTypesSize(t *testing.T) {
+	t.Parallel()
+	wide := firecrackerTier("wide")
+	wide.VCPU, wide.Memory = 64, 256*config.GiB
+	for name, unstarted := range map[string]*int{"counted": jobs(4), "uncounted": nil} {
+		r := newRig(t, Policy{Max: 20, Choices: []Choice{metalChoice()}}, wide)
+		r.reportShort("wide", unstarted)
+		step(t, r)
+		step(t, r)
+		if got := len(r.first.requests()); got != 0 {
+			t.Errorf("%s: a 64-vCPU tier beside a 48-vCPU metal choice: ordered %d hosts, want 0", name, got)
+		}
+	}
+	r := newRig(t, Policy{Max: 20, Choices: []Choice{metalChoice()}}, shapedTier("t"))
+	r.reportShort("t", jobs(40))
+	step(t, r)
+	step(t, r)
+	if got := len(r.first.requests()); got != 1 {
+		t.Fatalf("a 4-vCPU tier beside the metal choice: ordered %d hosts over two steps, want 1", got)
+	}
+}
+
+// WORK THE CEILING LEAVES NOTHING TO BUY FOR IS NO SHORTAGE, on an unsized choice too,
+// which would otherwise order one host for it.
+func TestWorkTheCeilingLeavesNothingForOrdersNothing(t *testing.T) {
+	t.Parallel()
+	r := newRig(t, Policy{Max: 20, Choices: []Choice{metalChoice()}}, shapedTier("t"))
+	r.pool.cfg.CeilingVCPU, r.pool.cfg.CeilingMemory = 2, 1024*config.GiB
+	r.reportShort("t", jobs(8))
+	step(t, r)
+	if got := len(r.first.requests()); got != 0 {
+		t.Fatalf("a 4-vCPU tier under a 2-vCPU ceiling: ordered %d hosts, want 0", got)
+	}
+}
+
+// EVERY LEASE A TIER HOLDS COUNTS AGAINST ITS CAP, in whichever phase its report has it,
+// and the ceiling's memory binds as its vCPU does.
+func TestEveryLeaseATierHoldsCountsAgainstItsCap(t *testing.T) {
+	t.Parallel()
+	one := Choice{Source: "first", Shape: "z1d.metal", VCPU: 4, Memory: 16 * config.GiB}
+	capped := shapedTier("t")
+	capped.MaxConcurrent = 10
+	r := newRig(t, Policy{Max: 20, Choices: []Choice{one}}, capped)
+	r.ledger.reports["t"] = alloc.TierCapacity{
+		ObservedAt: r.now.UTC().Format(time.RFC3339Nano),
+		Discovery:  1, Pending: 1, Launching: 1, Idle: 1, Running: 1, Cleanup: 1, Unknown: 1,
+		Listener: alloc.ListenerCapacity{HostShortage: true, Unstarted: jobs(60)},
+	}
+	step(t, r)
+	if got := len(r.first.requests()); got != 3 {
+		t.Fatalf("a cap of ten holding seven, one job a host: ordered %d hosts, want 3", got)
+	}
+	r = newRig(t, Policy{Max: 20, Choices: []Choice{sizedChoice()}}, shapedTier("t"))
+	r.pool.cfg.CeilingVCPU, r.pool.cfg.CeilingMemory = 1024, 80*config.GiB
+	r.reportShort("t", jobs(60))
+	step(t, r)
+	if got := len(r.first.requests()); got != 2 {
+		t.Fatalf("sixty waiting under a ceiling of 80 GiB: ordered %d hosts, want 2 (five jobs)", got)
+	}
+}
+
+// WITH NO CHOICE THAT HOLDS THE WORK AND NO FLOOR, nothing is ordered at all.
+func TestNoChoiceThatHoldsTheWorkAndNoFloorOrdersNothing(t *testing.T) {
+	t.Parallel()
+	small := Choice{Source: "first", Shape: "m8id.xlarge", VCPU: 3, Memory: 10 * config.GiB}
+	r := newRig(t, Policy{Max: 20, Choices: []Choice{small}}, shapedTier("t"))
+	r.reportShort("t", jobs(8))
+	step(t, r)
+	step(t, r)
+	if got := len(r.first.requests()); got != 0 {
+		t.Fatalf("no choice holds a 4-vCPU tier and no floor: ordered %d hosts, want 0", got)
+	}
+}
+
+// A JOINED HOST STILL SETTLING TAKES ITS OWN OFFER, no more: work beyond what it and the
+// rest coming will take is ordered for at once, before the demand has seen the join.
+func TestASettlingHostTakesItsOwnOfferAlone(t *testing.T) {
+	t.Parallel()
+	r := newRig(t, Policy{Max: 20, Choices: []Choice{sizedChoice()}}, shapedTier("t"))
+	r.reportShort("t", jobs(8))
+	step(t, r)
+	r.joinPlaced("o-1")
+	r.joinPlaced("o-2")
+	r.reportShort("t", jobs(20))
+	step(t, r)
+	if got := len(r.first.requests()); got != 5 {
+		t.Fatalf("two hosts settling and twenty jobs waiting: %d ordered in all, want 5", got)
+	}
+}
+
+// AN UNSIZED CHOICE'S HOST SETTLING IS COMING TOO: one at a time means none more until
+// the demand has seen the one that joined.
+func TestAnUnsizedChoicesSettlingHostIsStillComing(t *testing.T) {
+	t.Parallel()
+	r := newRig(t, Policy{Max: 20, Choices: []Choice{metalChoice()}}, shapedTier("t"))
+	r.reportShort("t", jobs(40))
+	step(t, r)
+	r.joinPlaced("o-1")
+	step(t, r)
+	if got := len(r.first.requests()); got != 1 {
+		t.Fatalf("an unsized host just joined: %d ordered in all, want 1", got)
+	}
+}
+
+// A TIER'S CAP BOUNDS ITS COUNT, and so does what GitHub has waiting: four waiting under a
+// cap that leaves eight is four.
+func TestATiersCountIsTheLessOfItsWaitingAndItsCap(t *testing.T) {
+	t.Parallel()
+	capped := shapedTier("t")
+	capped.MaxConcurrent = 10
+	r := newRig(t, Policy{Max: 20, Choices: []Choice{sizedChoice()}}, capped)
+	r.ledger.reports["t"] = alloc.TierCapacity{
+		ObservedAt: r.now.UTC().Format(time.RFC3339Nano), Running: 2,
+		Listener: alloc.ListenerCapacity{HostShortage: true, Unstarted: jobs(4)},
+	}
+	step(t, r)
+	if got := len(r.first.requests()); got != 1 {
+		t.Fatalf("four waiting, a cap leaving eight: ordered %d hosts, want 1", got)
+	}
+}
+
+// A CHOICE SHORT OF A SHAPE BY ONE DIMENSION ALONE IS PASSED OVER, either one; one exactly
+// its size is not.
+func TestAChoiceShortByOneDimensionIsPassedOver(t *testing.T) {
+	t.Parallel()
+	for name, c := range map[string]struct {
+		choice Choice
+		want   int
+	}{
+		"short of vCPU":    {Choice{Source: "first", Shape: "z1d.metal", VCPU: 3, Memory: 64 * config.GiB}, 0},
+		"short of memory":  {Choice{Source: "first", Shape: "z1d.metal", VCPU: 16, Memory: 10 * config.GiB}, 0},
+		"exactly its size": {Choice{Source: "first", Shape: "z1d.metal", VCPU: 4, Memory: 16 * config.GiB}, 3},
+	} {
+		r := newRig(t, Policy{Max: 20, Choices: []Choice{c.choice}}, shapedTier("t"))
+		r.reportShort("t", jobs(3))
+		step(t, r)
+		if got := len(r.first.requests()); got != c.want {
+			t.Errorf("%s: a 4-vCPU, 16 GiB tier: ordered %d hosts, want %d", name, got, c.want)
+		}
+	}
+}
+
+// THE CEILING IS SHARED: what one tier's work takes of it is not there for the next.
+func TestTheCeilingIsSharedByTheTiers(t *testing.T) {
+	t.Parallel()
+	r := newRig(t, Policy{Max: 20, Choices: []Choice{sizedChoice()}}, shapedTier("a"), shapedTier("b"))
+	r.pool.cfg.CeilingVCPU, r.pool.cfg.CeilingMemory = 20, 1024*config.GiB
+	r.reportShort("a", jobs(8))
+	r.reportShort("b", jobs(8))
+	step(t, r)
+	if got := len(r.first.requests()); got != 2 {
+		t.Fatalf("two tiers of eight under a ceiling of 20 vCPU: ordered %d hosts, want 2 (five jobs)", got)
+	}
+}
+
+// A HOST COMING IS COUNTED AT ITS OWN SHAPE'S OFFER, by its source and shape together,
+// and one of a shape no choice names now says nothing of what it takes.
+func TestAHostComingIsCountedAtItsOwnShape(t *testing.T) {
+	t.Parallel()
+	coming := func(r *rig, shape string) {
+		r.ledger.orders = append(r.ledger.orders, alloc.PoolOrder{
+			ID: "o-coming", Source: "first", Scope: "first:us-west-2", Shape: shape, Arch: config.ArchX64,
+			State: alloc.PoolPlaced, HostID: "host-coming", FirstAttempt: r.now, Updated: r.now,
+		})
+	}
+	bigger := Choice{Source: "first", Shape: "m6id.metal", VCPU: 32, Memory: 128 * config.GiB}
+	r := newRig(t, Policy{Max: 20, Choices: []Choice{sizedChoice(), bigger}}, shapedTier("t"))
+	coming(r, "m6id.metal")
+	r.reportShort("t", jobs(16))
+	step(t, r)
+	if got := len(r.first.requests()); got != 2 {
+		t.Fatalf("a host of eight coming for sixteen jobs: ordered %d hosts of four, want 2", got)
+	}
+	r = newRig(t, Policy{Max: 20, Choices: []Choice{sizedChoice()}}, shapedTier("t"))
+	coming(r, "m6id.metal")
+	r.reportShort("t", jobs(16))
+	step(t, r)
+	if got := len(r.first.requests()); got != 0 {
+		t.Fatalf("a host coming of a shape no choice names: ordered %d hosts, want 0", got)
 	}
 }

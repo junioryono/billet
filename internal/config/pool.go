@@ -281,15 +281,23 @@ type PoolConfig struct {
 // by its size would be counted at all of it, more than its node offers once its Ceph and
 // its kernel have theirs, and the pool grows one host at a time for it instead.
 func (p *PoolConfig) ChoiceHost(choice PoolChoice) (HostType, bool) {
-	if p == nil || choice.Source != PoolSourceAWSMetal {
-		return HostType{}, false
-	}
-	h, ok := KnownHostType(choice.Shape)
+	h, ok := p.ChoiceType(choice)
 	if !ok || h.Probed == "" {
 		return HostType{}, false
 	}
 
 	return h, true
+}
+
+// ChoiceType is the type a choice orders where billet knows it, metal or nested, by its
+// size alone where its share was never measured: no host of it could place a shape
+// larger than that. Only an AWS host's type is known to billet.
+func (p *PoolConfig) ChoiceType(choice PoolChoice) (HostType, bool) {
+	if p == nil || choice.Source != PoolSourceAWSMetal {
+		return HostType{}, false
+	}
+
+	return KnownHostType(choice.Shape)
 }
 
 // InitArgValues are server.pool.init_args by flag, each flag's value as init will read

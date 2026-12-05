@@ -56,6 +56,10 @@ func TestAHostIsEC2NotEC2OrCouldNotTell(t *testing.T) {
 			"product_name": s("Not Specified\n")}, Answer{}},
 		// A TYPE'S SHAPE PAST THE BOUND: read whole, it would be a type; cut at the bound,
 		// it would be another; so it is neither.
+		// AT THE BOUND EXACTLY, it is read whole.
+		"product at the bound": {map[string]*string{"sys_vendor": s("Amazon EC2\n"),
+			"product_name": s("m8i." + strings.Repeat("x", maxField-4))},
+			Answer{Kind: EC2, Type: "m8i." + strings.Repeat("x", maxField-4)}},
 		"product too long": {map[string]*string{"sys_vendor": s("Amazon EC2\n"),
 			"product_name": s("m8i." + strings.Repeat("x", maxField))}, Answer{}},
 	} {

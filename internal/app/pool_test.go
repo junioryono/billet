@@ -437,7 +437,7 @@ func TestThePoolIsToldItsSiteAndTheCeiling(t *testing.T) {
 	t.Parallel()
 	cfg := &config.Config{
 		Server: &config.ServerConfig{MaxVCPU: 96, MaxMemory: 384 * config.GiB, Pool: &config.PoolConfig{
-			InitArgs: []string{"--site=aws-us-west-2a"},
+			InitArgs: []string{"--site=aws-us-west-2a"}, RefusalBackoff: "7m",
 			Architectures: map[config.Arch]config.PoolArch{config.ArchX64: {Max: 2, Order: []config.PoolChoice{
 				{Source: config.PoolSourceAWSMetal, Shape: "m8id.xlarge"},
 			}}},
@@ -447,6 +447,7 @@ func TestThePoolIsToldItsSiteAndTheCeiling(t *testing.T) {
 	}
 	terms := poolTerms(cfg)
 	if terms.Site != "aws-us-west-2a" || terms.CeilingVCPU != 96 || terms.CeilingMemory != 384*config.GiB ||
+		terms.RefusalBackoff != 7*time.Minute ||
 		len(terms.Tiers) != 1 || terms.Archs[config.ArchX64].Choices[0].VCPU != 3 {
 		t.Fatalf("the pool is told %+v", terms)
 	}

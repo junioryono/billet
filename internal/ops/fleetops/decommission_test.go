@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
@@ -184,6 +186,12 @@ func TestDecommissionRefusesAMetalSiteWithComputeLeft(t *testing.T) {
 		})
 		if err == nil || !strings.Contains(err.Error(), tc.want) {
 			t.Errorf("%s: decommission answered %v; want a refusal saying %q", name, err, tc.want)
+		}
+		for _, h := range tc.hosts {
+			if h.Order == "" && !strings.Contains(out, h.ID+" (running, a configured node's own, tagged "+
+				ec2.NodeOwnerTagKey+")") {
+				t.Errorf("%s: the configured node's instance %s was not named:\n%s", name, h.ID, out)
+			}
 		}
 		if strings.Contains(out, "purge") {
 			t.Errorf("%s: the cache was reached with compute unaccounted for:\n%s", name, out)
@@ -387,5 +395,44 @@ func TestDecommissionCacheYesGate(t *testing.T) {
 	}
 	if reached {
 		t.Error("decommissionCache resolved credentials / touched the store without --yes")
+	}
+}
+
+// A SITE'S COMPUTE IS READ FROM EC2 BY EACH OF ITS TAGS, a configured node's own instance
+// by the deployment's node-owner tag beside the pool's hosts and the job instances, and a
+// listing of it that fails is no listing: the purge is refused, never read as none.
+func TestLiveComputeListsAConfiguredNodesOwnInstance(t *testing.T) {
+	t.Parallel()
+	for name, failed := range map[string]bool{"listed": false, "a listing that failed": true} {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if err := r.ParseForm(); err != nil || r.Form.Get("Action") != "DescribeInstances" {
+				http.Error(w, "unexpected request", http.StatusBadRequest)
+
+				return
+			}
+			body := ""
+			if r.Form.Get("Filter.1.Name") == "tag:"+ec2.NodeOwnerTagKey && r.Form.Get("Filter.1.Value.1") == "dep-1" {
+				if failed {
+					w.WriteHeader(http.StatusForbidden)
+					writeXML(t, w, `<Response><Errors><Error><Code>UnauthorizedOperation</Code><Message>denied</Message>`+
+						`</Error></Errors></Response>`)
+
+					return
+				}
+				body = `<item><instancesSet><item><instanceId>i-0aaaabbbbccccdddd</instanceId>` +
+					`<instanceState><name>running</name></instanceState><tagSet><item><key>` + ec2.NodeOwnerTagKey +
+					`</key><value>dep-1</value></item></tagSet></item></instancesSet></item>`
+			}
+			writeXML(t, w, `<DescribeInstancesResponse><reservationSet>`+body+`</reservationSet></DescribeInstancesResponse>`)
+		}))
+		t.Cleanup(srv.Close)
+		_, hosts, err := liveCompute(t.Context(), "dep-1", "us-west-2", srv.URL,
+			awscreds.Static{AccessKeyID: "AKID", SecretAccessKey: "s"})
+		switch {
+		case failed && err == nil:
+			t.Errorf("%s: answered %+v and no error", name, hosts)
+		case !failed && (err != nil || len(hosts) != 1 || hosts[0].ID != "i-0aaaabbbbccccdddd" || hosts[0].Order != ""):
+			t.Errorf("%s: answered %+v, %v; want the configured node's instance, with no order", name, hosts, err)
+		}
 	}
 }

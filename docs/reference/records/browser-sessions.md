@@ -98,9 +98,9 @@ Measured on 2026-12-05 in us-west-2, each host quiet (nothing else placed on it)
 | Host | The golden built | Launch to a usable CDP endpoint | Of it, the restore | Chrome's start | A page from the network |
 |---|---|---|---|---|---|
 | `m8id.metal-48xl` | 81.4 s | 5.92 to 6.93 s | 2.35 to 3.01 s | 3.14 to 4.22 s | 275 to 357 ms |
-| `m8id.4xlarge`, nested | 22.3 s | 7.06 to 7.43 s | 3.56 to 4.04 s | 3.09 to 3.42 s | not kept |
+| `m8id.4xlarge`, nested | 22.3 s | 7.06 to 7.43 s | 3.56 to 4.04 s | 3.09 to 3.42 s | 282 to 377 ms |
 | `m8id.xlarge`, nested | 77.7 s | 6.54 to 11.96 s (four of five under 9.4 s) | 3.31 to 8.76 s | 2.93 to 5.32 s | not kept |
 
-- **Nested costs about a second, in the restore.** Chrome's start is the same on metal and on a nested host with room, its guest's 2 vCPU starting it either way; the restore's page faults cross two hypervisors nested.
+- **Nested costs about a second, in the restore**, whose page faults cross two hypervisors nested. Chrome's start was no quicker on metal than on a nested host with room, its guest's 2 vCPU starting it either way.
 - **The smallest size is the slowest and the least even.** An `m8id.xlarge` offers its guests 3 vCPU, so the session's 2 share the host with its own Ceph and node, and its restore took up to 8.8 s.
 - **Against the reference point.** Browser Use publishes 825 ms at p50 and 1.35 s at p99 for a headless browser with no uniqueness barrier. Every session here is headful, verified from a page and started only on a fork proved unique (ADR-042), and each figure is a quiet host's: starting sessions faster on such a host is #1030's second part, measured before and after in its own section here.

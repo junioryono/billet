@@ -269,7 +269,7 @@ ADR-030 puts a metal pool's caches on the site's ebs-s3 store: the Actions, Go a
 | `m8i.xlarge`, nested, EBS (a configured node with an ebs-s3 site) | 23.4, 23.0 s | 35.8, 35.1 s (44 s, 17 s) | 86, 79 s |
 
 - **At 4xlarge, the nested job took 15% longer than on metal:** the build 9% and the tests 14%. The tests' system time doubled (16.5 s against 8.6 s), which is where nested virtualisation costs: every exit to the hypervisor crosses two.
-- **At xlarge, a job took a fifth to two fifths longer than on metal** (23% on the `m8i.xlarge`, 36% on the `m8id.xlarge`), the host's own Ceph sharing the 4 vCPU the guest's 2 run on.
+- **At xlarge, a job took a fifth to two fifths longer than on metal** (24% on the `m8i.xlarge`, 36% on the `m8id.xlarge`), the host's own Ceph sharing the 4 vCPU the guest's 2 run on.
   - Both xlarge hosts' OSDs were on EBS.
   - The `m8i.xlarge`'s volumes had been raised to 1000 MB/s and 16,000 IOPS, and the `m8id.xlarge`'s OSD was a default gp3 volume (125 MB/s, 3,000 IOPS).
   - Its build took 23 s against 27 s; whether the volume accounts for that was not separated.
@@ -283,8 +283,8 @@ ADR-030 puts a metal pool's caches on the site's ebs-s3 store: the Actions, Go a
 | `m8id.xlarge`, nested | 77.7 s | 6.54 to 11.96 s (four of five under 9.4 s) | 3.31 to 8.76 s | 2.93 to 5.32 s |
 | `m8id.metal-48xl` | 81.4 s | 5.92 to 6.93 s | 2.35 to 3.01 s | 3.14 to 4.22 s |
 
-- **Metal is about a second faster, all of it in the restore.** Chrome's start is the same on both, its guest's 2 vCPU running it whatever is under them; the restore's page faults cross two hypervisors nested.
-- **The metal host's probe** (17:30, its image `g20261205165628`): a 2 vCPU, 1 GiB launch in 1.10 s, a 1 GiB guest captured in 26.3 s and restored in 2.16 s. Its golden built slower than the 4xlarge's (81 s against 22 s), the one figure here that did not favour metal; it was measured once on each.
+- **Metal is about a second faster, all of it in the restore**, whose page faults cross two hypervisors nested. Chrome's start was no quicker on metal (3.1 to 4.2 s against 3.1 to 3.4 s), its guest's 2 vCPU running it whatever is under them.
+- **The metal host's probe** (17:30, its image `g20261205165628`): a 2 vCPU, 1 GiB launch in 1.10 s, a 1 GiB guest captured in 26.3 s and restored in 2.16 s. Its golden built slower than the 4xlarge's (81 s against 22 s), measured once on each.
 - **The host was terminated by id** at 17:34, an hour and four minutes after its launch; its image's wait ran past the hour on a test script's mistake (a file read without the permission to read it).
 
 **The pool surged on nested hosts.** A control plane with `server.pool` naming `m8id.xlarge` (floor 0, maximum 3, `idle_after` 5m) and exactly `billet init iam --pool`'s policy as its instance profile was given four 2 vCPU, 8 GiB jobs at once on a tier no host served. Its first report said no live host could place the shape (16:32:47), and it ordered three hosts, its maximum, at 16:32:54, :55 and :56, each placed within a second of its order and launched with nested virtualisation enabled. ⟨join, jobs, release, gone⟩

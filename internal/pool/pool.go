@@ -87,6 +87,11 @@ type Choice struct {
 	// has not measured, for which demand grows the pool one host at a time.
 	VCPU   int
 	Memory config.ByteSize
+	// WholeVCPU and WholeMemory are the type's own size, where billet knows it and its
+	// share is not measured (a .metal type): no host of it could place a shape larger,
+	// whatever its share turns out to be. Zero is a size billet does not know.
+	WholeVCPU   int
+	WholeMemory config.ByteSize
 }
 
 // Policy is one architecture's part of the pool.
@@ -251,13 +256,18 @@ func (p *Pool) Step(ctx context.Context) error {
 		}
 		choice, ok := p.firstChoice(a, orders, short)
 		if !ok && short != nil {
-			// NO CHOICE NOT PASSED OVER HOLDS THE WORK WAITING, and a host that cannot
-			// place it would join and be ordered again, up to the maximum: the floor is
-			// kept, and the work waits for a choice that holds it.
+			// NO CHOICE NOT PASSED OVER HOLDS ANY OF THE WORK WAITING, and a host that
+			// cannot place it would join and be ordered again, up to the maximum: the
+			// floor is kept, and the work waits for a choice that holds it.
 			p.log.Warn("no choice for this architecture holds the work waiting, or every one that does was "+
 				"refused recently; growing for it waits", "arch", arch)
-			short = nil
 			choice, ok = p.firstChoice(a, orders, nil)
+		}
+		// THE WORK THIS CHOICE'S HOSTS COULD PLACE, and no other: a tier wider than it
+		// (one the deployment's own hosts run, say) is no reason to order for the rest,
+		// nor one it could ever serve.
+		if short != nil {
+			short = short.only(choice)
 		}
 		if !ok {
 			p.log.Warn("every choice for this architecture was refused recently; ordering nothing until the "+
@@ -489,14 +499,51 @@ func count(orders []alloc.PoolOrder, arch config.Arch) counts {
 // hosts stand in the way of: each short tier's unstarted jobs at its shape, or uncounted
 // when a short tier's count is not in hand.
 type shortfall struct {
-	work      []waiting
-	uncounted bool
+	work []waiting
 }
 
-// waiting is one short tier's unstarted jobs and its shape.
+// waiting is one short tier's unstarted jobs and its shape, and whether its count is in
+// hand: an uncounted tier's shape still says which hosts could serve it.
 type waiting struct {
 	jobs, vcpu int
 	memory     config.ByteSize
+	counted    bool
+}
+
+// uncounted reports whether any short tier's count is not in hand, which says nothing of
+// how many hosts the whole needs.
+func (s *shortfall) uncounted() bool {
+	return slices.ContainsFunc(s.work, func(w waiting) bool { return !w.counted })
+}
+
+// fits reports whether a host of a choice could ever place a shape: within its offer
+// where that is measured, within the type's own size where only that is known, and yes
+// where billet knows neither, since it cannot tell.
+func fits(c Choice, w waiting) bool {
+	switch {
+	case c.VCPU > 0 && c.Memory > 0:
+		return w.vcpu <= c.VCPU && w.memory <= c.Memory
+	case c.WholeVCPU > 0 && c.WholeMemory > 0:
+		return w.vcpu <= c.WholeVCPU && w.memory <= c.WholeMemory
+	default:
+		return true
+	}
+}
+
+// only is the waiting work a host of a choice could place, each tier judged apart: a
+// counted tier with nothing left to buy for is none of it. Nil when there is none.
+func (s *shortfall) only(c Choice) *shortfall {
+	var work []waiting
+	for _, w := range s.work {
+		if fits(c, w) && (!w.counted || w.jobs > 0) {
+			work = append(work, w)
+		}
+	}
+	if len(work) == 0 {
+		return nil
+	}
+
+	return &shortfall{work: work}
 }
 
 // hosts is how many hosts of a choice the waiting work needs, each tier packed on hosts
@@ -504,7 +551,7 @@ type waiting struct {
 // hand, a size billet has not measured, or a shape a host cannot hold says nothing about
 // how many, and the pool then grows one host at a time.
 func (s *shortfall) hosts(c Choice) (int, bool) {
-	if s.uncounted || c.VCPU <= 0 || c.Memory <= 0 {
+	if s.uncounted() || c.VCPU <= 0 || c.Memory <= 0 {
 		return 0, false
 	}
 	n := 0
@@ -526,7 +573,7 @@ func (s *shortfall) hosts(c Choice) (int, bool) {
 // tier as placement would, and whether that can be told: a host of a size billet has
 // not measured says nothing of what it takes.
 func (s *shortfall) after(hosts []Choice) (*shortfall, bool) {
-	left := &shortfall{work: slices.Clone(s.work), uncounted: s.uncounted}
+	left := &shortfall{work: slices.Clone(s.work)}
 	for _, h := range hosts {
 		if h.VCPU <= 0 || h.Memory <= 0 {
 			return nil, false
@@ -545,22 +592,6 @@ func (s *shortfall) after(hosts []Choice) (*shortfall, bool) {
 	}
 
 	return left, true
-}
-
-// holds reports whether a host of a choice could place every shape waiting, or cannot
-// tell: a size billet has not measured, or an uncounted tier's shape, is no reason to
-// pass a choice over.
-func (s *shortfall) holds(c Choice) bool {
-	if c.VCPU <= 0 || c.Memory <= 0 {
-		return true
-	}
-	for _, w := range s.work {
-		if w.vcpu > c.VCPU || w.memory > c.Memory {
-			return false
-		}
-	}
-
-	return true
 }
 
 // ceiling bounds the waiting work to what the deployment's ceiling could ever buy, each
@@ -639,10 +670,11 @@ func (p *Pool) demand(ctx context.Context) (map[config.Arch]*shortfall, map[conf
 		}
 		if r.Listener.HostShortage && t.Arch != "" {
 			if u := r.Listener.Unstarted; u == nil {
-				shortOf(out, t.Arch).uncounted = true
+				s := shortOf(out, t.Arch)
+				s.work = append(s.work, waiting{vcpu: t.VCPU, memory: t.Memory})
 			} else if n := buyable(t, r, *u); n > 0 {
 				s := shortOf(out, t.Arch)
-				s.work = append(s.work, waiting{jobs: n, vcpu: t.VCPU, memory: t.Memory})
+				s.work = append(s.work, waiting{jobs: n, vcpu: t.VCPU, memory: t.Memory, counted: true})
 			}
 		}
 		answered, answerErr := time.Parse(time.RFC3339Nano, r.Listener.AnsweredAt)
@@ -651,8 +683,13 @@ func (p *Pool) demand(ctx context.Context) (map[config.Arch]*shortfall, map[conf
 			notQuiet(t)
 		}
 	}
-	for _, s := range out {
+	// WORK THE CEILING LEAVES NOTHING TO BUY FOR is no shortage: a host ordered for it
+	// would join and hold nothing.
+	for arch, s := range out {
 		s.ceiling(p.cfg.CeilingVCPU, p.cfg.CeilingMemory)
+		if s.only(Choice{}) == nil {
+			delete(out, arch)
+		}
 	}
 	if len(unknown) > 0 {
 		return out, nil, fmt.Errorf("%w: no fresh report for %v", ErrDemandUnknown, unknown)
@@ -750,7 +787,7 @@ func (p *Pool) order(ctx context.Context, arch config.Arch, choice Choice) (bool
 // firstChoice skips a choice whose source refused it inside the backoff.
 func (p *Pool) firstChoice(a Policy, orders []alloc.PoolOrder, short *shortfall) (Choice, bool) {
 	for _, c := range a.Choices {
-		if short != nil && !short.holds(c) {
+		if short != nil && short.only(c) == nil {
 			continue
 		}
 		refusedRecently := false

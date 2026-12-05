@@ -155,7 +155,7 @@ func TestAPoolMayHandItsHostsAnEBSSite(t *testing.T) {
 		"a store with no bucket": {"'--ebs-s3-bucket=billet-cache-example', ", "", "server.pool.init_args: "},
 		"a phoenixNAP fallback": {"          - {source: aws-metal, shape: z1d.metal}\n",
 			"          - {source: aws-metal, shape: z1d.metal}\n          - {source: phoenixnap, shape: s2.c2.small, location: PHX}\n",
-			"which only a host on AWS metal can attach"},
+			"which only a host on AWS (aws-metal) can attach"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
@@ -258,7 +258,6 @@ func TestAPoolBlockThatCannotWorkIsRefused(t *testing.T) {
 	}
 }
 
-// A HOST THAT COULD NEVER HOLD A TIER IT WOULD BE ORDERED FOR IS REFUSED (#1030): a
 // A NESTED TYPE A DATED PROBE PROVED IS ORDERED, sized by what it offers once its own
 // share is held back; a metal type is ordered unsized, since its share was never
 // measured. A tier wider than any choice still loads: it may run on the deployment's
@@ -289,6 +288,15 @@ func TestAProbedNestedShapeLoadsSizedAndAMetalOneUnsized(t *testing.T) {
 	metal := cfg.Server.Pool.Architectures[ArchX64].Order[0]
 	if _, ok := cfg.Server.Pool.ChoiceHost(metal); ok || metal.Shape != "z1d.metal" {
 		t.Fatalf("%s's choice is sized, though its own share was never measured", metal.Shape)
+	}
+	// A .metal TYPE BILLET HAS NOT MEASURED AT ALL still loads, its architecture taken as
+	// declared.
+	unlisted := strings.NewReplacer(
+		"- {type: z1d.metal, arch: x64}", "- {type: m6id.metal, arch: x64}",
+		"{source: aws-metal, shape: z1d.metal}", "{source: aws-metal, shape: m6id.metal}",
+	).Replace(poolConfig(poolBlock))
+	if _, err := loadServer(t, unlisted); err != nil {
+		t.Fatalf("a .metal type billet has not measured: %v", err)
 	}
 }
 
