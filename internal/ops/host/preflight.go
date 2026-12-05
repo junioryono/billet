@@ -1132,6 +1132,9 @@ func reportCachePoolFill(ctx context.Context, env cli.Env, cfg *config.CephConfi
 	case reading.CeilingUnread != nil:
 		fmt.Fprintf(env.Stdout, "ceiling  UNCHECKED: could not tell the fill at which %s reaches Ceph's nearfull "+
 			"(%v); the node evicts at its configured %.0f%% alone\n", cfg.CachePool, reading.CeilingUnread, target*100)
+	case reading.Ceiling == 0:
+		fmt.Fprintf(env.Stdout, "ceiling  WARNING: the fullest OSD %s maps to is past Ceph's nearfull already, so the "+
+			"node evicts at any fill\n", cfg.CachePool)
 	case threshold < target:
 		fmt.Fprintf(env.Stdout, "ceiling  WARNING: %s would reach Ceph's nearfull at %.0f%% full, below the "+
 			"configured %.0f%%, so the node evicts from %.0f%%\n", cfg.CachePool, reading.Ceiling*100, target*100,

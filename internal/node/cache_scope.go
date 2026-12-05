@@ -87,17 +87,24 @@ func (s *CacheService) cacheKeyFor(session *cacheSession, kind config.CacheKind,
 	return key
 }
 
-// CacheKeyRepository is the repository a store key cacheKeyFor scoped names, as
-// `owner/repository`, and false for any other key: a trusted-only tier's, a sticky
-// disk's or Docker store's under the plain namespace, or an Actions cache entry's,
-// whose scope is a digest (#1524).
-func CacheKeyRepository(key string) (string, bool) {
-	parts := strings.SplitN(key, "/", 6)
-	if len(parts) < 6 || !strings.HasSuffix(parts[0], scopedNamespaceSuffix) {
+// CacheKeyRepository is the repository a store key cacheKeyFor scoped under namespace
+// names, as `owner/repository`, and false for any other key: one a tier scoped by its
+// trust alone, and every key under the plain namespace, a trusted-only tier's sticky
+// disk, Docker store and Actions cache entries among them (#1524). The namespace is the
+// node's whole one (its deployment and site), since a site's name may hold a slash.
+func CacheKeyRepository(namespace, key string) (string, bool) {
+	rest, ok := strings.CutPrefix(key, namespace+scopedNamespaceSuffix+"/")
+	if !ok {
 		return "", false
 	}
 
-	owner, repository := parts[2], parts[3]
+	// TRUST, OWNER, REPOSITORY, ARCHITECTURE AND KIND, and what follows the kind.
+	parts := strings.SplitN(rest, "/", 5)
+	if len(parts) < 5 || parts[0] != provider.TrustTrusted.String() && parts[0] != provider.TrustUntrusted.String() {
+		return "", false
+	}
+
+	owner, repository := parts[1], parts[2]
 	if owner == "" || owner == "-" || repository == "" || repository == "-" {
 		return "", false
 	}

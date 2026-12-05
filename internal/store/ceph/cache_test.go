@@ -155,6 +155,11 @@ func (f *cacheFake) run(ctx context.Context, _ string, args []string) ([]byte, e
 
 	f.calls = append(f.calls, slices.Clone(args))
 
+	// THE CEPH COMMAND ANSWERS JSON ONLY WHEN IT IS ASKED FOR, and plain text otherwise.
+	if (slices.Contains(args, "df") || slices.Contains(args, "dump")) && !slices.Contains(args, "json") {
+		return []byte("--- RAW STORAGE ---\nCLASS  SIZE  AVAIL\n"), nil
+	}
+
 	if slices.Contains(args, "osd") && slices.Contains(args, "dump") {
 		if f.osdDump == "" {
 			return nil, cacheExitError{code: 13, message: "Error EACCES: access denied"}

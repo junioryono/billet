@@ -346,6 +346,9 @@ func TestTheCachePoolFillIsSaidAgainstWhereEvictionStarts(t *testing.T) {
 		{"a lower ceiling binds", fixedFill{fill: 0.6, ceiling: 0.55},
 			"ceiling  WARNING: billet-cache would reach Ceph's nearfull at 55% full, below the configured 75%, " +
 				"so the node evicts from 55%\npool     WARNING: billet-cache is 60% full, at or past the 55%"},
+		{"past nearfull already", fixedFill{fill: 0.3, ceiling: 0},
+			"ceiling  WARNING: the fullest OSD billet-cache maps to is past Ceph's nearfull already, so the node " +
+				"evicts at any fill\npool     WARNING: billet-cache is 30% full, at or past the 0%"},
 		{"a ceiling it cannot tell", fixedFill{fill: 0.5, ceilingErr: errors.New("two device classes")},
 			"ceiling  UNCHECKED: could not tell the fill at which billet-cache reaches Ceph's nearfull " +
 				"(two device classes); the node evicts at its configured 75% alone\n" +

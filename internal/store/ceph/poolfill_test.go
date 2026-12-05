@@ -1,6 +1,7 @@
 package ceph
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"math"
@@ -27,9 +28,11 @@ func readFixture(t *testing.T, name string) string {
 }
 
 // syntheticDF is a `ceph df` of one cache pool of size 1 using used bytes, with room
-// more it can take, in a cluster of total bytes and classes device classes; its fill
-// is what Ceph computes from them.
-func syntheticDF(total, used, room uint64, classes int) string {
+// more it can take, in a cluster of 1000 bytes and classes device classes; its fill is
+// what Ceph computes from them.
+func syntheticDF(used, room uint64, classes int) string {
+	const total = 1000
+
 	byClass := make([]string, 0, classes)
 	for i := range classes {
 		byClass = append(byClass, fmt.Sprintf(`"class%d":{"total_bytes":%d}`, i, total))
@@ -40,8 +43,11 @@ func syntheticDF(total, used, room uint64, classes int) string {
 		total, strings.Join(byClass, ","), used, used, room, float64(used)/float64(used+room))
 }
 
-// syntheticDump is a `ceph osd dump` of Ceph's default ratios and a cache pool of size 1.
-const syntheticDump = `{"full_ratio":0.95,"nearfull_ratio":0.85,"pools":[{"pool_name":"billet-cache","size":1}]}`
+// syntheticDump is a `ceph osd dump` of Ceph's default ratios, a replicated cache pool of
+// size 1, and two OSDs in at their own weight.
+const syntheticDump = `{"full_ratio":0.95,"nearfull_ratio":0.85,` +
+	`"pools":[{"pool_name":"billet-cache","type":1,"size":1}],` +
+	`"osds":[{"osd":0,"up":1,"in":1,"weight":1},{"osd":1,"up":1,"in":1,"weight":1}]}`
 
 // THE CEILING IS THE FILL AT WHICH THE FULLEST OSD WOULD REACH NEARFULL, from `ceph df`
 // and `ceph osd dump` alone, which the node's own identity may read where `ceph osd df`
@@ -82,14 +88,25 @@ func TestACeilingItCannotTellIsSaidAndTheTargetStands(t *testing.T) {
 	for name, tc := range map[string]struct {
 		df, dump, want string
 	}{
-		"the dump refused": {syntheticDF(1000, 300, 300, 1), "", "could not read the cluster's ratios"},
-		"two device classes": {syntheticDF(1000, 300, 300, 2), syntheticDump,
-			"the cluster has 2 device classes"},
-		"a fill the bytes do not give": {strings.Replace(syntheticDF(1000, 300, 300, 1), `"percent_used":0.5`,
+		"the dump refused": {syntheticDF(300, 300, 1), "", "could not read the cluster's ratios"},
+		"two device classes": {syntheticDF(300, 300, 2), syntheticDump,
+			"`ceph df` names 2 device classes"},
+		"no device class": {syntheticDF(300, 300, 0), syntheticDump, "`ceph df` names 0 device classes"},
+		// REWEIGHTED BY UTILIZATION, as `ceph osd reweight-by-utilization` does to the
+		// fullest, whose share of the data is then not its share of the bytes.
+		"a reweighted OSD": {syntheticDF(300, 300, 1),
+			strings.Replace(syntheticDump, `"osd":1,"up":1,"in":1,"weight":1`, `"osd":1,"up":1,"in":1,"weight":0.7`, 1),
+			"osd.1 is reweighted from 1"},
+		"an erasure-coded pool": {syntheticDF(300, 300, 1), strings.Replace(syntheticDump, `"type":1`, `"type":3`, 1),
+			"does not say pool billet-cache is replicated"},
+		"no OSDs": {syntheticDF(300, 300, 1),
+			`{"full_ratio":0.95,"nearfull_ratio":0.85,"pools":[{"pool_name":"billet-cache","type":1,"size":1}]}`,
+			"lists no OSDs"},
+		"a fill the bytes do not give": {strings.Replace(syntheticDF(300, 300, 1), `"percent_used":0.5`,
 			`"percent_used":0.45`, 1), syntheticDump, "do not give pool billet-cache the fill it reports"},
-		"no size": {syntheticDF(1000, 300, 300, 1), `{"full_ratio":0.95,"nearfull_ratio":0.85,"pools":[]}`,
+		"no size": {syntheticDF(300, 300, 1), strings.Replace(syntheticDump, `"size":1`, `"size":0`, 1),
 			"gives pool billet-cache no size"},
-		"no nearfull below full": {syntheticDF(1000, 300, 300, 1),
+		"no nearfull below full": {syntheticDF(300, 300, 1),
 			strings.Replace(syntheticDump, `"nearfull_ratio":0.85`, `"nearfull_ratio":0.97`, 1),
 			"no nearfull ratio below a full ratio"},
 		"no bytes": {`{"stats":{"total_bytes":1000},"pools":[{"name":"billet-cache","stats":{"percent_used":0.5}}]}`,
@@ -128,15 +145,19 @@ func TestPressureEvictsPastTheTargetOrALowerCeiling(t *testing.T) {
 		pressed, bound bool
 	}{
 		// FILL 0.5, CEILING 500/600.
-		"the default, with room":  {df: syntheticDF(1000, 300, 300, 1), threshold: 0.75},
-		"a configured 40 percent": {percent: 40, df: syntheticDF(1000, 300, 300, 1), threshold: 0.4, pressed: true},
+		"the default, with room":  {df: syntheticDF(300, 300, 1), threshold: 0.75},
+		"a configured 40 percent": {percent: 40, df: syntheticDF(300, 300, 1), threshold: 0.4, pressed: true},
 		// FILL 0.65, CEILING 100/200.
-		"a ceiling below the target": {df: syntheticDF(1000, 130, 70, 1), threshold: 0.5, pressed: true, bound: true},
+		"a ceiling below the target": {df: syntheticDF(130, 70, 1), threshold: 0.5, pressed: true, bound: true},
 		// TWO COPIES: 300 raw bytes used and 150 available a copy, so 300 of raw room, fill
 		// 0.5; ceiling 500/600 again, and a configured 90 bound by it.
-		"a pool of two copies": {percent: 90, size: 2, df: `{"stats":{"total_bytes":1000},"pools":[{"name":` +
+		"a pool of two copies": {percent: 90, size: 2, df: `{"stats":{"total_bytes":1000},` +
+			`"stats_by_class":{"ssd":{"total_bytes":1000}},"pools":[{"name":` +
 			`"billet-cache","stats":{"stored":150,"bytes_used":300,"max_avail":150,"percent_used":0.5}}]}`,
 			threshold: 500.0 / 600, bound: true},
+		// THE FULLEST OSD PAST NEARFULL ALREADY: 60 used and 15 of room leave less than the
+		// 100 nearfull keeps, so the ceiling is zero and every fill is pressed.
+		"past nearfull already": {df: syntheticDF(60, 15, 1), threshold: 0, pressed: true, bound: true},
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
@@ -149,6 +170,14 @@ func TestPressureEvictsPastTheTargetOrALowerCeiling(t *testing.T) {
 			c := evictingClient(t, f, f.run)
 			WithPoolFillPercent(tc.percent)(c)
 
+			// ONE GENERATION NOTHING HOLDS, UNUSED FOR DAYS: taken when the pool is pressed,
+			// and only then.
+			now := time.Now().UTC()
+			old := expiredGeneration(now.Add(-96*time.Hour), 'a')
+			f.addVolume(old)
+			setIndexRecord(t, f, c, pointerKey("acme/api/go"), cachePointer{Key: "acme/api/go", Generation: "gen-a",
+				Handle: old, UsedAt: now.Add(-72 * time.Hour), RetentionHours: 7 * 24})
+
 			report, err := c.EvictUnderPressure(t.Context())
 			if err != nil {
 				t.Fatalf("EvictUnderPressure: %v", err)
@@ -158,6 +187,21 @@ func TestPressureEvictsPastTheTargetOrALowerCeiling(t *testing.T) {
 				(report.Threshold < report.Target) != tc.bound || report.CeilingUnread != nil {
 				t.Errorf("report %+v, want the threshold %v, pressed %t, bound by the ceiling %t", report,
 					tc.threshold, tc.pressed, tc.bound)
+			}
+
+			if taken := !f.images[old]; taken != tc.pressed || (report.Evicted == 1) != tc.pressed {
+				t.Errorf("the old generation taken %t, %d evicted; want it taken only when pressed (%t)", taken,
+					report.Evicted, tc.pressed)
+			}
+
+			// AND WHAT `billet check` AND --json READ ARE THE SAME.
+			reading, err := c.PoolFill(t.Context())
+			if err != nil {
+				t.Fatalf("PoolFill: %v", err)
+			}
+			if c.Threshold(reading) != report.Threshold || c.FillTarget() != report.Target {
+				t.Errorf("Threshold %v and FillTarget %v, want the sweep's %v and %v", c.Threshold(reading),
+					c.FillTarget(), report.Threshold, report.Target)
 			}
 		})
 	}
@@ -336,5 +380,172 @@ func TestThePressurePlanSaysWhatIsHeldOrFresh(t *testing.T) {
 			got.Fresh != want[i].Fresh {
 			t.Errorf("plan[%d] = %+v, want %+v", i, got, want[i])
 		}
+	}
+}
+
+// A GOAL OF BYTES IS NEVER MET BY A READING THAT DID NOT GIVE THEM: it stops before it
+// takes anything, and says why.
+func TestAGoalOfBytesNeedsTheBytesStored(t *testing.T) {
+	t.Parallel()
+
+	f, c, _ := evictToFake(t, 3)
+	f.dfAnswer = func() string { return `{"pools":[{"name":"billet-cache","stats":{"percent_used":0.15}}]}` }
+
+	report, err := c.EvictTo(t.Context(), EvictGoal{Stored: 1 << 40})
+	if err == nil || !strings.Contains(err.Error(), "gave the cache pool no bytes stored") || report.Met ||
+		report.Evicted != 0 || f.ranWith("rm") {
+		t.Errorf("EvictTo = %+v, %v; want it refused, unmet, having taken nothing", report, err)
+	}
+
+	if (EvictGoal{Stored: 1 << 40}).Met(PoolReading{Fill: 0.1}) {
+		t.Error("a goal of bytes was met by a reading that gave none")
+	}
+}
+
+// EVERY STEP IS PURGED BEFORE THE POOL IS READ AGAIN, so the reading counts the trashed
+// writers the step's generations leave, even a step that stopped at its limit with no
+// round after it to purge: without it the step would be judged by the reading before it.
+func TestEveryEvictionStepIsPurgedBeforeThePoolIsRead(t *testing.T) {
+	t.Parallel()
+
+	f, c, handles := evictToFake(t, 12)
+
+	// THE TRASH HOLDS A STEP'S BYTES UNTIL A PURGE LISTS IT: until then `ceph df` says what
+	// it said before the step.
+	stale, removedSince := "", false
+	answer := f.dfAnswer
+	f.dfAnswer = func() string {
+		if !removedSince {
+			stale = answer()
+		}
+
+		return stale
+	}
+	run := c.run
+	c.run = func(ctx context.Context, bin string, args []string) ([]byte, error) {
+		switch {
+		case slices.Contains(args, "rm") && !slices.Contains(args, "lock"):
+			removedSince = true
+		case slices.Contains(args, "trash") && slices.Contains(args, "list"):
+			removedSince = false
+		}
+
+		return run(ctx, bin, args)
+	}
+
+	report, err := c.EvictTo(t.Context(), EvictGoal{Fill: 0.3})
+	if err != nil {
+		t.Fatalf("EvictTo: %v", err)
+	}
+
+	if !report.Met || report.Evicted != evictToStepLimit || report.After.Fill != 0.2 ||
+		!f.images[handles[evictToStepLimit]] {
+		t.Errorf("report %+v; want one step of %d judged by the reading its purge left", report, evictToStepLimit)
+	}
+}
+
+// A STEP'S REMOVALS ARE READ ONLY AFTER THE SETTLE: a reading taken at once would not count
+// them, so a step that ran on it would take another step's worth past the goal.
+func TestAnEvictionWaitsForThePoolsReadingToCountAStep(t *testing.T) {
+	t.Parallel()
+
+	f, c, handles := evictToFake(t, 12)
+	c.evictSettle = 50 * time.Millisecond
+
+	// THE MANAGER'S STATISTICS LAG: until the settle has passed since the last removal,
+	// `ceph df` still says what it said before it.
+	var lastRemoval time.Time
+	stale := ""
+	answer := f.dfAnswer
+	f.dfAnswer = func() string {
+		if !lastRemoval.IsZero() && time.Since(lastRemoval) < 40*time.Millisecond {
+			return stale
+		}
+
+		stale = answer()
+
+		return stale
+	}
+	run := c.run
+	c.run = func(ctx context.Context, bin string, args []string) ([]byte, error) {
+		if slices.Contains(args, "rm") && !slices.Contains(args, "lock") {
+			lastRemoval = time.Now()
+		}
+
+		return run(ctx, bin, args)
+	}
+
+	report, err := c.EvictTo(t.Context(), EvictGoal{Fill: 0.3})
+	if err != nil {
+		t.Fatalf("EvictTo: %v", err)
+	}
+
+	if !report.Met || report.Evicted != evictToStepLimit || f.images[handles[evictToStepLimit-1]] ||
+		!f.images[handles[evictToStepLimit]] {
+		t.Errorf("report %+v, want one step of %d judged by the reading after it", report, evictToStepLimit)
+	}
+}
+
+// A READING THAT FAILS AFTER A STEP ENDS IT UNMET, said, never as a goal met by nothing.
+func TestAnEvictionWhosePoolCannotBeReadAgainStopsUnmet(t *testing.T) {
+	t.Parallel()
+
+	f, c, _ := evictToFake(t, 12)
+	answer, reads := f.dfAnswer, 0
+	f.dfAnswer = func() string {
+		reads++
+		if reads > 1 {
+			return "not json"
+		}
+
+		return answer()
+	}
+
+	report, err := c.EvictTo(t.Context(), EvictGoal{Fill: 0.3})
+	if err == nil || report.Met || report.Stopped != "the pool could not be read again" ||
+		report.Evicted != evictToStepLimit {
+		t.Errorf("EvictTo = %+v, %v; want one step, then a stop unmet that says the pool could not be read", report, err)
+	}
+}
+
+// A STEP'S REMOVAL THAT FAILS IS SAID, even when nothing else stops it.
+func TestAnEvictionSaysWhatItCouldNotRemove(t *testing.T) {
+	t.Parallel()
+
+	f, c, _ := evictToFake(t, 3)
+	f.failRemove = true
+
+	report, err := c.EvictTo(t.Context(), EvictGoal{Fill: 0})
+	if err == nil || !strings.Contains(err.Error(), "injected remove failure") || report.Met || report.Evicted != 0 ||
+		!strings.Contains(report.Stopped, "nothing more could be taken") {
+		t.Errorf("EvictTo = %+v, %v; want the removal's failure said and nothing taken", report, err)
+	}
+}
+
+// THE PLAN DATES A GENERATION BY ITS RECORD'S USE TOO, which a restore by name refreshes
+// alone, and an expired active record holds nothing.
+func TestThePressurePlanReadsEveryUseAndOnlyLiveHolds(t *testing.T) {
+	t.Parallel()
+
+	f, c, handles := evictToFake(t, 2)
+	now := time.Now().UTC()
+
+	setIndexRecord(t, f, c, generationKey("acme/api/k01", "gen-"+handles[1]), cachePointer{Key: "acme/api/k01",
+		Generation: "gen-" + handles[1], Handle: handles[1], UsedAt: now.Add(-time.Minute)})
+
+	expired, err := json.Marshal(cacheActive{Key: "acme/api/k00", Handle: handles[0], Generation: "gen-" + handles[0],
+		Expires: now.Add(-time.Minute)})
+	if err != nil {
+		t.Fatalf("encode active record: %v", err)
+	}
+	f.metadata[c.cacheIndex()][activeKey("lease-1")] = string(expired)
+
+	plan, err := c.PressurePlan(t.Context())
+	if err != nil {
+		t.Fatalf("PressurePlan: %v", err)
+	}
+
+	if len(plan) != 2 || plan[0].Handle != handles[0] || plan[0].Held || plan[1].Handle != handles[1] || !plan[1].Fresh {
+		t.Errorf("plan %+v, want the expired hold ignored and the restored generation fresh, last", plan)
 	}
 }

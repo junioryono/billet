@@ -4,11 +4,13 @@ import (
 	"cmp"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"slices"
 	"time"
 
+	"github.com/junioryono/billet/internal/app"
 	"github.com/junioryono/billet/internal/config"
 	"github.com/junioryono/billet/internal/node"
 	"github.com/junioryono/billet/internal/store/ceph"
@@ -33,6 +35,20 @@ var openPoolStatus = func(cfg *config.Config) (poolStatusReader, error) {
 	return client, nil
 }
 
+// nodeCacheNamespace is the namespace this node keys its caches under: its deployment's
+// and its site's, read from its identity as the node would claim it.
+var nodeCacheNamespace = func(cfg *config.Config) (string, error) {
+	deployment, ok, err := app.PeekNodeDeploymentID(cfg)
+	switch {
+	case err != nil:
+		return "", err
+	case !ok:
+		return "", errors.New("this node has no deployment identity yet, which its caches' keys begin with")
+	}
+
+	return app.CacheNamespace(deployment, cfg.Node.Site), nil
+}
+
 // poolStatus is the cache pool as `billet cache status --json` describes it (#1524).
 type poolStatus struct {
 	Pool string `json:"pool"`
@@ -41,11 +57,14 @@ type poolStatus struct {
 	FillUnread string          `json:"fill_unread,omitempty"`
 	// Generations is the distinct generations a record names; Unrecorded the candidates
 	// none does; Unreadable the records that could not be read.
-	Generations  int                `json:"generations"`
-	Unrecorded   int                `json:"unrecorded"`
-	Unreadable   int                `json:"unreadable"`
-	Repositories []repositoryStatus `json:"repositories"`
-	Keys         []keyStatus        `json:"keys"`
+	Generations int `json:"generations"`
+	Unrecorded  int `json:"unrecorded"`
+	Unreadable  int `json:"unreadable"`
+	// Repositories sums the keys by repository, empty and no key's repository named
+	// when RepositoriesUnread says why the node's namespace could not be read.
+	Repositories       []repositoryStatus `json:"repositories"`
+	RepositoriesUnread string             `json:"repositories_unread,omitempty"`
+	Keys               []keyStatus        `json:"keys"`
 }
 
 type poolFillStatus struct {
@@ -114,6 +133,11 @@ func reportPoolJSON(ctx context.Context, w io.Writer, cfg *config.Config) error 
 		status.Fill = fill
 	}
 
+	namespace, err := nodeCacheNamespace(cfg)
+	if err != nil {
+		status.RepositoriesUnread = err.Error()
+	}
+
 	byRepository := map[string]*repositoryStatus{}
 	for _, k := range report.Keys {
 		key := keyStatus{Key: k.Key, Generations: k.Generations, Superseded: k.Superseded, Fresh: k.Fresh,
@@ -123,10 +147,18 @@ func reportPoolJSON(ctx context.Context, w io.Writer, cfg *config.Config) error 
 			key.LastUsed = &used
 		}
 
-		name, scoped := node.CacheKeyRepository(k.Key)
+		// A KEY'S REPOSITORY ONLY FROM THE NODE'S NAMESPACE, and no sum without one.
+		if status.RepositoriesUnread != "" {
+			status.Keys = append(status.Keys, key)
+
+			continue
+		}
+
+		name, scoped := node.CacheKeyRepository(namespace, k.Key)
 		if scoped {
 			key.Repository = &name
 		}
+		status.Keys = append(status.Keys, key)
 
 		sum := byRepository[name]
 		if sum == nil {
@@ -140,8 +172,6 @@ func reportPoolJSON(ctx context.Context, w io.Writer, cfg *config.Config) error 
 		if key.LastUsed != nil && (sum.LastUsed == nil || key.LastUsed.After(*sum.LastUsed)) {
 			sum.LastUsed = key.LastUsed
 		}
-
-		status.Keys = append(status.Keys, key)
 	}
 
 	for _, sum := range byRepository {

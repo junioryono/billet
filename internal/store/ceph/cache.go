@@ -2206,15 +2206,18 @@ type PressureReport struct {
 	Ceiling       float64
 	CeilingUnread error
 	// Threshold is the fill past which the sweep evicts: the target, or a lower
-	// ceiling that was read.
+	// ceiling that was read, zero when the fullest OSD is past nearfull already.
 	Threshold float64
+	// Read says the fill was read; nothing unread is pressed.
+	Read bool
 	// Evicted is how many generations the sweep removed ahead of their retention.
 	Evicted int
 }
 
-// Pressed says the pool was past its threshold, so the sweep evicted what it could.
-// A report without a threshold, which no reading produced, is never pressed.
-func (r PressureReport) Pressed() bool { return r.Threshold > 0 && r.Fill >= r.Threshold }
+// Pressed says the pool was past its threshold, so the sweep evicted what it could. A
+// report no reading produced is never pressed; one whose threshold is zero, the fullest
+// OSD past nearfull, always is.
+func (r PressureReport) Pressed() bool { return r.Read && r.Fill >= r.Threshold }
 
 // EvictUnderPressure removes, while the cache pool is past its threshold, the
 // generations nothing holds that have gone unused longest, ahead of their
@@ -2230,6 +2233,7 @@ func (c *Client) EvictUnderPressure(ctx context.Context) (PressureReport, error)
 		return report, err
 	}
 
+	report.Read = true
 	report.Fill, report.Ceiling, report.CeilingUnread = reading.Fill, reading.Ceiling, reading.CeilingUnread
 	report.Threshold = c.threshold(reading)
 	if !report.Pressed() {

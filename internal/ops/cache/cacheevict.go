@@ -148,10 +148,11 @@ func planEviction(ctx context.Context, w io.Writer, client poolEvictor, goal cep
 		fmt.Fprintf(w, "  (and %d more)\n", taken-planShown)
 	}
 
-	fmt.Fprintf(w, "would take these %d generation(s) least recently used first, in steps, reading the pool after "+
-		"each, until the goal is met; keeps %d a job holds and %d used within the hour. How many it takes depends "+
-		"on what each frees, which only the pool's reading says: a generation frees what it does not share with "+
-		"the one it was cloned from\n", taken, held, fresh)
+	fmt.Fprintf(w, "would take an estimated %d generation(s), least recently used first, in steps, reading the "+
+		"pool after each, until the goal is met; keeps %d a job holds and %d used within the hour. An estimate from "+
+		"the index alone: eviction asks each image's own use and this host's mappings again, and how many it takes "+
+		"depends on what each frees, which only the pool's reading says, since a generation frees what it does not "+
+		"share with the one it was cloned from\n", taken, held, fresh)
 
 	return nil
 }
