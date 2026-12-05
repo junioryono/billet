@@ -127,8 +127,21 @@ const ClockTolerance = time.Second
 // workspace's repository token, and git's helper reading it there (ReceivesToken); 7, its
 // start asking its coding agent a scheduled run's prompt (TakesAgentTask); 8, its barrier
 // carrying an application's warm stack across a fork (CarriesWarmStack); 9, its start
-// linking the directories its owner's home persists (PersistsHomeDirs).
-const BarrierRevision = 9
+// linking the directories its owner's home persists (PersistsHomeDirs); 10, its start
+// recording Claude Code's trust of its checkout and giving git its owner's identity
+// (RunsUnattended).
+const BarrierRevision = 10
+
+// UnattendedRevision is the first revision whose start records Claude Code's trust of its
+// checkout (#1520) and gives git its owner's GitHub identity (#1521), so a scheduled run's
+// agent neither stops at the folder-trust dialog with nobody there nor fails its first
+// commit. A golden captured before gives git no identity, and may not trust its checkout,
+// so a scheduled run is refused on it before its fork is released.
+const UnattendedRevision = 10
+
+// RunsUnattended reports whether a fork whose barrier ran revision may start a scheduled
+// run's agent with nobody at its terminal.
+func RunsUnattended(revision int) bool { return revision >= UnattendedRevision }
 
 // PersistRevision is the first revision whose start links each directory its owner's home
 // persists from the workspace account's ~ into the home (`billet guest home persist`,

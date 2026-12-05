@@ -169,3 +169,24 @@ func TestAGuestLinksItsHomesPersistedDirectoriesFromTheRevisionThatDoes(t *testi
 		}
 	}
 }
+
+// A SCHEDULED RUN MAY START WITH NOBODY THERE FROM REVISION 10 (#1520, #1521): a golden
+// captured by a billet before then neither trusts its checkout nor gives git its owner's
+// identity, so its run would stop at a dialog or fail to commit; this billet's guest does
+// both.
+func TestAGuestRunsUnattendedFromTheRevisionThatTrustsAndIdentifies(t *testing.T) {
+	t.Parallel()
+
+	if BarrierRevision < UnattendedRevision {
+		t.Fatalf("this billet's barrier is revision %d, below the unattended run's %d, which its start makes",
+			BarrierRevision, UnattendedRevision)
+	}
+
+	// THE NUMBERS THEMSELVES, which goldens already captured carry in their proofs.
+	for revision, runs := range map[int]bool{MinBarrierRevision: false, TaskRevision: false, PersistRevision: false,
+		10: true, 11: true} {
+		if RunsUnattended(revision) != runs {
+			t.Errorf("a guest of revision %d runs unattended: %t, want %t", revision, RunsUnattended(revision), runs)
+		}
+	}
+}
