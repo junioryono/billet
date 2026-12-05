@@ -274,15 +274,16 @@ func (r *Requests) notBefore(ctx context.Context, goldens []string, pinned strin
 	return out, nil
 }
 
-// launchWire is the oldest wire a session's launch goes to: a context's only to a process
-// that carries contexts (VersionBrowserContexts), its first one included, which restores no
-// profile and whose release still saves one; any other's to whatever the launch's body asks.
+// launchWire is the oldest wire a session's launch goes to: every one only to a process that
+// refuses it what a workspace is refused (VersionBrowserPublic, #1469), and a context's only
+// to one that carries contexts (VersionBrowserContexts), its first one included, which
+// restores no profile and whose release still saves one.
 func launchWire(s browser.Session) int {
 	if s.ContextID != "" {
-		return nodeapi.VersionBrowserContexts
+		return max(nodeapi.VersionBrowserPublic, nodeapi.VersionBrowserContexts)
 	}
 
-	return 0
+	return nodeapi.VersionBrowserPublic
 }
 
 // profileOf is the profile a session's start restores, pushed to its node first: none for

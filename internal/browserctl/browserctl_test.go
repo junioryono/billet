@@ -201,7 +201,8 @@ func newHarnessWith(t *testing.T, opts ...alloc.Option) *harness {
 
 	cfg := &config.BrowsersConfig{GoldenImages: []string{image}}
 
-	c, err := New(a, h.wire, cfg, nil, WithClock(h.clock), WithAbsence(time.Minute, 2*time.Minute))
+	c, err := New(a, h.wire, cfg, nil, WithClock(h.clock), WithAbsence(time.Minute, 2*time.Minute),
+		WithDeny(harnessDeny))
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}
@@ -302,6 +303,9 @@ func (h *harness) pass(t *testing.T) {
 	}
 }
 
+// harnessDeny is the operator's deny list the harness's controller is given.
+var harnessDeny = []string{"198.51.100.0/24", "203.0.113.0/24"}
+
 // A SESSION IS STARTED, RECORDED WITH WHAT ITS ENGINE VERIFIED, RELEASED ON ITS
 // APPLICATION'S ASKING, AND ENDED ONLY ON ITS COMPUTE'S PROOF.
 func TestASessionRunsAndEndsOnItsComputesProof(t *testing.T) {
@@ -322,14 +326,26 @@ func TestASessionRunsAndEndsOnItsComputesProof(t *testing.T) {
 		t.Fatalf("after its start the session reads %+v", got)
 	}
 
-	// THE START CARRIED THE SESSION AND ITS IDENTITY, LEARNING, AND OPEN EGRESS.
-	h.wire.mu.Lock()
-	body := h.wire.bodies[len(h.wire.bodies)-1]
-	h.wire.mu.Unlock()
+	// THE START CARRIED THE SESSION AND ITS IDENTITY, LEARNING, AND A FULL WORKSPACE'S EGRESS
+	// WITH THE OPERATOR'S DENY LIST (#1469), only to a process that applies them.
+	body, fence, ok := h.wire.lastOf(nodeapi.CommandBrowserLaunch)
+	if !ok {
+		t.Fatal("no start was sent")
+	}
 
-	if body.Browser == nil || body.Browser.Session != s.ID || !body.Browser.Learn || !body.Browser.Open ||
-		body.Browser.Identity != got.Asked || body.Network != nil {
+	if body.Browser == nil || body.Browser.Session != s.ID || !body.Browser.Learn || body.Browser.Open ||
+		body.Browser.Identity != got.Asked {
 		t.Errorf("the start carried %+v", body.Browser)
+	}
+
+	if body.Network == nil || !body.Network.Public || len(body.Network.Allow) != 0 ||
+		len(body.Network.PreviewPorts) != 0 || !slices.Equal(body.Network.Deny, harnessDeny) {
+		t.Errorf("the start's network is %+v, want every public destination refusing %v", body.Network, harnessDeny)
+	}
+
+	if fence.MinWire != nodeapi.VersionBrowserPublic {
+		t.Errorf("the start went to a process at wire %d or newer, want %d", fence.MinWire,
+			nodeapi.VersionBrowserPublic)
 	}
 
 	if err := h.c.Release(t.Context(), s.ID, browser.ReleaseExplicit, "application "+h.app.ID); err != nil {

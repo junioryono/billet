@@ -771,6 +771,33 @@ func (r *Runner) fingerprint(ctx context.Context, cmd nodeapi.WorkspaceCommand, 
 	return nil
 }
 
+// withDeny is policy refusing the operator's deny list (#1320) as the wire carries it, for
+// what names (a workspace, a browser session): one that does not read is an error, never a
+// list dropped. None is policy as it is.
+func withDeny(policy *egress.Policy, raw []string, what string) (*egress.Policy, error) {
+	if len(raw) == 0 {
+		return policy, nil
+	}
+
+	deny := make([]netip.Prefix, 0, len(raw))
+
+	for _, r := range raw {
+		p, err := netip.ParsePrefix(r)
+		if err != nil {
+			return nil, fmt.Errorf("the %s's deny list's %q is not a network", what, r)
+		}
+
+		deny = append(deny, p)
+	}
+
+	out, err := policy.WithDeny(deny)
+	if err != nil {
+		return nil, fmt.Errorf("the %s's deny list: %w", what, err)
+	}
+
+	return out, nil
+}
+
 // workspaceSpec is the spec a workspace's VMM is started from, with home its owner's
 // home attached for it, or nil for none.
 //
@@ -801,21 +828,8 @@ func workspaceSpec(name string, cmd nodeapi.WorkspaceCommand, deliveries provide
 	}
 
 	// THE OPERATOR'S DENY LIST, at every level: one that does not read starts nothing.
-	if len(cmd.Network.Deny) > 0 {
-		deny := make([]netip.Prefix, 0, len(cmd.Network.Deny))
-
-		for _, raw := range cmd.Network.Deny {
-			p, err := netip.ParsePrefix(raw)
-			if err != nil {
-				return provider.Spec{}, fmt.Errorf("the workspace's deny list's %q is not a network", raw)
-			}
-
-			deny = append(deny, p)
-		}
-
-		if policy, err = policy.WithDeny(deny); err != nil {
-			return provider.Spec{}, fmt.Errorf("the workspace's deny list: %w", err)
-		}
+	if policy, err = withDeny(policy, cmd.Network.Deny, "workspace"); err != nil {
+		return provider.Spec{}, err
 	}
 
 	if home.Guest.Kind != "" {

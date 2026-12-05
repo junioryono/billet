@@ -69,6 +69,7 @@ type options struct {
 	findEvery, grace time.Duration
 	kick             chan struct{}
 	profiles         Profiles
+	deny             []string
 }
 
 // WithClock replaces the clock.
@@ -87,6 +88,10 @@ func WithAbsence(every, grace time.Duration) Option {
 // Controller one control plane builds, so a start recorded through the edge's wakes
 // the loop.
 func WithKick(kick chan struct{}) Option { return func(o *options) { o.kick = kick } }
+
+// WithDeny is the operator's deny list (server.workspaces.network.egress.deny), which every
+// session's start carries and its node refuses it, as it does every workspace (#1469).
+func WithDeny(deny []string) Option { return func(o *options) { o.deny = slices.Clone(deny) } }
 
 func resolve(opts []Option) options {
 	o := options{now: time.Now, every: 2 * time.Second, findEvery: 30 * time.Second, grace: 2 * time.Minute}
@@ -368,6 +373,8 @@ type Controller struct {
 	wire  workspacectl.Wire
 	log   *slog.Logger
 	every time.Duration
+	// deny is the operator's deny list every session's start carries (#1469).
+	deny []string
 
 	// mu guards busy and failures. busy is the hosts whose worker is still carrying
 	// what a pass gave it, which a later pass leaves to it rather than waiting on it;
@@ -407,7 +414,7 @@ func New(a *alloc.Allocator, wire workspacectl.Wire, cfg *config.BrowsersConfig,
 
 	return &Controller{
 		Requests: &Requests{alloc: a, cfg: cfg, now: o.now, kick: o.kick, profiles: o.profiles},
-		computes: computes, wire: wire, log: log, every: o.every, busy: map[string]bool{},
+		computes: computes, wire: wire, log: log, every: o.every, deny: o.deny, busy: map[string]bool{},
 		busySessions: map[string]bool{},
 	}, nil
 }
@@ -771,8 +778,10 @@ func (c *Controller) launchBody(s browser.Session, g workspace.Golden, profile *
 ) nodeapi.WorkspaceCommand {
 	return nodeapi.WorkspaceCommand{
 		Image: g.Image, VCPU: g.VCPU, Memory: g.Memory, Snapshot: g.Snapshot, Golden: workspacectl.GoldenEvidence(g),
-		Browser: &nodeapi.BrowserStart{Session: s.ID, Identity: s.Asked, Learn: s.Learn, Open: true,
-			Profile: profile},
+		Browser: &nodeapi.BrowserStart{Session: s.ID, Identity: s.Asked, Learn: s.Learn, Profile: profile},
+		// A FULL WORKSPACE'S EGRESS AND THE OPERATOR'S DENY LIST (#1469), which only a process at
+		// VersionBrowserPublic applies, so none is sent below it (launchWire).
+		Network: &nodeapi.WorkspaceNetwork{Public: true, Deny: slices.Clone(c.deny)},
 	}
 }
 

@@ -17,11 +17,11 @@ import (
 const theSession = "fedcba9876543210fedcba9876543210"
 
 // aBrowserSpec is a browser session's launch that should succeed: a restore in a namespace
-// of its own with no volume and no port, its egress watched.
+// of its own with no volume and no port, its egress a full workspace's (#1469).
 func aBrowserSpec() provider.Spec {
 	spec := aRestoreSpec()
 	spec.Workload, spec.JITConfig = provider.WorkloadBrowser, ""
-	spec.Egress = egress.Observe()
+	spec.Egress = egress.Public()
 	spec.Workspace = &provider.WorkspaceSpec{WorkspaceID: theSession}
 	spec.Browser = &provider.BrowserSpec{SessionID: theSession}
 
@@ -300,19 +300,29 @@ func TestABrowserForkNeverProvedIsRestoredAfresh(t *testing.T) {
 
 // A BROWSER SESSION THAT IS NOT ONE IS REFUSED BEFORE ANYTHING IS MADE: a volume, a preview
 // port, a registration, no namespace, no session, a session and a namespace of two ids, or
-// no egress at all.
+// egress that is not a full workspace's: none, a list, open, or one reaching a storage network.
 func TestABrowserSessionThatIsNotOneIsRefusedBeforeAnythingIsMade(t *testing.T) {
 	t.Parallel()
 
 	for name, change := range map[string]func(*provider.Spec){
-		"a volume":           func(s *provider.Spec) { s.Workspace.Volume = "workspace-" + theSession },
-		"a preview port":     func(s *provider.Spec) { s.Workspace.PreviewPorts = []uint16{3000} },
-		"a registration":     func(s *provider.Spec) { s.JITConfig = "jit" },
-		"no namespace":       func(s *provider.Spec) { s.Workspace = nil },
-		"no session":         func(s *provider.Spec) { s.Browser = nil },
-		"two ids":            func(s *provider.Spec) { s.Workspace.WorkspaceID = "0123456789abcdef0123456789abcdef" },
-		"no egress at all":   func(s *provider.Spec) { s.Egress = nil },
-		"a list":             func(s *provider.Spec) { s.Egress = aList(t) },
+		"a volume":         func(s *provider.Spec) { s.Workspace.Volume = "workspace-" + theSession },
+		"a preview port":   func(s *provider.Spec) { s.Workspace.PreviewPorts = []uint16{3000} },
+		"a registration":   func(s *provider.Spec) { s.JITConfig = "jit" },
+		"no namespace":     func(s *provider.Spec) { s.Workspace = nil },
+		"no session":       func(s *provider.Spec) { s.Browser = nil },
+		"two ids":          func(s *provider.Spec) { s.Workspace.WorkspaceID = "0123456789abcdef0123456789abcdef" },
+		"no egress at all": func(s *provider.Spec) { s.Egress = nil },
+		"a list":           func(s *provider.Spec) { s.Egress = aList(t) },
+		// REFUSED WHAT A WORKSPACE IS (#1469): open egress has no refusal of its own.
+		"open egress": func(s *provider.Spec) { s.Egress = egress.Observe() },
+		"a storage network": func(s *provider.Spec) {
+			storage, err := egress.Public().WithStorage([]netip.Prefix{netip.MustParsePrefix("192.0.2.0/24")})
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			s.Egress = storage
+		},
 		"another workload":   func(s *provider.Spec) { s.Workload = provider.WorkloadWorkspace },
 		"a session on a job": func(s *provider.Spec) { s.Workload, s.Workspace = provider.WorkloadJob, nil },
 	} {

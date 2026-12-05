@@ -194,7 +194,7 @@ func runRealBrowserSession(t *testing.T, p *Provider, env realHost, snapshot str
 
 	if _, err := p.LaunchBrowser(t.Context(), provider.Spec{
 		Name: name, Image: env.image, VCPU: 2, Memory: 4 * config.GiB, Trust: provider.TrustTrusted,
-		Egress: egress.Observe(), Workload: provider.WorkloadBrowser,
+		Egress: egress.Public(), Workload: provider.WorkloadBrowser,
 		Workspace: &provider.WorkspaceSpec{WorkspaceID: session},
 		Browser:   &provider.BrowserSpec{SessionID: session},
 	}, snapshot, evidence); err != nil {

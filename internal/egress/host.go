@@ -1046,7 +1046,8 @@ func (h *Host) judgeFile(ctx context.Context, key string, running bool) {
 		// dnsmasq, and its file stays as its claim on its interface until it has ended, when
 		// its recovery takes the file (#1197).
 	case !file.Listed:
-		// AN OPEN ROUTED GUEST (a browser session) HAS NO RESOLVER BUT ITS OWN: its namespace
+		// AN OPEN ROUTED GUEST (a browser session an older node started, before #1469 made a
+		// session's egress a full workspace's) HAS NO RESOLVER BUT ITS OWN: its namespace
 		// sends DNS to its veth, where nothing else listens, so its observation is put back
 		// from its file's gateway and upstream, or it resolves nothing until it ends (#1307).
 		settled = h.restoreObserved(ctx, file)
@@ -1263,8 +1264,8 @@ func (h *Host) verify(ctx context.Context) {
 	}
 
 	for _, a := range guests {
-		// ONLY A WORKSPACE'S LIST NEEDS THE ROUTES: an open routed guest's rules, a browser
-		// session's, are its DNS alone.
+		// ONLY A LISTED ROUTED GUEST NEEDS THE ROUTES: an open routed guest's rules (a browser
+		// session an older node started) are its DNS alone.
 		netsErr := addrsErr
 		if a.listed && a.Kind == Routed && netsErr == nil {
 			netsErr = routesErr
@@ -2548,9 +2549,10 @@ func (h *Host) attach(ctx context.Context, a Attachment, p *Policy, reserved uin
 	}
 
 	// A NODE THAT LEARNS ITS OWN ADDRESS AND HAS LEARNED NONE starts no routed guest that reaches
-	// every public address (#1437), a full workspace or a browser session's open egress: the
-	// router's own address would be among them. A guest already running is restored, and
-	// refused the address once one is learned; a listed guest that is not public starts.
+	// every public address (#1437), a full workspace or a browser session (or an open one, which
+	// only a node process that predates #1469 starts): the router's own address would be among
+	// them. A guest already running is restored, and refused the address once one is learned; a
+	// listed guest that is not public starts.
 	if reserved == 0 && a.Kind == Routed && (p.IsPublic() || !p.Listed()) && h.own.Configured() &&
 		!h.own.Refuses() {
 		return ErrOwnAddressUnlearned
@@ -3615,9 +3617,9 @@ func (h *Host) hasPorts(ctx context.Context, a *attached) bool {
 }
 
 // unserved settles a guest found with a record whose adoption failed: a list's is lost, closed
-// whole, and an open routed one (a browser session) has its DNS sent nowhere, as it always has,
-// staying found to be adopted at the next recovery. gone says a CI job's rules had gone before
-// this, so its job is owed its end.
+// whole, and an open routed one (a browser session an older node started) has its DNS sent
+// nowhere, as it always has, staying found to be adopted at the next recovery. gone says a CI
+// job's rules had gone before this, so its job is owed its end.
 func (h *Host) unserved(ctx context.Context, a *attached, file attachmentFile, gone bool, why error) {
 	if file.Listed {
 		h.lose(ctx, a, loss{file: &file, ending: gone, why: why})

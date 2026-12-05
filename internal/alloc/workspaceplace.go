@@ -58,6 +58,13 @@ const BrowserWireVersion = 66
 // asks, so its session would start fresh and its context would never be kept (#1023).
 const ContextWireVersion = 68
 
+// BrowserPublicWireVersion is the oldest wire any new browser session is placed on
+// (nodeapi.VersionBrowserPublic, #1469, mirrored and held equal by the same test): an
+// older node refuses a start naming its network, and would run one said open refused
+// only what the host's rules around every workspace refuse, never the operator's deny
+// list. It is above ContextWireVersion, so a context's session is held to it too.
+const BrowserPublicWireVersion = 87
+
 // ApplicationGoldenWireVersion is the oldest wire a golden build that declares an
 // application is placed on (nodeapi.VersionApplicationStarts, #518, mirrored and held equal
 // by the same test): an older node would build the image alone, or take the claim of a

@@ -22,6 +22,7 @@ Each invariant below is one line here and stated in full, with the incident or m
 - **Trust belongs to a pool, not to the assignment that scaled it up.**
 - **Untrusted work needs a real boundary and a network of its own, and each backend answers differently.**
 - **A node's own address only adds a refusal, and is named nowhere off the node (#1437).**
+- **A browser session's egress is a full workspace's (#1469).**
 - **A guest's network policy is keyed by its interface and its own resolver socket, never by anything it wrote.**
 - **A workspace is reached only by a socket the node makes inside its namespace, to a preview port, and the host proves both refusals before the VMM starts (#510).**
 - **A workspace's checkout is read by git as its owner, never root, running nothing its repository configures, and only the node's provider may freeze it (#1039).**
@@ -121,7 +122,7 @@ Measured facts for this area, dated: [references/measured-facts.md](references/m
 - `internal/provider/firecracker/*_test.go` (pid proof, chown scope), `internal/lifeops/*_test.go` (descriptor rules, link counts).
 - `internal/nodeplane/*_test.go` (JIT entitlement, register-before-decode with a counting body), `internal/e2e/wire_test.go`.
 - `actions/convergefleet_test.go` (credentials 0600 and exported, environment lines never in argv, pins appended, `ssh-keyscan` never run, cleanup scoped to the run's marker).
-- `internal/provider/codebuild/*_test.go` (never echoes its registration, `TestTheSweepNeverDecodesAValue`), `internal/provider/tart/*_test.go` (`Accepts` and the flag builder), `internal/provider/ec2/*_test.go` (metadata options, endpoint scheme).
+- The backends' own trust tests: [references/privilege-and-trust.md](references/privilege-and-trust.md#where-the-backends-trust-tests-are).
 
 ## Related skills
 

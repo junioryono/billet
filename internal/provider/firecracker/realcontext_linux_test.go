@@ -161,10 +161,19 @@ type realSession struct {
 	destroyed     bool
 }
 
-// restoreRealSession restores a browser session from the golden within ctx, settling it
-// at the test's end unless the test settled it first.
+// restoreRealSession restores a browser session from the golden within ctx, its egress a full
+// workspace's, settling it at the test's end unless the test settled it first.
 func restoreRealSession(ctx context.Context, t *testing.T, p *Provider, env realHost, snapshot string,
 	evidence provider.SnapshotEvidence,
+) *realSession {
+	t.Helper()
+
+	return restoreRealSessionUnder(ctx, t, p, env, snapshot, evidence, egress.Public())
+}
+
+// restoreRealSessionUnder is restoreRealSession with its egress policy.
+func restoreRealSessionUnder(ctx context.Context, t *testing.T, p *Provider, env realHost, snapshot string,
+	evidence provider.SnapshotEvidence, policy *egress.Policy,
 ) *realSession {
 	t.Helper()
 
@@ -187,7 +196,7 @@ func restoreRealSession(ctx context.Context, t *testing.T, p *Provider, env real
 
 	if _, err := p.LaunchBrowser(ctx, provider.Spec{
 		Name: s.name, Image: env.image, VCPU: 2, Memory: 4 * config.GiB, Trust: provider.TrustTrusted,
-		Egress: egress.Observe(), Workload: provider.WorkloadBrowser,
+		Egress: policy, Workload: provider.WorkloadBrowser,
 		Workspace: &provider.WorkspaceSpec{WorkspaceID: s.session},
 		Browser:   &provider.BrowserSpec{SessionID: s.session},
 	}, snapshot, evidence); err != nil {

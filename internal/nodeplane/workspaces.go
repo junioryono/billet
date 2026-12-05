@@ -267,10 +267,11 @@ func (p *Plane) WorkspaceCommand(
 	// deployment requires it (#1437): placement read the process registered then.
 	pend.needsOwnAddress = p.requireOwnAddress && nodeapi.LaunchesWorkspace(kind)
 
-	// A BROWSER SESSION ONLY TO A PROCESS THAT KNOWS ONE (VersionBrowserSessions, #1022):
-	// an older one would ignore its Browser and start nothing it could answer for.
+	// A BROWSER SESSION ONLY TO A PROCESS THAT KNOWS ONE (VersionBrowserSessions, #1022), an
+	// older one ignoring its Browser and starting nothing it could answer for; AND THAT REFUSES
+	// IT WHAT A WORKSPACE IS (VersionBrowserPublic, #1469), an older one refusing its network.
 	if kind == nodeapi.CommandBrowserLaunch {
-		pend.minWire = max(pend.minWire, nodeapi.VersionBrowserSessions)
+		pend.minWire = max(pend.minWire, nodeapi.VersionBrowserSessions, nodeapi.VersionBrowserPublic)
 	}
 
 	// A CONTEXT'S SAVE, AND A START THAT RESTORES ONE, ONLY TO A PROCESS THAT CARRIES
@@ -374,12 +375,13 @@ func checkBrowserStart(kind nodeapi.CommandKind, body nodeapi.WorkspaceCommand) 
 		return fmt.Errorf("nodeplane: a %s names its session and its compute by their ids", kind)
 	case b.Identity == "":
 		return fmt.Errorf("nodeplane: a %s names the identity its browser starts with, and this one names none", kind)
-	case !b.Open || body.Network != nil:
-		// OPEN IS SAID, NEVER INFERRED, and a list is not offered: a list is compiled with
-		// GitHub's runner endpoints added, which a session's own list must not carry
-		// unseen. Its namespace refuses every internal range either way.
-		return fmt.Errorf("nodeplane: a %s says its egress is open and names no network, and this one does not",
-			kind)
+	case b.Open || body.Network == nil || !body.Network.Public || len(body.Network.Allow) > 0 ||
+		len(body.Network.PreviewPorts) > 0 || len(body.Network.Previews) > 0:
+		// A FULL WORKSPACE'S EGRESS, NAMED (#1469), never said open, and never a list: a list is
+		// compiled with GitHub's runner endpoints added, which a session's own list must not
+		// carry unseen. Its node refuses it what a workspace is refused, the deny list among it.
+		return fmt.Errorf("nodeplane: a %s names its network as every public destination and nothing else, and "+
+			"this one does not", kind)
 	case body.Volume != "" || body.Workspace != "":
 		return fmt.Errorf("nodeplane: a %s names a workspace or its checkout, which a browser session has none of",
 			kind)

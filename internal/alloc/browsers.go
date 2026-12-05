@@ -146,10 +146,11 @@ func (a *Allocator) CreateBrowserSession(ctx context.Context, req BrowserSession
 			present[cp.Node] = workspace.CopyState(cp.State) == workspace.CopyPresent
 		}
 
-		// A CONTEXT'S SESSION ONLY WHERE ITS PROFILE CAN BE CARRIED (ContextWireVersion).
-		minWire := BrowserWireVersion
+		// EVERY SESSION ONLY WHERE IT IS REFUSED WHAT A WORKSPACE IS (BrowserPublicWireVersion,
+		// #1469), and a context's only where its profile can be carried (ContextWireVersion).
+		minWire := max(BrowserWireVersion, BrowserPublicWireVersion)
 		if req.ContextID != "" {
-			minWire = ContextWireVersion
+			minWire = max(minWire, ContextWireVersion)
 		}
 
 		node, site, cost, ok, err := a.placeWorkspaceCompute(ctx, tx, golden.VCPU, golden.Memory,
