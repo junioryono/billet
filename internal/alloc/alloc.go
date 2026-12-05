@@ -2363,7 +2363,8 @@ const (
 // deployment's backend as running none, and it still runs sessions, which the requirement
 // places only on a host that said yes (#1511).
 func recordedOwnAddress(reg NodeRegistration) string {
-	if !(reg.RunsWorkspaces || reg.RunsBrowsers || reg.BuildsGoldens) || reg.WireVersion < OwnAddressWireVersion {
+	runsDriven := reg.RunsWorkspaces || reg.RunsBrowsers || reg.BuildsGoldens
+	if !runsDriven || reg.WireVersion < OwnAddressWireVersion {
 		return ""
 	}
 
