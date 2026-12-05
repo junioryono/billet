@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"context"
 	"encoding/json"
+	"fmt"
 	"slices"
 	"strconv"
 	"strings"
@@ -245,11 +246,11 @@ func (c *Client) SupersededReasons(ctx context.Context, key string) ([]Generatio
 	}
 
 	held := map[string]bool{}
-	used := map[string]time.Time{}
 	// pointers is each key's current generation; recordedBy the keys whose records name
 	// each generation, which eviction asks every one of.
 	pointers := map[string]string{}
 	recordedBy := map[string][]string{}
+	unreadable := 0
 
 	var handles []string
 
@@ -265,6 +266,12 @@ func (c *Client) SupersededReasons(ctx context.Context, key string) ([]Generatio
 		case pointer, strings.HasPrefix(name, cacheMetaPrefix+"generation."):
 			var record cachePointer
 			if json.Unmarshal([]byte(value), &record) != nil || record.Key == "" || record.Handle == "" {
+				// ONE OF THIS KEY'S OWN RECORDS UNREAD IS COULD-NOT-TELL, never a key with
+				// nothing superseded.
+				if name == pointerKey(key) || strings.HasPrefix(name, cacheMetaPrefix+"generation."+cacheDigest(key)+".") {
+					unreadable++
+				}
+
 				continue
 			}
 
@@ -280,10 +287,12 @@ func (c *Client) SupersededReasons(ctx context.Context, key string) ([]Generatio
 			}
 
 			handles = append(handles, record.Handle)
-			if record.UsedAt.After(used[record.Handle]) {
-				used[record.Handle] = record.UsedAt
-			}
 		}
+	}
+
+	if unreadable > 0 {
+		return nil, fmt.Errorf("ceph: %d of %s's index records could not be read, so what keeps its generations "+
+			"cannot be told", unreadable, key)
 	}
 
 	current := pointers[key]
@@ -328,10 +337,30 @@ func (c *Client) SupersededReasons(ctx context.Context, key string) ([]Generatio
 			reason.Reason = ReasonHeld
 		case other != "":
 			reason.Reason, reason.Detail = ReasonOtherKey, other
-		case now.Sub(used[handle]) < supersededGrace:
-			reason.Reason = ReasonFresh
 		default:
-			reason.Reason, reason.Detail = c.supersededHold(ctx, handle)
+			// FRESH AS EVICTION READS IT: the image's own use, or its name's time when it
+			// records none, never the index's.
+			_, name, _ := strings.Cut(handle, "/")
+			usedAt, _ := cacheTimeFromName(name)
+			value, found, err := c.metaGet(ctx, handle, cacheMetaPrefix+"used_at")
+
+			switch {
+			case err != nil:
+				reason.Reason, reason.Detail = ReasonUnread, err.Error()
+			case found:
+				parsed, parseErr := time.Parse(time.RFC3339Nano, value)
+				if parseErr == nil {
+					usedAt = parsed
+				}
+
+				fallthrough
+			default:
+				if now.Sub(usedAt) < supersededGrace {
+					reason.Reason = ReasonFresh
+				} else {
+					reason.Reason, reason.Detail = c.supersededHold(ctx, handle)
+				}
+			}
 		}
 
 		if reason.Reason != ReasonGone {

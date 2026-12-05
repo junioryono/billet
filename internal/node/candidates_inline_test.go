@@ -4,6 +4,7 @@ import (
 	"errors"
 	"log/slog"
 	"net/http"
+	"slices"
 	"strings"
 	"testing"
 
@@ -71,6 +72,18 @@ func TestAnInlineCommitGivesBackWhatItCouldNotPublish(t *testing.T) {
 
 			if got := len(storage.discards) == 1; got != tc.discarded {
 				t.Errorf("discarded %v, want the candidate given back %t", storage.discards, tc.discarded)
+			}
+
+			// THE KEY'S WRITER GOES BACK BEFORE ANY WAIT FOR THE STORE'S CACHE LOCK.
+			if tc.discarded {
+				released := slices.IndexFunc(storage.writerEvents, func(e string) bool {
+					return strings.HasPrefix(e, "release ")
+				})
+				discarded := slices.Index(storage.writerEvents, "discard "+storage.snapshotAs[0])
+				if released < 0 || discarded < released {
+					t.Errorf("writer events %v, want the writer released before the candidate given back",
+						storage.writerEvents)
+				}
 			}
 
 			if got := recorded(t, service, storage.snapshotAs[0]); got != tc.held {

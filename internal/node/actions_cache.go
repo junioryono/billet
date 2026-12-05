@@ -172,8 +172,13 @@ type actionsReceipt struct {
 	// land, so the session's cleanup gives back only a candidate no publication of
 	// which is still unsettled (#1523).
 	Unsettled bool `json:"unsettled,omitempty"`
-	// CandidateGone says the session's cleanup gave the candidate back.
+	// CandidateGone says the session's cleanup gave the candidate back. Settles says
+	// this receipt keeps Unsettled, which a receipt an older release wrote does not: one
+	// without it may have been inside a PublishCAS when its process ended, so the node
+	// never gives its candidate back, and the store's eviction does once no session
+	// names it.
 	CandidateGone bool `json:"candidate_gone,omitempty"`
+	Settles       bool `json:"settles,omitempty"`
 	// Upload and Blocks are what a commit publishes on a store that keeps whole
 	// objects, whose receipts have no candidate, lease or fence.
 	Upload string   `json:"upload,omitempty"`
@@ -1212,7 +1217,7 @@ func (s *CacheService) finalizeActionsCache(
 	receipt := &actionsReceipt{
 		ID: actionsReceiptID(archive.CacheKey, archive.Version), CacheKey: archive.CacheKey,
 		StoreKey: archive.StoreKey, Version: archive.Version, Candidate: candidate,
-		Lease: lease, Fence: fence, EntryID: strconv.FormatUint(entryNumber, 10), Size: size,
+		Lease: lease, Fence: fence, EntryID: strconv.FormatUint(entryNumber, 10), Size: size, Settles: true,
 	}
 	delete(session.actions, archive.ID)
 	session.receipts[receipt.ID] = receipt

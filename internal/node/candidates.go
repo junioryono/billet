@@ -43,7 +43,15 @@ func (s *CacheService) snapshotNamed(
 		return s.store.Snapshot(ctx, volume)
 	}
 
-	if *name != "" && !*unsettled {
+	// AN EARLIER NAME WHOSE PUBLICATION IS UNSETTLED IS NEVER DROPPED from the record
+	// that keeps it from eviction: no caller snapshots again after an unanswered
+	// publication, and one that would is refused.
+	if *name != "" && *unsettled {
+		return storecontract.Candidate{}, errors.New("an earlier candidate's publication is unsettled, so no " +
+			"other is made in its place")
+	}
+
+	if *name != "" {
 		if err := named.DiscardCandidate(ctx, volume.Key, *name); err != nil {
 			s.log.Warn("could not give back an earlier attempt's cache candidate; the store's eviction takes it "+
 				"once no session names it", "key", volume.Key, "candidate", *name, "error", err)
@@ -109,6 +117,32 @@ func unsettle(unsettled *bool, persist func() error) (bool, error) {
 func settle(unsettled *bool, was bool, err error) {
 	if publicationSettled(err) {
 		*unsettled = was
+	}
+}
+
+// giveBackOrHold gives back the candidate *name names, made for key, whose publication
+// was given up, unless it is unsettled; one that cannot be given back now is held on
+// the session, whose cleanup asks again, since the slot or volume that named it is let
+// go of with this pass.
+func (s *CacheService) giveBackOrHold(
+	ctx context.Context, session *cacheSession, key string, name *string, unsettled bool,
+) {
+	persist := func() error { return s.persistSession(session) }
+
+	err := s.discardCandidate(ctx, key, name, unsettled, persist)
+	if err == nil {
+		return
+	}
+
+	s.log.Warn("could not give back the candidate of an abandoned cache publication; the session's cleanup asks "+
+		"again", "instance", session.instance, "key", key, "error", err)
+
+	session.candidates = append(session.candidates, &heldCandidate{Key: key, Name: *name})
+	*name = ""
+
+	if err := persist(); err != nil {
+		s.log.Warn("could not record a cache candidate to give back; the store's eviction takes it once no "+
+			"session names it", "instance", session.instance, "key", key, "error", err)
 	}
 }
 

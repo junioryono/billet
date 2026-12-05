@@ -96,15 +96,11 @@ func (s *CacheService) publishDeferred(
 
 	persist := func() error { return s.persistSession(session) }
 	// ITS CANDIDATE GOES WITH IT, unless a publication of it is unsettled: after the
-	// abandonment is recorded, so no restart retries a candidate given back, and again by
-	// a pass that finds the abandonment recorded and the name still there.
+	// abandonment is recorded, so no restart retries a candidate given back; again by a
+	// pass that finds the abandonment recorded and the name still there; and by the
+	// session's cleanup, which holds one that could not go now.
 	giveBack := func() {
-		if err := s.discardCandidate(ctx, attachment.Volume.Key, &journal.CandidateName, journal.Unsettled,
-			persist); err != nil {
-			s.log.Warn("could not give back the candidate of an abandoned cache publication; the store's "+
-				"eviction takes it once this session has ended", "instance", session.instance, "slot", slot,
-				"key", attachment.Volume.Key, "error", err)
-		}
+		s.giveBackOrHold(ctx, session, attachment.Volume.Key, &journal.CandidateName, journal.Unsettled)
 	}
 	// abandon gives the publication up, which leaves it nothing more to do whatever its
 	// record's write answers.

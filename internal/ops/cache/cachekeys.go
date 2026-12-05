@@ -149,7 +149,8 @@ func printKeyGenerations(w io.Writer, report ceph.GenerationReport, pool string,
 		fmt.Fprintf(w, "  (and %d more key(s))\n", len(keys)-keyGenerationsShown)
 	}
 
-	fmt.Fprintln(w, "  FRESH: superseded and used within the hour eviction waits. HELD: named by a job's active "+
+	fmt.Fprintln(w, "  FRESH: superseded and used within the hour eviction waits, by the index's records (eviction "+
+		"reads each image's own use, which --why shows). HELD: named by a job's active "+
 		"record. The rest wait for a later generation of their lineage, or the next sweep: "+
 		"`billet cache status --why KEY` says which.")
 }

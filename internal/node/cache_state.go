@@ -261,6 +261,11 @@ func (r durableCacheSession) valid(filename string) error {
 				filename, id)
 		}
 	}
+	for i, held := range r.Candidates {
+		if held == nil || strings.TrimSpace(held.Key) == "" {
+			return fmt.Errorf("node: cache custody file %s holds an invalid cache candidate %d", filename, i)
+		}
+	}
 	for id, receipt := range r.Receipts {
 		if receipt == nil || receipt.ID != id || receipt.valid() != nil {
 			return fmt.Errorf("node: cache custody file %s has an invalid Actions receipt %q",

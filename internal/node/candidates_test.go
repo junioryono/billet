@@ -54,6 +54,8 @@ func (s *namingStore) SnapshotAs(
 
 func (s *namingStore) DiscardCandidate(_ context.Context, _, name string) error {
 	s.discards = append(s.discards, name)
+	// IN THE WRITERS' OWN LOG, so a test can say which came first.
+	s.writerEvents = append(s.writerEvents, "discard "+name)
 
 	return s.discardErr
 }
@@ -302,13 +304,17 @@ func TestASessionsEndGivesBackItsUnpublishedActionsCandidates(t *testing.T) {
 
 	session := service.sessionOf(instance)
 	session.mu.Lock()
-	session.receipts["unpublished"] = &actionsReceipt{ID: "unpublished", StoreKey: "k", Candidate: candidate(1)}
+	session.receipts["unpublished"] = &actionsReceipt{ID: "unpublished", StoreKey: "k", Candidate: candidate(1),
+		Settles: true}
 	session.receipts["superseded"] = &actionsReceipt{ID: "superseded", StoreKey: "k", Candidate: candidate(2),
-		Complete: true}
+		Complete: true, Settles: true}
 	session.receipts["unsettled"] = &actionsReceipt{ID: "unsettled", StoreKey: "k", Candidate: candidate(3),
-		Unsettled: true}
+		Unsettled: true, Settles: true}
 	session.receipts["published"] = &actionsReceipt{ID: "published", StoreKey: "k", Candidate: candidate(4),
-		Complete: true, OK: true}
+		Complete: true, OK: true, Settles: true}
+	// AN OLDER RELEASE'S RECEIPT SAYS NOTHING OF ITS PUBLICATION, which may have been
+	// cut short inside a PublishCAS.
+	session.receipts["older"] = &actionsReceipt{ID: "older", StoreKey: "k", Candidate: candidate(6)}
 	session.actions["finalizing"] = &actionsArchive{ID: "finalizing", StoreKey: "k", Unmounted: true,
 		CandidateName: "cache-g-1796000000-000000000000000000000005",
 		Volume:        storecontract.Volume{Key: "k", Handle: "volume"}}

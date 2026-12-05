@@ -220,9 +220,18 @@ func TestDiscardCandidateRemovesOnlyWhatNoRecordNames(t *testing.T) {
 		t.Error("a candidate a record names was removed")
 	}
 
+	// NO KEY AND ANOTHER MAKER ARE NOT A MATCH: only a positive one removes.
+	keyless := expiredGeneration(now, 'e')
+	addCandidate(f, keyless, candidateOwner, now, now)
+	otherMaker := expiredGeneration(now, 'f')
+	addCandidate(f, otherMaker, "deployment-1/node-2", now, now)
+	f.metadata[otherMaker][cacheMetaPrefix+"key"] = cacheDigest(key)
+
 	for handle, want := range map[string]string{
-		otherKey: "not a candidate of the key it was given",
-		mapped:   "is mapped on this host",
+		otherKey:   "does not say it is a candidate of the key it was given",
+		keyless:    "does not say it is a candidate of the key it was given",
+		otherMaker: "does not say this node made it",
+		mapped:     "is mapped on this host",
 	} {
 		err := c.DiscardCandidate(t.Context(), key, name(handle))
 		if err == nil || !strings.Contains(err.Error(), want) {

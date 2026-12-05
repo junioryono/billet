@@ -1282,13 +1282,19 @@ func (s *CacheService) cleanupSession(
 			}
 		}
 		// A CANDIDATE ITS FINALIZATION NAMED AND NEVER MADE A RECEIPT'S, a crash between
-		// the two having left it (#1523). One that cannot be given back is the store's
-		// eviction's once this session has ended, never a reason to keep it open.
-		if err := s.discardCandidate(ctx, archive.StoreKey, &archive.CandidateName, false,
-			func() error { return s.persistSession(session) }); err != nil {
-			s.log.Warn("could not give back an unfinalized Actions cache entry's candidate; the store's eviction "+
-				"takes it once this session has ended", "instance", session.instance, "key", archive.StoreKey,
-				"error", err)
+		// the two having left it (#1523), is held on the session, which gives it back
+		// once every writer is released.
+		if archive.CandidateName != "" {
+			session.candidates = append(session.candidates,
+				&heldCandidate{Key: archive.StoreKey, Name: archive.CandidateName})
+			archive.CandidateName = ""
+
+			if err := s.persistSession(session); err != nil {
+				archive.mu.Unlock()
+
+				return fmt.Errorf("node: record the candidate of Actions cache %s of %s: %w", id,
+					session.instance, err)
+			}
 		}
 		if err := s.store.Discard(ctx, archive.Volume); err != nil {
 			failures = append(failures, fmt.Errorf("actions cache %s discard: %w", id, err))
@@ -1335,7 +1341,7 @@ func (s *CacheService) cleanupSession(
 	discardCtx, endDiscards := context.WithTimeout(ctx, cacheCleanupMargin)
 	defer endDiscards()
 	for _, receipt := range session.receipts {
-		if receipt.Upload != "" || receipt.OK || receipt.CandidateGone || discardCtx.Err() != nil {
+		if receipt.Upload != "" || receipt.OK || receipt.CandidateGone || !receipt.Settles || discardCtx.Err() != nil {
 			continue
 		}
 
@@ -2345,9 +2351,9 @@ func (s *CacheService) publishAcquired(
 	if writesLost(err) {
 		err = s.noteWritesLost(session, &attachment.WritesLost, attachment.Volume.Handle, err)
 	}
+	// A FAILED SNAPSHOT'S CANDIDATE was removed by its own cleanup, or is the session's
+	// cleanup's to give back, after every writer is released: never on this request.
 	if err != nil {
-		s.giveBack(ctx, session, held)
-
 		return storecontract.Candidate{}, stepSnapshot, errors.Join(err, s.releaseWriter(ctx, lease, fence))
 	}
 	session.slots[slot] = nil
@@ -2370,11 +2376,17 @@ func (s *CacheService) publishAcquired(
 		s.countedPublish(session.instance, err)
 	}
 	if err != nil {
-		// A REFUSAL OR A SUPERSEDED CAS WROTE NOTHING, so the candidate goes now; one
-		// whose answer was lost stays held, for the store's eviction once the session ends.
-		s.giveBack(ctx, session, held)
+		// THE KEY'S WRITER GOES BACK FIRST, so no wait for the store's cache lock holds
+		// up the key's next writer. Then a refusal's or a superseded cas commit's
+		// candidate, which nothing wrote, goes, under a bound of its own; one whose answer
+		// was lost stays held, for the store's eviction once the session ends.
+		released := s.releaseWriter(ctx, lease, fence)
 
-		return storecontract.Candidate{}, stepPublish, errors.Join(err, s.releaseWriter(ctx, lease, fence))
+		giveBackCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), cacheCleanupMargin)
+		s.giveBack(giveBackCtx, session, held)
+		cancel()
+
+		return storecontract.Candidate{}, stepPublish, errors.Join(err, released)
 	}
 	s.forgetCandidate(session, held)
 

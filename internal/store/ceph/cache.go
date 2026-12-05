@@ -729,6 +729,8 @@ func (c *Client) snapshotNamedAt(
 		depth = 0
 	} else {
 		if _, err := c.rbdCmd(ctx, false, "clone", stage, handle, "--image-feature", cacheImageFeatures); err != nil {
+			err = nameTaken(err)
+
 			return storecontract.Candidate{}, c.cleanupSnapshotFailure(ctx, volume, stage, madeUnless(err, handle),
 				fmt.Errorf("ceph: clone immutable candidate for %q: %w", volume.Key, err))
 		}
@@ -896,7 +898,7 @@ func (c *Client) compactCacheImage(ctx context.Context, source, destination stri
 	// a compacted lineage of a `layering`-only volume would stay one.
 	if _, err := c.run(compactCtx, c.bin, append(c.identity(), "clone", source, destination,
 		"--image-feature", cacheImageFeatures)); err != nil {
-		return fmt.Errorf("ceph: compact cache lineage: %w", err)
+		return fmt.Errorf("ceph: compact cache lineage: %w", nameTaken(err))
 	}
 	if _, err := c.run(compactCtx, c.bin, append(c.identity(),
 		noBlocklist("flatten", destination)...)); err != nil {
@@ -982,18 +984,26 @@ func (c *Client) DiscardCandidate(ctx context.Context, key, name string) error {
 		}
 	}
 
-	// THE KEY IT WAS MADE FOR, as its own record or the one its writer's clone gave it:
-	// another key's image is not this caller's to remove.
-	if made, ok := metadata[cacheMetaPrefix+"key"]; ok && made != cacheDigest(key) {
-		return fmt.Errorf("ceph: %s is not a candidate of the key it was given, so it is kept", handle)
+	// THE KEY IT WAS MADE FOR, AND THE NODE, BY A POSITIVE MATCH, as its own record or the
+	// one its writer's clone gave it: an image that does not say it is this key's, or this
+	// node's when this client maps for one, is never this caller's to remove. One a crash
+	// left before either was written is the store's eviction's.
+	if made := metadata[cacheMetaPrefix+"key"]; made != cacheDigest(key) {
+		return fmt.Errorf("ceph: %s does not say it is a candidate of the key it was given, so it is kept", handle)
 	}
 
-	mapped, err := c.mappedDevices(ctx, name)
+	if c.owner != "" && metadata[mapperKey] != c.owner {
+		return fmt.Errorf("ceph: %s does not say this node made it, so it is kept", handle)
+	}
+
+	// EVERY MAPPING OF THE NAME, ANY POOL'S, AND A TABLE THAT CANNOT SAY WHOSE A ROW IS
+	// KEEPS IT: the purge before the removal acts whatever rbd then refuses.
+	mapped, err := c.mappedHere(ctx, name)
 	if err != nil {
 		return err
 	}
 
-	if len(mapped) > 0 {
+	if mapped {
 		return fmt.Errorf("ceph: candidate %s is mapped on this host, so it is kept", handle)
 	}
 
@@ -1012,11 +1022,25 @@ func (c *Client) DiscardCandidate(ctx context.Context, key, name string) error {
 	return nil
 }
 
-// madeUnless is the candidate a failed snapshot's cleanup removes: handle, unless the
-// command that would have made it answered that the name was taken, an image this call
-// never made (rbd's EEXIST, 17, by exit status).
-func madeUnless(err error, handle string) string {
+// errNameTaken is a clone that answered its destination's name was taken (rbd's EEXIST,
+// 17, by exit status): an image this call never made.
+var errNameTaken = errors.New("the candidate's name was already taken")
+
+// nameTaken marks a clone's failure that says its destination's name was taken; any
+// other is returned as it is.
+func nameTaken(err error) error {
 	if exitedWith(err, 17) {
+		return fmt.Errorf("%w: %w", errNameTaken, err)
+	}
+
+	return err
+}
+
+// madeUnless is the candidate a failed snapshot's cleanup removes: handle, unless the
+// clone that would have made it said the name was taken. A later step's failure, its
+// freeze's above all, removes the candidate its clone made, whatever that step exited.
+func madeUnless(err error, handle string) string {
+	if errors.Is(err, errNameTaken) {
 		return ""
 	}
 
@@ -2760,23 +2784,29 @@ func (c *Client) evictGenerations(
 	//
 	// AND NO TEXT OF THE INDEX NAMES IT, as DiscardCandidate reads it: a record that does
 	// not decode still names what it names.
-	var indexText *string
+	//
+	// READ WHOLE, AS ONE JSON OBJECT, never the plain listing the round's other reads
+	// split by line: here an absence is a permission, and a listing cut short would be
+	// one. A read that fails makes nothing unrecorded this round.
+	var (
+		indexText string
+		indexRead bool
+		indexErr  error
+	)
 	unrecorded := func(handle string) bool {
 		if len(generationKeys[handle]) > 0 || len(pointerKeys[handle]) > 0 || protected[handle] {
 			return false
 		}
 
-		if indexText == nil {
-			var text strings.Builder
-			for key, value := range metadata {
-				text.WriteString(key + " " + value + "\n")
+		if !indexRead {
+			indexRead = true
+			if indexText, indexErr = c.cacheIndexText(ctx); indexErr != nil {
+				failures = append(failures, fmt.Errorf("ceph: no unrecorded candidate is judged this round: %w",
+					indexErr))
 			}
-
-			joined := text.String()
-			indexText = &joined
 		}
 
-		return !strings.Contains(*indexText, strings.TrimPrefix(handle, c.cfg.CachePool+"/"))
+		return indexErr == nil && !strings.Contains(indexText, strings.TrimPrefix(handle, c.cfg.CachePool+"/"))
 	}
 
 	generations := make([]string, 0, len(images))
@@ -2886,23 +2916,25 @@ func (c *Client) evictGenerations(
 				failures = append(failures, fmt.Errorf("ceph: judge unrecorded candidate %s: %w", handle, err))
 			}
 
+			// ITS JUDGEMENT ASKED RBD UNDER THE LOCK, whatever it answered, so the budget
+			// is asked again before anything adds to it; and one that spent it is passed
+			// over by the next pass, which reaches it again when its order comes round, so
+			// a judgement slow every time cannot hold back every generation behind it.
+			if err := overBudget(fmt.Sprintf("%d generation(s) after %s", len(order)-i-1, name)); err != nil {
+				if cursor != nil {
+					c.evictMu.Lock()
+					*cursor = name
+					c.evictMu.Unlock()
+				}
+
+				return done(err)
+			}
+
 			switch {
 			case abandoned:
 				age = abandonedCandidateAge
 			case mode == evictSuperseded:
 				continue
-			}
-
-			// ITS JUDGEMENT ASKED RBD UNDER THE LOCK, so the budget is asked again before
-			// a removal adds to it.
-			if err := overBudget(fmt.Sprintf("%d generation(s) from %s on", len(order)-i, name)); err != nil {
-				if i > 0 && cursor != nil {
-					c.evictMu.Lock()
-					*cursor = order[i-1]
-					c.evictMu.Unlock()
-				}
-
-				return done(err)
 			}
 		}
 

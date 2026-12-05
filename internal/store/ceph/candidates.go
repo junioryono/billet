@@ -66,6 +66,34 @@ func (c *Client) candidateJudge(names []string) *candidateJudge {
 	return &candidateJudge{c: c, images: images}
 }
 
+// clusterClockReuse is how long a reading of the cluster's clock serves the candidates'
+// judgements, so a sweep under the cache lock asks rbd for it at most this often.
+const clusterClockReuse = 10 * time.Minute
+
+// candidateClusterNow is clusterNow, read again at most once a clusterClockReuse. AN
+// OLDER READING IS STILL A LOWER BOUND on the cluster's clock, only a lower one, so
+// using it can keep a candidate a while longer and never take one sooner.
+func (c *Client) candidateClusterNow(ctx context.Context, images []OrphanImage) (time.Time, error) {
+	c.evictMu.Lock()
+	reading, readAt := c.clusterClock, c.clusterClockAt
+	c.evictMu.Unlock()
+
+	if !reading.IsZero() && c.now().Sub(readAt) < clusterClockReuse {
+		return reading, nil
+	}
+
+	reading, err := c.clusterNow(ctx, images)
+	if err != nil {
+		return time.Time{}, err
+	}
+
+	c.evictMu.Lock()
+	c.clusterClock, c.clusterClockAt = reading, c.now()
+	c.evictMu.Unlock()
+
+	return reading, nil
+}
+
 // foreignCandidate says this process read that name records another node as its maker.
 func (c *Client) foreignCandidate(name string) bool {
 	c.evictMu.Lock()
@@ -164,7 +192,7 @@ func (j *candidateJudge) abandoned(ctx context.Context, name string, now time.Ti
 
 	if !j.dated {
 		j.dated = true
-		j.clusterNow, j.clusterErr = c.clusterNow(ctx, j.images)
+		j.clusterNow, j.clusterErr = c.candidateClusterNow(ctx, j.images)
 	}
 
 	if j.clusterErr != nil {

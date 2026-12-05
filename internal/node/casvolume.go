@@ -860,15 +860,10 @@ func (s *CacheService) releaseCASVolume(
 		hv.Journal = journal
 	}
 	// ITS CANDIDATE GOES WITH IT, unless a publication of it is unsettled: after the
-	// abandonment is recorded, and again by a pass that finds it recorded and the name
-	// still there.
+	// abandonment is recorded; again by a pass that finds it recorded and the name still
+	// there; and by the session's cleanup, which holds one that could not go now.
 	giveBack := func() {
-		if err := s.discardCandidate(ctx, hv.Volume.Key, &journal.CandidateName, journal.Unsettled,
-			func() error { return s.persistSession(session) }); err != nil {
-			s.log.Warn("could not give back the candidate of an abandoned cache publication; the store's "+
-				"eviction takes it once this session has ended", "instance", session.instance, "kind", hv.Kind,
-				"error", err)
-		}
+		s.giveBackOrHold(ctx, session, hv.Volume.Key, &journal.CandidateName, journal.Unsettled)
 	}
 	abandon := func(reason string) (bool, error) {
 		journal.Phase, journal.Reason = phaseAbandoned, reason
