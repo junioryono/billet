@@ -391,6 +391,11 @@ server:
   #         client_role_arn: arn:aws:iam::123456789012:role/billet-homes-client
   #         # owners' uids, and billet's check's, each never shared or freed
   #         uid_range: {first: 1000000000, last: 1999999999}
+  #       # TOOLS' SIGN-INS KEPT IN THE HOME (#1339): each a directory under the
+  #       # workspace account's ~, kept in the home and linked from ~ at every start, so
+  #       # a sign-in in one workspace is there in the owner's next. Each reaches every
+  #       # workspace of its owner, scheduled runs and shared terminals among them.
+  #       persist: [.aws/sso]
   #     # SCHEDULED RUNS (#1321): the timezone every schedule's rule is read in (UTC
   #     # unless set), what one owner's schedules may hold, and how late a slot may
   #     # still fire (a minute to an hour) before it is recorded missed.

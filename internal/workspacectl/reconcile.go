@@ -1070,7 +1070,9 @@ func (c *Controller) compute(ctx context.Context, cmp workspace.Compute) error {
 		return nil
 	}
 
-	if home != nil {
+	// WITH THE DIRECTORIES ITS HOME PERSISTS (#1339), on a launch or a fork to a process that
+	// names them to its guest; below that wire the start goes as it did.
+	if home = c.withHomePersist(home, kind, target.Wire); home != nil {
 		deliveries = append(deliveries, *home)
 	}
 
@@ -1154,6 +1156,7 @@ func (c *Controller) compute(ctx context.Context, cmp workspace.Compute) error {
 
 	c.startedWithToken(ctx, ws, cmp, deliveries, res)
 	c.startedWithHome(cmp, deliveries, homeMade, target.Incarnation)
+	c.homePersistStarted(ctx, ws, kind, target.Wire, home != nil, res)
 
 	// ITS CONVERSATION IS IN ITS OWNER'S HOME (#1037): a launch or fork the node accepted
 	// carried the home beside the conversation, and the node attaches the home before it

@@ -676,6 +676,12 @@ func (u *uniqueRecord) receivesHome() bool {
 	return u != nil && guesthold.ReceivesHome(u.Barrier)
 }
 
+// persistsHomeDirs reports whether the fork's proof says its guest links its home's
+// persisted directories (#1339).
+func (u *uniqueRecord) persistsHomeDirs() bool {
+	return u != nil && guesthold.PersistsHomeDirs(u.Barrier)
+}
+
 // receivesToken reports whether the fork's proof says its guest's receiver holds the
 // workspace's repository token (#1191).
 func (u *uniqueRecord) receivesToken() bool {

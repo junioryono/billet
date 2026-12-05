@@ -20,6 +20,11 @@ type HomesConfig struct {
 	// EFS is the EFS file system and the role a workspace's credential is minted from,
 	// required for HomesEFS and refused otherwise.
 	EFS *EFSHomesConfig `yaml:"efs,omitempty"`
+	// Persist are directories under the home's owner's ~ in a workspace, each a relative
+	// path such as .aws/sso, kept in the home beneath HomePersistDir and linked from ~ by
+	// the guest's start (#1339), so a tool's sign-in reaches every workspace of the owner.
+	// Absent is none. Held to CheckHomePersist.
+	Persist []string `yaml:"persist,omitempty"`
 }
 
 // The homes backends, as server.workspaces.homes.backend and a node's registration
@@ -152,6 +157,10 @@ func (h *HomesConfig) normalize() {
 	h.Backend = strings.TrimSpace(h.Backend)
 	h.CephFS.normalize()
 
+	for i, e := range h.Persist {
+		h.Persist[i] = strings.TrimSpace(e)
+	}
+
 	if h.EFS == nil {
 		return
 	}
@@ -171,6 +180,10 @@ func (c *Config) validateHomes() []error {
 	}
 
 	h := c.Server.Workspaces.Homes
+
+	if err := CheckHomePersist(h.Persist); err != nil {
+		return []error{fmt.Errorf("server.workspaces.homes.persist: %w", err)}
+	}
 
 	switch h.Backend {
 	case HomesEFS:

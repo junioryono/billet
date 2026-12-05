@@ -2294,6 +2294,12 @@ func execute(
 				out.Workspace.GoldenComponents = nil
 			}
 
+			// A HOME THAT PERSISTS NOTHING, ONLY ON THE WIRE THAT CARRIES IT (#1339): a plane below
+			// it would refuse the whole answer, and sent no list to persist.
+			if out.Workspace != nil && negotiated < nodeapi.VersionHomePersist {
+				out.Workspace.HomePersistUnsupported = false
+			}
+
 			return out
 		}
 

@@ -2016,6 +2016,51 @@ check_home() {
 }
 # BILLET_GUEST_WORKSPACE_HOME_END
 
+# BILLET_GUEST_WORKSPACE_PERSIST_BEGIN
+# THE DIRECTORIES THE OWNER'S HOME PERSISTS (#1339), linked from the runner account's ~ into
+# the home once it is mounted and before anything of the owner's starts (the terminal, the
+# coding agent), so a tool's sign-in, such as the AWS CLI's SSO cache at ~/.aws/sso, reaches
+# every workspace of the owner. The host names them (home-persist, a JSON array) beside the
+# home's kind; billet links them AS THE ACCOUNT, NEVER ROOT, so nothing in the account's own
+# ~ becomes root's, keeping anything the account already has at a path. No such key asks
+# nothing; a home said and not mounted links nothing; and a link that cannot be made is said
+# and the workspace goes on. A read that got no answer is asked again after a fresh token,
+# as the home's is.
+persist_home() {
+	local billet=${GUEST_BILLET:-/usr/libexec/billet/billet} persist persist_read persisted persist_line persist_status
+	if [ ! -x "$billet" ]; then
+		return 0
+	fi
+	while :; do
+		persist_read=0
+		persist=$(fetch home-persist 2>/dev/null) || persist_read=$?
+		if [ "$persist_read" -eq 0 ] || [ "$persist_read" -eq 3 ]; then
+			break
+		fi
+		remint
+		sleep 5
+	done
+	if [ "$persist_read" -ne 0 ] || [ -z "$persist" ]; then
+		return 0
+	fi
+	check_home
+	if [ "$workspace_home" != 1 ]; then
+		log "the owner's home is not mounted, so none of the directories it persists is linked"
+		return 0
+	fi
+	persist_status=0
+	persisted=$(setpriv --reuid=runner --regid=runner --init-groups --inh-caps=-all -- \
+		env -i PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
+		"$billet" guest home persist --entries "$persist" 2>&1) || persist_status=$?
+	while IFS= read -r persist_line; do
+		[ -z "$persist_line" ] || log "$persist_line"
+	done <<<"$persisted"
+	if [ "$persist_status" -ne 0 ]; then
+		log "the directories the owner's home persists were not linked"
+	fi
+}
+# BILLET_GUEST_WORKSPACE_PERSIST_END
+
 # BILLET_GUEST_WORKSPACE_AGENT_BEGIN
 # THE CODING AGENT (#1151, ADR-017), last of what a workspace starts, so one that fails
 # costs its owner nothing else: in tmux, as the runner account, in the checkout, under
@@ -2579,6 +2624,7 @@ if [ "$workload_read" -eq 0 ] && [ "$workload" = workspace ]; then
 	clone_checkout
 	fork_checkout
 	place_secrets
+	persist_home
 	# BILLET_GUEST_WORKSPACE_CHECKOUT_START_BEGIN
 	# WHAT THE CHECKOUT HOLDS (#1039): the service that answers the host what the checkout
 	# holds that is nowhere else, which a removal its owner asks without discard is refused or

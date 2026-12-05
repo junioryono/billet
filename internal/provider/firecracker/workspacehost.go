@@ -279,8 +279,9 @@ func (p *Provider) launchWorkspaceOnce(
 	}
 
 	var (
-		secrets          provider.SecretsOutcome
-		tokenUnsupported bool
+		secrets            provider.SecretsOutcome
+		tokenUnsupported   bool
+		persistUnsupported bool
 	)
 
 	// A CLONE ONLY BESIDE A TOKEN (#1150): without one nothing proves the repository the
@@ -291,8 +292,8 @@ func (p *Provider) launchWorkspaceOnce(
 	}
 
 	if err := p.attachCheckout(ctx, spec.Name, spec.Workspace.Volume, spec.Workspace.WorkspaceID,
-		spec.Workspace.Deliveries, clone, spec.Workspace.Fork, spec.Workspace.OwnerID, &secrets,
-		&tokenUnsupported); err != nil {
+		spec.Workspace.Deliveries, clone, spec.Workspace.Fork, spec.Workspace.OwnerID,
+		len(spec.Workspace.HomePersist) > 0, &secrets, &tokenUnsupported, &persistUnsupported); err != nil {
 		// ANOTHER WORKSPACE'S VMM IS NOT THIS LAUNCH'S TO END: it is refused and left as it is.
 		// NOR IS A FORK WHOSE SECRETS OR HOME WERE NOT ANSWERED (#1008, #513): released,
 		// proved and held at its checkout, it is asked again, never ended and answered as one
@@ -324,7 +325,7 @@ func (p *Provider) launchWorkspaceOnce(
 			spec.Name, err)
 	}
 
-	inst.Secrets, inst.TokenUnsupported = secrets, tokenUnsupported
+	inst.Secrets, inst.TokenUnsupported, inst.HomePersistUnsupported = secrets, tokenUnsupported, persistUnsupported
 
 	return inst, nil
 }
@@ -505,7 +506,7 @@ func (p *Provider) vmmEnded(j jail, cgroup cgroupState) bool {
 // recorded attachment the slot still holds only delivers and tells the guest again.
 func (p *Provider) attachCheckout(ctx context.Context, name, volume, workspaceID string,
 	deliveries provider.WorkspaceDeliveries, clone *provider.CheckoutClone, fork *provider.CheckoutFork, ownerID int64,
-	secrets *provider.SecretsOutcome, tokenUnsupported *bool,
+	persist bool, secrets *provider.SecretsOutcome, tokenUnsupported, persistUnsupported *bool,
 ) error {
 	volumes, err := p.workspaceVolumes()
 	if err != nil {
@@ -558,6 +559,11 @@ func (p *Provider) attachCheckout(ctx context.Context, name, volume, workspaceID
 	if deliveries.RepositoryToken != nil && !res.Unique.receivesToken() && !res.CheckoutMarked {
 		return fmt.Errorf("firecracker: %s: %w", name, errTokenUnsupported)
 	}
+
+	// A HOME'S PERSISTED DIRECTORIES ARE LINKED ONLY BY A GUEST WHOSE PROOF SAYS IT READS THEIR
+	// LIST (#1339): one older reads no such key and keeps each on its own disk. Never refused
+	// for it: the home is handed over all the same, and the launch says so.
+	*persistUnsupported = persist && deliveries.Home != nil && !res.Unique.persistsHomeDirs()
 
 	// ITS NAMESPACE AS ITS RECORD SAYS, OPEN, BEFORE IT IS GIVEN ITS CHECKOUT: a launch
 	// whose open failed after the release, and whose unwind could not end the fork, left

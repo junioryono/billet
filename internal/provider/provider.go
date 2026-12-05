@@ -276,6 +276,10 @@ type Instance struct {
 	// (#1191), its checkout marked already by an earlier billet, so it is left running and
 	// handed none; false for a launch that carried no token, or whose guest holds it.
 	TokenUnsupported bool
+	// HomePersistUnsupported is a workspace's launch that named its home's persisted
+	// directories (WorkspaceSpec.HomePersist) to a guest whose golden predates their links
+	// (#1339): the guest runs with its home, and keeps every such directory on its own disk.
+	HomePersistUnsupported bool
 
 	// Running reports whether the instance is still executing.
 	//

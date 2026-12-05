@@ -1722,6 +1722,10 @@
             "description": "Golden is the golden snapshot it was restored from.",
             "type": "string"
           },
+          "home_persist_refusal": {
+            "description": "HomePersistRefusal says why its home persists none of the directories the deployment's homes keep (server.workspaces.homes.persist), so a tool's sign-in in it stays in it: its node, or its golden, naming the golden to rebuild, predates them (#1339). Empty when its guest links them or none are kept.",
+            "type": "string"
+          },
           "home_unsettled": {
             "description": "HomeUnsettled is why its last stop did not write its owner's home back, in words, empty when it did or nothing was asked (#1316): the home may lack its guest's latest writes, its agent's conversation among them, and a resume of that conversation says so.",
             "type": "string"
@@ -1819,6 +1823,7 @@
           "destroyed_at",
           "forked_from",
           "golden",
+          "home_persist_refusal",
           "home_unsettled",
           "id",
           "idle_warned_at",

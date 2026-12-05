@@ -97,6 +97,24 @@ A key a node provisioned itself, with a billet from before the control plane pro
 
 An EFS home has no such obligation: its credential is minted for one access point and an hour and lives in its node's memory alone, so a lost node's credential lapses within that hour ([EFS homes](../deploying/efs-homes.md)).
 
+## Persisted tool directories
+
+A home keeps the agents' own configuration (`claude/`, and `codex/`'s login), and anything else a tool caches lives on the workspace's own disk and ends with it. `server.workspaces.homes.persist` names more directories for the home to keep ([#1339](https://github.com/billet-dev/billet/issues/1339)), so a tool's sign-in made in one workspace is there in its owner's next, on any node, as it is across terminals on a developer's own machine:
+
+```yaml
+server:
+  workspaces:
+    homes:
+      backend: efs   # or cephfs
+      persist: [.aws/sso]
+```
+
+Each entry is a path under the workspace account's `~`. Its first case is the AWS CLI v2's sign-in through IAM Identity Center: its token cache is at `~/.aws/sso/cache`, a path no setting moves, and a sign-in lasts the access portal's session (8 hours by default), renewed by its refresh token. When a workspace starts, once its home is mounted and before its terminal or its agent, the guest makes `persist/<entry>` in the home (0700) and links `~/<entry>` to it, as the workspace's account and never as root. It makes nothing through a link in either path. Something the account already has at `~/<entry>` (a directory its golden's warm-up made, say) is kept, never replaced, and that entry is not persisted; the guest's log says so. Only `persist/` is written in the home, never the agents' directories. An entry is refused at load if it is absolute, begins with `~`, holds an empty, `.` or `..` component or a control character, is named twice, is inside another entry, or is at, beneath or above a path billet sets itself (`.claude`, `.codex`, `.ssh`, `.gitconfig`, `.git-credentials`, `.billet`) or the AWS CLI's `.aws/credentials` or `.aws/config`; at most 16, each at most 256 bytes. What persists of the CLI is its SSO cache, a sign-in that expires: never long-lived keys, which belong in a workspace secret if anywhere, and never one workspace's profiles imposed on every other, so `.aws` itself is refused.
+
+A workspace started on a node older than wire 87, or from a golden captured by a billet before the guest's barrier revision 9, starts all the same, with each such directory on its own disk, and its `billet workspaces show` and `billet ws show` say why under `persisted:` (`home persists nothing: …`), naming the golden to rebuild. A resume keeps what its first start linked. Removing an entry from the list stops new workspaces linking it; what the home already keeps under `persist/` stays there until the owner removes it.
+
+**What a persisted credential reaches.** Each owner's persisted directories are in that owner's own home, beside their agents' login, and no other owner's workspace mounts them. A sign-in kept there is the owner's in every workspace of theirs: every workspace they open, every scheduled run ([#1321](https://github.com/billet-dev/billet/issues/1321)), and the terminal of anyone they share a workspace with as a collaborator ([#1322](https://github.com/billet-dev/billet/issues/1322)), who runs as the workspace's account beside the home. That is already true of the agent's own login. Persist only what you would let each of those use: a role a scheduled run should not assume, or a collaborator should not hold, should not be signed in to from a workspace whose home persists it.
+
 ## Model credentials
 
 A control plane with `server.agent_auth.bedrock` mints a Bedrock credential for a workspace by assuming the role its owner names, for an hour at most, with an external id billet derives from the deployment and the owner. The owner's role trusts the control plane's AWS principal and requires that id, so naming someone else's role fails at that role. [Credential homes](../reference/records/credential-homes.md) has the trust policy.

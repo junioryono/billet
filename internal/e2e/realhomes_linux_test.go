@@ -393,9 +393,11 @@ func TestRealFirecrackerWorkspacesMountTheirOwnersHomesAndNoOneElses(t *testing.
 				GoldenImages: []string{env.image}, MaxVCPU: 2, MaxMemory: config.GiB,
 				// THE AGENT'S VENDOR, as code.claude.com/docs/en/network-config lists it (read
 				// 2026-12-02): without it the agent exits as it starts.
-				Network: &config.WorkspaceNetwork{Egress: &config.TierEgress{Allow: []string{"example.com",
-					"api.anthropic.com", "claude.ai", "claude.com", "platform.claude.com"}}},
-				Homes: &config.HomesConfig{Backend: config.HomesCephFS, CephFS: &homes.cfg},
+				// AND THE AWS CLI'S SIGN-IN SERVICE, whose cache the home persists (#1339).
+				Network: &config.WorkspaceNetwork{Egress: &config.TierEgress{Allow: append([]string{"example.com",
+					"api.anthropic.com", "claude.ai", "claude.com", "platform.claude.com"}, awsSSOHosts...)}},
+				Homes: &config.HomesConfig{Backend: config.HomesCephFS, CephFS: &homes.cfg,
+					Persist: []string{persistedEntry}},
 			}
 		}))
 	stop := s.run(t)
@@ -499,6 +501,19 @@ func TestRealFirecrackerWorkspacesMountTheirOwnersHomesAndNoOneElses(t *testing.
 
 	if out, status := shells["home-b"].run(t, "cat /var/lib/billet/home/claude/probe"); status == "0" {
 		t.Errorf("another owner's workspace reads the first owner's home: %q", out)
+	}
+
+	// A TOOL'S SIGN-IN IN ONE WORKSPACE IS IN ITS OWNER'S OTHER, THROUGH THE HOME, AND NOT IN
+	// ANOTHER OWNER'S (#1339): each start linked ~/.aws/sso into its own home.
+	cached := signInThroughTheHome(t, "home-a", shells["home-a"], "persisted-a")
+	seesTheSignIn(t, "home-a2", shells["home-a2"], "persisted-a", cached)
+	seesNoSignIn(t, "home-b", shells["home-b"], "persisted-a")
+
+	for _, name := range []string{"home-a", "home-a2", "home-b"} {
+		ws := map[string]workspace.Workspace{"home-a": a, "home-a2": a2, "home-b": b}[name]
+		if got := workspaceIn(t, s, ws.ID).HomePersistRefusal; got != "" {
+			t.Errorf("%s records its home persisting nothing (%s)", name, got)
+		}
 	}
 
 	// GUEST ROOT IN A, HOLDING A'S OWN KEY, IS REFUSED B'S HOME through the filesystem and

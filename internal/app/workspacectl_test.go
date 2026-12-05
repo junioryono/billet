@@ -77,6 +77,9 @@ type scriptedWire struct {
 	// tokenUnheldAlways answers every start as token-unsupported, a token or not: a node's
 	// word the controller must weigh against what it sent.
 	tokenUnheldAlways bool
+	// persistUnheld answers every start whose home carried persisted directories as one
+	// whose guest's golden predates their links (#1339): done, the home handed over.
+	persistUnheld bool
 	// clone is what every ask of what became of a clone answers, nil for an answer that
 	// carries none (could-not-tell).
 	clone *nodeapi.CloneOutcome
@@ -220,6 +223,12 @@ func (w *scriptedWire) WorkspaceCommand(ctx context.Context, node string, kind n
 	if w.tokenUnheldAlways && (kind == nodeapi.CommandWorkspaceLaunch || kind == nodeapi.CommandWorkspaceResume ||
 		kind == nodeapi.CommandWorkspaceFork) {
 		res.Workspace.TokenUnsupported = true
+	}
+
+	for _, d := range body.Deliveries {
+		if w.persistUnheld && d.Home != nil && len(d.Home.Persist) > 0 {
+			res.Workspace.HomePersistUnsupported = true
+		}
 	}
 
 	if w.unattempted && (kind == nodeapi.CommandGoldenBuild || kind == nodeapi.CommandWorkspaceLaunch ||

@@ -1898,6 +1898,19 @@ func metadata(spec provider.Spec) (map[string]any, error) {
 		// older than this never receives a home either, which its node refuses the start of.
 		if h := spec.Workspace.Deliveries.Home; h != nil {
 			billet[homeMetadataKey] = h.Kind
+
+			// THE DIRECTORIES THE HOME PERSISTS (#1339), beside it and only with it, encoded as
+			// one string as registry-mirrors is: the guest's start links each from the account's
+			// ~ into the home. An optional key: a golden older than this reads none, and its
+			// launch says so (HomePersistUnsupported).
+			if len(spec.Workspace.HomePersist) > 0 {
+				persist, err := json.Marshal(spec.Workspace.HomePersist)
+				if err != nil {
+					return nil, fmt.Errorf("firecracker: encode the persisted directories of %s: %w", spec.Name, err)
+				}
+
+				billet[homePersistMetadataKey] = string(persist)
+			}
 		}
 
 		// EACH PREVIEW'S URL (#511), which the guest writes where its application can read

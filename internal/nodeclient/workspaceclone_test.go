@@ -146,3 +146,32 @@ func TestAGoldensComponentsAreSaidOnlyOnTheWireThatCarriesThem(t *testing.T) {
 		t.Errorf("at the components' wire answered %+v (%s), want them named", at.Workspace, at.Error)
 	}
 }
+
+// persistlessCompute answers every workspace command done, its home persisting nothing.
+type persistlessCompute struct{ workspaceCompute }
+
+func (persistlessCompute) WorkspaceCommand(context.Context, nodeapi.CommandKind, nodeapi.WorkspaceCommand,
+	bool,
+) nodeapi.CommandResult {
+	return nodeapi.CommandResult{OK: true, Workspace: &nodeapi.WorkspaceResult{HomePersistUnsupported: true}}
+}
+
+// A HOME THAT PERSISTS NOTHING IS SAID ONLY ON THE WIRE THAT CARRIES IT (#1339): a plane below
+// it would refuse the whole answer, so the field is left out there, the start still done.
+func TestAHomeThatPersistsNothingIsSaidOnlyOnTheWireThatCarriesIt(t *testing.T) {
+	t.Parallel()
+
+	cmd := nodeapi.Command{ID: "l1", Kind: nodeapi.CommandWorkspaceLaunch,
+		Workspace: &nodeapi.WorkspaceCommand{Compute: strings.Repeat("a", 32)}}
+
+	below := execute(t.Context(), &persistlessCompute{}, cmd, false, nodeapi.VersionHomePersist-1)
+	if !below.OK || below.Workspace == nil || below.Workspace.HomePersistUnsupported {
+		t.Errorf("below the persisted directories' wire answered %+v (%s), want done and nothing said",
+			below.Workspace, below.Error)
+	}
+
+	at := execute(t.Context(), &persistlessCompute{}, cmd, false, nodeapi.VersionHomePersist)
+	if !at.OK || at.Workspace == nil || !at.Workspace.HomePersistUnsupported {
+		t.Errorf("at the persisted directories' wire answered %+v (%s), want it said", at.Workspace, at.Error)
+	}
+}

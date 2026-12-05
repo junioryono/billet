@@ -473,6 +473,7 @@ type Workspace struct {
 	ConversationHome    string
 	ResumeHome          string
 	HomeUnsettled       string
+	HomePersistRefusal  string
 }
 
 type WorkspaceCompute struct {
