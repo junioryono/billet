@@ -95,6 +95,92 @@ func (n Network) Within(ceiling Network) error {
 	return n.portsWithin(ceiling)
 }
 
+// BuildWithin refuses an application's build (#518) that reaches anything ceiling does not:
+// its own list as Within holds a workspace's, and each registry it names (#1513), every one of
+// whose hosts must be covered as a listed host is, unless ceiling is full, which covers every
+// one, or adds the package managers' hosts and they hold each of the registry's
+// (config.RegistryCoveredByPackageHosts), which the operator allowed already. A refusal names
+// the registry and the host.
+//
+// THE PACKAGE MANAGERS' COVER IS NOT A BUILD'S WHERE THE OPERATOR DENIES ANY NETWORK (denied):
+// a workspace given those hosts is refused the deny list in its own namespace, and a build's
+// guest is on its node's bridge, where it is not (#1454), so there its registries are held to
+// the list the operator writes, as every name a build lists is.
+func BuildWithin(egress []string, registries []config.Registry, ceiling Network, denied bool) error {
+	if err := (Network{Allow: slices.Clone(egress)}).Within(ceiling); err != nil {
+		return err
+	}
+
+	// THE NAMES FIRST, WHATEVER THE LEVEL: one billet does not name reaches nothing it could hold.
+	for _, r := range registries {
+		if !r.Valid() {
+			return fmt.Errorf("build.registries names %q, which is no registry billet names", r)
+		}
+	}
+
+	switch ceiling.Level.Effective() {
+	case config.EgressFull:
+		return nil
+	case config.EgressNone:
+		if len(registries) > 0 {
+			return fmt.Errorf("build.registries names %s, and server.workspaces.network.egress's level none reaches "+
+				"no registry: set its level limited and allow the registry's hosts, or full", registries[0])
+		}
+	}
+
+	packages := ceiling.PackageManagers && ceiling.Level.Effective() == config.EgressLimited && !denied
+
+	var parsed []config.EgressEntry
+
+	for _, raw := range ceiling.Allow {
+		entry, err := config.ParseEgressEntry(raw)
+		if err != nil {
+			return fmt.Errorf("the configured network: %w", err)
+		}
+
+		parsed = append(parsed, entry)
+	}
+
+	for _, r := range registries {
+		// A REGISTRY NAMED AND WITHOUT HOSTS IS REFUSED, never one passing every list by
+		// reaching nothing it could hold.
+		hosts, ok := config.RegistryHosts(r)
+		if !ok || len(hosts) == 0 {
+			return fmt.Errorf("build.registries names %q, which billet holds no hosts of", r)
+		}
+
+		if packages && config.RegistryCoveredByPackageHosts(r) {
+			continue
+		}
+
+		for _, h := range hosts {
+			e, err := config.ParseEgressEntry(h)
+			if err != nil {
+				return fmt.Errorf("registry %s's host %q is no egress entry: %w", r, h, err)
+			}
+
+			if slices.ContainsFunc(parsed, func(c config.EgressEntry) bool { return c.Covers(e) }) {
+				continue
+			}
+
+			hint := "allow it"
+
+			switch {
+			case config.RegistryCoveredByPackageHosts(r) && !denied:
+				hint += ", or turn on its package_managers"
+			case config.RegistryCoveredByPackageHosts(r) && ceiling.PackageManagers:
+				hint += " (its package_managers covers no build's registry while its deny list names a network, " +
+					"which a build's guest is not refused, #1454)"
+			}
+
+			return fmt.Errorf("build.registries' %s reaches %s, which server.workspaces.network.egress does not: %s",
+				r, h, hint)
+		}
+	}
+
+	return nil
+}
+
 // portsWithin refuses a preview port ceiling does not name.
 func (n Network) portsWithin(ceiling Network) error {
 	for _, port := range n.PreviewPorts {

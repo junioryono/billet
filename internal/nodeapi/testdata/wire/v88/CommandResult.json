@@ -32,7 +32,11 @@
           "fingerprint": "CommandResult.workspace.hold.tokens[0].fingerprint",
           "expires_at": "2059-07-17T20:08:05Z"
         }
-      ]
+      ],
+      "refused": [
+        "CommandResult.workspace.hold.refused[0]"
+      ],
+      "refused_incomplete": true
     },
     "stopped": true,
     "nothing_started": true,

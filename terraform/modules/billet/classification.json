@@ -145,6 +145,10 @@
     "class": "in_place",
     "reason": "the controller's get/put/list grant on its own archive prefix. Updated in place."
   },
+  "aws_iam_role_policy.sealing": {
+    "class": "in_place",
+    "reason": "the controller's use of its sealing keys held in AWS KMS: GenerateDataKey, Encrypt and Decrypt on exactly those keys. Updated in place; an identity policy is evaluated per request, so a change applies to the next open and stops nothing."
+  },
   "aws_iam_role_policy.builder": {
     "class": "in_place",
     "reason": "the AMI builder's grant on the node role. `billet ami build` is an operator command run deliberately, not something a running job depends on, so removing it mid-flight fails the next build rather than a lease that is already open — and an identity policy is evaluated per request, so a build in progress would lose it too. Nothing on a host stops."

@@ -11,3 +11,8 @@ GoldenHold.tokens tag omitempty
 GoldenHold.tokens slice
 GoldenHold.tokens[].fingerprint string
 GoldenHold.tokens[].expires_at time
+GoldenHold.refused tag omitempty
+GoldenHold.refused slice
+GoldenHold.refused[] string
+GoldenHold.refused_incomplete tag omitempty
+GoldenHold.refused_incomplete bool

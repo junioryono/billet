@@ -350,6 +350,9 @@ Command.workspace.application.commit string
 Command.workspace.application.digest string
 Command.workspace.application.repository string
 Command.workspace.application.repository_id int64
+Command.workspace.application.build_hosts tag omitempty
+Command.workspace.application.build_hosts slice
+Command.workspace.application.build_hosts[] string
 Command.workspace.cleared_tokens tag omitempty
 Command.workspace.cleared_tokens slice
 Command.workspace.cleared_tokens[].fingerprint string

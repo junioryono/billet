@@ -209,3 +209,8 @@ output "homes_mount_target_ips" {
   description = "The homes' mount targets, which every workspace node's tunnel must reach on TCP 2049; empty when enable_homes is off."
   value       = var.enable_homes ? module.homes[0].mount_target_ips : []
 }
+
+output "sealing_role_name" {
+  description = "The IAM role the grant for the sealing keys held in AWS KMS is attached to, or empty. In this root it is fleet-ec2's node role, the identity the co-located controller runs with."
+  value       = module.control_plane.sealing_role_name
+}

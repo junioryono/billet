@@ -9,5 +9,9 @@
       "fingerprint": "GoldenHold.tokens[0].fingerprint",
       "expires_at": "2051-11-12T04:09:55Z"
     }
-  ]
+  ],
+  "refused": [
+    "GoldenHold.refused[0]"
+  ],
+  "refused_incomplete": true
 }

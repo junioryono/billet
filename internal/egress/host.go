@@ -3323,6 +3323,43 @@ func (h *Host) Take(key string) (Record, bool) {
 	return rec, ok
 }
 
+// Refused is what a guest's resolver has refused it so far (#1513), most asked first, and
+// whether that is a lower bound, read without detaching it: a running guest's from its
+// recorder, or a detached one's from the record kept for it, which stays to be taken. A guest
+// whose rules this process found or lost has a recorder that says it did not watch from the
+// start, so its names are a lower bound. False is could-not-tell, never nothing refused: a
+// guest not attached here, one whose rules were found with nothing to record them, or one
+// between its detach and its record's keeping.
+func (h *Host) Refused(key string) ([]Refused, bool, bool) {
+	// ITS RECORDER READ UNDER mu, where every write of a live guest's is: a detach writes one
+	// only once it has taken the guest out of live. A KEPT RECORD IS CLONED UNDER IT TOO, so a
+	// Take after it hands its caller an array nothing here still reads.
+	h.mu.Lock()
+	a := h.live[key]
+
+	var rec *recorder
+	if a != nil {
+		rec = a.rec
+	}
+
+	kept, held := h.done[key]
+	if held {
+		kept.Refused = slices.Clone(kept.Refused)
+	}
+	h.mu.Unlock()
+
+	switch {
+	case rec != nil:
+		names, incomplete := rec.refusedNow()
+
+		return names, incomplete, true
+	case a == nil && held:
+		return kept.Refused, kept.Incomplete, true
+	default:
+		return nil, false, false
+	}
+}
+
 // Forget drops what a guest's rules saw, for a guest no report is owed for.
 func (h *Host) Forget(key string) {
 	h.mu.Lock()

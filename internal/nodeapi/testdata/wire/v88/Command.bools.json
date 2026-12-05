@@ -306,7 +306,10 @@
         "commit": "Command.workspace.application.commit",
         "digest": "Command.workspace.application.digest",
         "repository": "Command.workspace.application.repository",
-        "repository_id": 699083057
+        "repository_id": 699083057,
+        "build_hosts": [
+          "Command.workspace.application.build_hosts[0]"
+        ]
       },
       "cleared_tokens": [
         {
@@ -652,7 +655,10 @@
         "commit": "Command.workspace.application.commit",
         "digest": "Command.workspace.application.digest",
         "repository": "Command.workspace.application.repository",
-        "repository_id": 699083057
+        "repository_id": 699083057,
+        "build_hosts": [
+          "Command.workspace.application.build_hosts[0]"
+        ]
       },
       "cleared_tokens": [
         {
@@ -997,7 +1003,10 @@
         "commit": "Command.workspace.application.commit",
         "digest": "Command.workspace.application.digest",
         "repository": "Command.workspace.application.repository",
-        "repository_id": 699083057
+        "repository_id": 699083057,
+        "build_hosts": [
+          "Command.workspace.application.build_hosts[0]"
+        ]
       },
       "cleared_tokens": [
         {
@@ -1342,7 +1351,10 @@
         "commit": "Command.workspace.application.commit",
         "digest": "Command.workspace.application.digest",
         "repository": "Command.workspace.application.repository",
-        "repository_id": 699083057
+        "repository_id": 699083057,
+        "build_hosts": [
+          "Command.workspace.application.build_hosts[0]"
+        ]
       },
       "cleared_tokens": [
         {
@@ -1687,7 +1699,10 @@
         "commit": "Command.workspace.application.commit",
         "digest": "Command.workspace.application.digest",
         "repository": "Command.workspace.application.repository",
-        "repository_id": 699083057
+        "repository_id": 699083057,
+        "build_hosts": [
+          "Command.workspace.application.build_hosts[0]"
+        ]
       },
       "cleared_tokens": [
         {
@@ -2032,7 +2047,10 @@
         "commit": "Command.workspace.application.commit",
         "digest": "Command.workspace.application.digest",
         "repository": "Command.workspace.application.repository",
-        "repository_id": 699083057
+        "repository_id": 699083057,
+        "build_hosts": [
+          "Command.workspace.application.build_hosts[0]"
+        ]
       },
       "cleared_tokens": [
         {
@@ -2378,7 +2396,10 @@
         "commit": "Command.workspace.application.commit",
         "digest": "Command.workspace.application.digest",
         "repository": "Command.workspace.application.repository",
-        "repository_id": 699083057
+        "repository_id": 699083057,
+        "build_hosts": [
+          "Command.workspace.application.build_hosts[0]"
+        ]
       },
       "cleared_tokens": [
         {
@@ -2723,7 +2744,10 @@
         "commit": "Command.workspace.application.commit",
         "digest": "Command.workspace.application.digest",
         "repository": "Command.workspace.application.repository",
-        "repository_id": 699083057
+        "repository_id": 699083057,
+        "build_hosts": [
+          "Command.workspace.application.build_hosts[0]"
+        ]
       },
       "cleared_tokens": [
         {
@@ -3068,7 +3092,10 @@
         "commit": "Command.workspace.application.commit",
         "digest": "Command.workspace.application.digest",
         "repository": "Command.workspace.application.repository",
-        "repository_id": 699083057
+        "repository_id": 699083057,
+        "build_hosts": [
+          "Command.workspace.application.build_hosts[0]"
+        ]
       },
       "cleared_tokens": [
         {
@@ -3413,7 +3440,10 @@
         "commit": "Command.workspace.application.commit",
         "digest": "Command.workspace.application.digest",
         "repository": "Command.workspace.application.repository",
-        "repository_id": 699083057
+        "repository_id": 699083057,
+        "build_hosts": [
+          "Command.workspace.application.build_hosts[0]"
+        ]
       },
       "cleared_tokens": [
         {
@@ -3758,7 +3788,10 @@
         "commit": "Command.workspace.application.commit",
         "digest": "Command.workspace.application.digest",
         "repository": "Command.workspace.application.repository",
-        "repository_id": 699083057
+        "repository_id": 699083057,
+        "build_hosts": [
+          "Command.workspace.application.build_hosts[0]"
+        ]
       },
       "cleared_tokens": [
         {
@@ -4103,7 +4136,10 @@
         "commit": "Command.workspace.application.commit",
         "digest": "Command.workspace.application.digest",
         "repository": "Command.workspace.application.repository",
-        "repository_id": 699083057
+        "repository_id": 699083057,
+        "build_hosts": [
+          "Command.workspace.application.build_hosts[0]"
+        ]
       },
       "cleared_tokens": [
         {
@@ -4449,7 +4485,10 @@
         "commit": "Command.workspace.application.commit",
         "digest": "Command.workspace.application.digest",
         "repository": "Command.workspace.application.repository",
-        "repository_id": 699083057
+        "repository_id": 699083057,
+        "build_hosts": [
+          "Command.workspace.application.build_hosts[0]"
+        ]
       },
       "cleared_tokens": [
         {
@@ -4795,7 +4834,10 @@
         "commit": "Command.workspace.application.commit",
         "digest": "Command.workspace.application.digest",
         "repository": "Command.workspace.application.repository",
-        "repository_id": 699083057
+        "repository_id": 699083057,
+        "build_hosts": [
+          "Command.workspace.application.build_hosts[0]"
+        ]
       },
       "cleared_tokens": [
         {
@@ -5141,7 +5183,10 @@
         "commit": "Command.workspace.application.commit",
         "digest": "Command.workspace.application.digest",
         "repository": "Command.workspace.application.repository",
-        "repository_id": 699083057
+        "repository_id": 699083057,
+        "build_hosts": [
+          "Command.workspace.application.build_hosts[0]"
+        ]
       },
       "cleared_tokens": [
         {
@@ -5486,7 +5531,10 @@
         "commit": "Command.workspace.application.commit",
         "digest": "Command.workspace.application.digest",
         "repository": "Command.workspace.application.repository",
-        "repository_id": 699083057
+        "repository_id": 699083057,
+        "build_hosts": [
+          "Command.workspace.application.build_hosts[0]"
+        ]
       },
       "cleared_tokens": [
         {
@@ -5832,7 +5880,10 @@
         "commit": "Command.workspace.application.commit",
         "digest": "Command.workspace.application.digest",
         "repository": "Command.workspace.application.repository",
-        "repository_id": 699083057
+        "repository_id": 699083057,
+        "build_hosts": [
+          "Command.workspace.application.build_hosts[0]"
+        ]
       },
       "cleared_tokens": [
         {
@@ -6178,7 +6229,10 @@
         "commit": "Command.workspace.application.commit",
         "digest": "Command.workspace.application.digest",
         "repository": "Command.workspace.application.repository",
-        "repository_id": 699083057
+        "repository_id": 699083057,
+        "build_hosts": [
+          "Command.workspace.application.build_hosts[0]"
+        ]
       },
       "cleared_tokens": [
         {
@@ -6523,7 +6577,10 @@
         "commit": "Command.workspace.application.commit",
         "digest": "Command.workspace.application.digest",
         "repository": "Command.workspace.application.repository",
-        "repository_id": 699083057
+        "repository_id": 699083057,
+        "build_hosts": [
+          "Command.workspace.application.build_hosts[0]"
+        ]
       },
       "cleared_tokens": [
         {
@@ -6869,7 +6926,10 @@
         "commit": "Command.workspace.application.commit",
         "digest": "Command.workspace.application.digest",
         "repository": "Command.workspace.application.repository",
-        "repository_id": 699083057
+        "repository_id": 699083057,
+        "build_hosts": [
+          "Command.workspace.application.build_hosts[0]"
+        ]
       },
       "cleared_tokens": [
         {
@@ -7215,7 +7275,10 @@
         "commit": "Command.workspace.application.commit",
         "digest": "Command.workspace.application.digest",
         "repository": "Command.workspace.application.repository",
-        "repository_id": 699083057
+        "repository_id": 699083057,
+        "build_hosts": [
+          "Command.workspace.application.build_hosts[0]"
+        ]
       },
       "cleared_tokens": [
         {
@@ -7562,7 +7625,10 @@
         "commit": "Command.workspace.application.commit",
         "digest": "Command.workspace.application.digest",
         "repository": "Command.workspace.application.repository",
-        "repository_id": 699083057
+        "repository_id": 699083057,
+        "build_hosts": [
+          "Command.workspace.application.build_hosts[0]"
+        ]
       },
       "cleared_tokens": [
         {

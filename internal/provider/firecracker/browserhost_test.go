@@ -314,7 +314,7 @@ func TestABrowserForkNeverProvedIsRestoredAfresh(t *testing.T) {
 // A BROWSER SESSION'S FORK THIS PROCESS DOES NOT SERVE AS THE FULL WORKSPACE ITS START ASKS IS
 // RESTORED AFRESH (#1469): one started with another deny list, or whose rules this process does
 // not hold (an older node process's, started open), is never answered as the start a plane at
-// wire 88 asks; one it serves so is only finished.
+// wire 89 asks; one it serves so is only finished.
 func TestABrowserForkNotServedAsAFullWorkspaceIsRestoredAfresh(t *testing.T) {
 	t.Parallel()
 
