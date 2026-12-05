@@ -595,6 +595,45 @@ func TestAReportStreamAsksForAReportAlone(t *testing.T) {
 	stillRunning(t, h)
 }
 
+// AN OWNER'S START OF THE AGENT IS THE ONE THING ITS STREAM ASKS (#1462): its request, or its
+// restart's, written once, and the guest's answer handed back unread; nothing is frozen.
+func TestAnAgentStartStreamAsksTheStartAlone(t *testing.T) {
+	t.Parallel()
+
+	for _, restart := range []bool{false, true} {
+		h, g, _ := checkoutGuestHarness(t, guestcheckout.Report{State: guestcheckout.Saved})
+
+		stream, err := h.p.OpenAgentStart(t.Context(), theInstance, restart)
+		if err != nil {
+			t.Fatalf("OpenAgentStart: %v", err)
+		}
+
+		// A GUEST GIVEN NO STARTER answers no agent, which is what this stream hands back, unread.
+		rep, err := guestcheckout.ReadReport(bufio.NewReader(stream))
+		if err != nil || rep.State != guestcheckout.Unsettled || rep.Why != guestcheckout.WhyNoAgent {
+			t.Fatalf("the start's answer read %+v, %v", rep, err)
+		}
+
+		_ = stream.Close()
+
+		want := guestcheckout.RequestStartAgent
+		if restart {
+			want = guestcheckout.RequestRestartAgent
+		}
+
+		if requests, frozen := g.asked(); len(requests) != 1 || requests[0] != want || frozen != 0 {
+			t.Fatalf("the guest was asked %q and froze %d times, want %q once", requests, frozen, want)
+		}
+
+		stillRunning(t, h)
+	}
+
+	h, _ := checkoutHarness(t)
+	if _, err := h.p.OpenAgentStart(t.Context(), theInstance, false); err == nil {
+		t.Fatal("an agent's start reached a jail that is no workspace's running VMM")
+	}
+}
+
 // recorded is hasRecord, failing the test on an error.
 func recorded(t *testing.T, j jail, name string) bool {
 	t.Helper()

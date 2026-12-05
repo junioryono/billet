@@ -374,3 +374,51 @@ func TestReadRecordFollowsNoLinkAndWaitsOnNoFIFO(t *testing.T) {
 		t.Errorf("a directory in the record's place: ReadRecord = %s, want %s", rec.State, StateUnknown)
 	}
 }
+
+// AN OWNER'S START IS NAMED WITH ITS OUTCOME, OR NOT AT ALL (#1462): both members, beside any
+// session, its identity 32 lower-case hexadecimal digits and its outcome from the closed set;
+// and the longest answer the service writes, both among it, fits one line and reads back.
+func TestAnOwnersStartIsHeldToItsShape(t *testing.T) {
+	t.Parallel()
+
+	request := strings.Repeat("9c", 16)
+
+	for _, outcome := range []string{StartStarting, StartStarted, StartEnded, StartNotStarted, StartUnknown} {
+		for _, session := range []Session{SessionUp, SessionDown, SessionUnknown, SessionExited} {
+			a := Answer{Session: session, State: StateNone, StartRequest: request, StartOutcome: outcome}
+			if session == SessionExited {
+				a.Exit = ExitStopped
+			}
+
+			if err := a.Check(); err != nil {
+				t.Errorf("Check(%+v) = %v, want nil", a, err)
+			}
+		}
+	}
+
+	for _, bad := range []Answer{
+		{Session: SessionUp, State: StateNone, StartRequest: request},
+		{Session: SessionUp, State: StateNone, StartOutcome: StartStarted},
+		{Session: SessionUp, State: StateNone, StartRequest: request, StartOutcome: "done"},
+		{Session: SessionUp, State: StateNone, StartRequest: strings.ToUpper(request), StartOutcome: StartStarted},
+		{Session: SessionUp, State: StateNone, StartRequest: request[:31], StartOutcome: StartStarted},
+	} {
+		if err := bad.Check(); !errors.Is(err, ErrMalformed) {
+			t.Errorf("Check(%+v) = %v, want ErrMalformed", bad, err)
+		}
+	}
+
+	longest := Answer{Session: SessionRestarting, State: StateFinished, Event: EventUserPromptSubmit,
+		At: "2026-12-04T09:00:00Z", Exit: ExitUnknown, Restarts: MaxRestarts, StartRequest: request,
+		StartOutcome: StartNotStarted}
+
+	line, err := longest.encode()
+	if err != nil {
+		t.Fatalf("the longest answer was not written: %v", err)
+	}
+
+	got, err := ReadAnswer(strings.NewReader(string(line)))
+	if err != nil || got != longest {
+		t.Fatalf("the longest answer read back as %+v (%v)", got, err)
+	}
+}

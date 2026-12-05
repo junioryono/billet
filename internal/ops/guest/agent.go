@@ -118,6 +118,10 @@ type agentStartConfig struct {
 	// start leaves the prompt, root's, for the agent's own command to read; billet is this
 	// binary, which reads it.
 	prompt, permissionMode, promptFile, billet string
+	// owner is a start its workspace's owner asked (#1462), each of whose attempts is named in
+	// lineage, root's, before it is recorded, so the supervisor takes it up as a new lineage.
+	owner   bool
+	lineage string
 }
 
 // defaultAgentPrompt is where a start leaves its scheduled run's prompt, root's, for the
@@ -480,13 +484,15 @@ func agentStart(ctx context.Context, env cli.Env, args []string) error {
 		"where a scheduled run's prompt is left for the agent's command, root's")
 	restart := fs.String("restart", "", "the restart the agent's supervisor asks, root's: a resume of its "+
 		"conversation, only while the attempt it names is the one recorded")
+	fs.StringVar(&c.lineage, "lineage", defaultAgentLineage,
+		"where an owner's start names each attempt it begins, root's, for the supervisor")
 
 	if err := cli.Parse(fs, args); err != nil {
 		return err
 	}
 
-	if !filepath.IsAbs(c.attempt) || !filepath.IsAbs(c.promptFile) {
-		return errors.New("--attempt and --prompt-file are absolute paths")
+	if !filepath.IsAbs(c.attempt) || !filepath.IsAbs(c.promptFile) || !filepath.IsAbs(c.lineage) {
+		return errors.New("--attempt, --prompt-file and --lineage are absolute paths")
 	}
 
 	// THIS BINARY, which reads a scheduled run's prompt for the agent's command (#1321).
@@ -541,6 +547,12 @@ func agentStart(ctx context.Context, env cli.Env, args []string) error {
 		bound += agentEndWait
 	}
 
+	// AN OWNER'S RESTART WAITS FOR THE SESSION IT ENDS (#1462), the agent's own escalation and all,
+	// beside its start's bound.
+	if early.Owner && early.Stop {
+		bound += agentStopWait
+	}
+
 	ctx, cancel := context.WithTimeout(ctx, bound)
 	defer cancel()
 
@@ -562,6 +574,12 @@ func agentStart(ctx context.Context, env cli.Env, args []string) error {
 		if c, ticket, err = restartOf(c, *restart, startRoots); err != nil {
 			return err
 		}
+	} else if owned, taken, ok := ownersStart(c, ownerTicket, startRoots); ok {
+		// THE UNIT'S START AN OWNER ASKED (#1462), of a unit that was not running: taken up as the
+		// owner's ticket says, a resume of its conversation, only while the attempt it names is the
+		// one recorded. Any other ticket is a reload's alone, and a spent one names an attempt no
+		// longer recorded.
+		c, ticket = owned, taken
 	}
 
 	// NOT WHILE ITS HOME IS SETTLED FOR A STOP (#1316): a start queued at boot that runs after
@@ -639,6 +657,14 @@ func startAdmitted(ctx context.Context, env cli.Env, c agentStartConfig, ticket 
 
 	if err := os.Chmod(c.state, 0o700); err != nil {
 		return fmt.Errorf("hold %s to 0700: %w", c.state, err)
+	}
+
+	// AN OWNER'S RESTART ENDS THE SESSION THAT RUNS FIRST (#1462), and starts nothing until its
+	// agent is proved ended: two agents are never on one conversation.
+	if ticket.Owner && ticket.Stop {
+		if err := endSession(ctx, c, account, environment, ticket.Attempt); err != nil {
+			return err
+		}
 	}
 
 	// A SETTLE'S RESTART WAITS OUT THE AGENT ITS SETTLE ENDED (#1463), whose end its own bound may
@@ -831,6 +857,16 @@ func beginAttempt(ctx context.Context, c agentStartConfig, warn io.Writer) (agen
 
 	a := agentAttempt{id: fmt.Sprintf("%x", raw), conversation: c.conversation}
 
+	// AN OWNER'S ATTEMPT IS NAMED BEFORE IT IS RECORDED (#1462), so the supervisor never sees it
+	// without knowing it began a new lineage. A name that cannot be written costs the agent
+	// nothing: its supervisor counts on, as for a start by hand.
+	if c.owner {
+		if err := writeRootRecord(c.lineage, agentLineage{Attempt: a.id, Owner: true}); err != nil {
+			_, _ = fmt.Fprintf(warn, "the owner's attempt was not named for the agent's supervisor, which "+
+				"counts its restarts on: %v\n", err)
+		}
+	}
+
 	// ROOT'S ALONE, in /run/billet, which only root may write: the account the agent runs as
 	// cannot name the attempt the service answers for.
 	if _, err := (durablefile.Installer{}).Install(filepath.Dir(c.attempt), filepath.Base(c.attempt), 0o644,
@@ -984,6 +1020,9 @@ func restartOf(c agentStartConfig, path string, roots func(iofs.FileInfo) bool) 
 		return c, r, fmt.Errorf("read the agent's restart: %w", err)
 	}
 
+	// AN OWNER'S START IS THE OWNER'S, its attempts a lineage of their own (#1462).
+	c.owner = r.Owner
+
 	// THE ATTEMPT IT NAMES, or none where it names none and none is recorded: a settle's restart of
 	// a start the settle held back before it recorded one.
 	now, err := readAttempt(c.attempt, roots)
@@ -1008,18 +1047,18 @@ func restartOf(c agentStartConfig, path string, roots func(iofs.FileInfo) bool) 
 		}
 	}
 
-	// A SETTLE'S RESTART OF A BEGIN WHOSE AGENT NEVER RAN (#1463), the settle having ended its start
-	// before any hook of the agent's recorded anything, begins as its request says, a scheduled
-	// run's prompt and all: the agent was never asked it. A record that cannot be looked up may be
-	// one, and a prompt is never asked twice.
-	if r.Settle && r.Attempt != "" && c.conversation != "" && c.prompt != "" && !c.resume {
+	// A SETTLE'S OR AN OWNER'S RESTART OF A BEGIN WHOSE AGENT NEVER RAN (#1463, #1462), the start
+	// having ended before any hook of the agent's recorded anything, begins as its request says, a
+	// scheduled run's prompt and all: the agent was never asked it. A record that cannot be looked
+	// up may be one, and a prompt is never asked twice.
+	if (r.Settle || r.Owner) && r.Attempt != "" && c.conversation != "" && c.prompt != "" && !c.resume {
 		if _, err := os.Lstat(filepath.Join(c.state, recordName(r.Attempt))); errors.Is(err, os.ErrNotExist) {
 			return c, r, nil
 		}
 	}
 
 	switch {
-	case c.conversation == "" && r.Settle:
+	case c.conversation == "" && (r.Settle || r.Owner):
 		c.prompt = ""
 
 		return c, r, nil
@@ -1389,14 +1428,17 @@ func agentServe(ctx context.Context, env cli.Env, args []string) error {
 	fs.StringVar(&c.attempt, "attempt", defaultAgentAttempt, "where the agent's start records its attempt, root's")
 	fs.StringVar(&c.supervision, "supervision", defaultAgentSupervision,
 		"where the agent's supervisor records what it decided, root's")
+	fs.StringVar(&c.ownerStart, "owner-start", defaultAgentOwnerStart,
+		"where the last start its owner asked, and what became of it, is recorded, root's")
 
 	if err := cli.Parse(fs, args); err != nil {
 		return err
 	}
 
 	if !filepath.IsAbs(c.state) || !filepath.IsAbs(c.cgroup) || !filepath.IsAbs(c.attempt) ||
-		!filepath.IsAbs(c.supervision) {
-		return errors.New("billet guest agent serve: --state, --cgroup, --attempt and --supervision are absolute paths")
+		!filepath.IsAbs(c.supervision) || !filepath.IsAbs(c.ownerStart) {
+		return errors.New("billet guest agent serve: --state, --cgroup, --attempt, --supervision and " +
+			"--owner-start are absolute paths")
 	}
 
 	ctx, stop := signal.NotifyContext(ctx, syscall.SIGTERM, syscall.SIGINT)
@@ -1415,8 +1457,9 @@ func agentServe(ctx context.Context, env cli.Env, args []string) error {
 type agentServeConfig struct {
 	state, cgroup, attempt string
 	// supervision is the supervisor's record (#1391), root's: what it decided of an attempt
-	// whose agent ended.
-	supervision string
+	// whose agent ended; ownerStart the last start its owner asked (#1462), root's, and what
+	// became of it, none when empty.
+	supervision, ownerStart string
 	// isCgroup2 judges the slice of an absent unit, and readEvents reads a present unit's
 	// events once its descriptor is held to cgroup2 (readCgroupEvents).
 	isCgroup2  func(dir string) (bool, error)
@@ -1442,15 +1485,23 @@ const defaultAgentCgroup = "/sys/fs/cgroup/system.slice/billet-guest-coding-agen
 // while that attempt ran.
 func agentAnswer(c agentServeConfig) func(context.Context) guestagentstate.Answer {
 	return func(context.Context) guestagentstate.Answer {
+		// THE LAST START ITS OWNER ASKED, beside whatever else is answered (#1462), READ BEFORE THE
+		// SESSION: an outcome is never answered beside a session read before it was recorded.
+		request, outcome := ownerStartOf(c.ownerStart, c.rootOnly, time.Now())
+
 		// ONCE AGAIN AT MOST: a new attempt recorded while its predecessor was read leaves
 		// that read nobody's, and it is made again of the new one.
-		for range 2 {
-			if a, held := c.answerOnce(); held {
-				return a
+		a, held := c.answerOnce()
+		if !held {
+			if a, held = c.answerOnce(); !held {
+				a = guestagentstate.Answer{Session: guestagentstate.SessionUnknown,
+					State: guestagentstate.StateUnknown}
 			}
 		}
 
-		return guestagentstate.Answer{Session: guestagentstate.SessionUnknown, State: guestagentstate.StateUnknown}
+		a.StartRequest, a.StartOutcome = request, outcome
+
+		return a
 	}
 }
 

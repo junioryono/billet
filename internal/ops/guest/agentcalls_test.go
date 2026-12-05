@@ -81,3 +81,54 @@ func TestTheAgentsCommandsUseTheirCheckedPieces(t *testing.T) {
 		t.Errorf("billet guest agent does not run its exec as the wrapper, or has no supervise:\n%s", dispatch)
 	}
 }
+
+// AN OWNER'S START USES ITS CHECKED PIECES (#1462), where a unit test cannot reach the call: the
+// unit's start takes up an owner's ticket only under the start's lock and before the settle's
+// marker is read; an owner's restart ends the session before it asks whether one runs; the checkout
+// service is given the guest's own starter, which judges with the kernel's, the filesystem's and
+// systemd's answers; and the exec kills a hung agent past its time.
+func TestAnOwnersStartUsesItsCheckedPieces(t *testing.T) {
+	t.Parallel()
+
+	start := agentStartBody(t)
+
+	lock, owners, marker := strings.Index(start, "lockAgentStart(ctx, c.attempt)"),
+		strings.Index(start, "ownersStart(c, ownerTicket, startRoots)"), strings.Index(start, "guestcheckout.HoldStart(")
+	if lock < 0 || owners < 0 || marker < 0 || lock > owners || owners > marker {
+		t.Errorf("agentStart does not take up an owner's ticket under its lock and before the settle's marker "+
+			"(lock %d, owner's %d, marker %d)", lock, owners, marker)
+	}
+
+	admitted := bodyOf(t, "agent.go", "func startAdmitted(")
+
+	ends, running := strings.Index(admitted, "endSession(ctx, c, account, environment, ticket.Attempt)"),
+		strings.Index(admitted, "running, err := agentRunning(ctx, c, account, environment)")
+	if ends < 0 || running < 0 || ends > running || !strings.Contains(admitted, "if ticket.Owner && ticket.Stop {") {
+		t.Errorf("startAdmitted does not end an owner's restart's session before it asks whether one runs:\n%s",
+			admitted)
+	}
+
+	serve := bodyOf(t, "checkout.go", "func checkoutServe(")
+	if !strings.Contains(serve, "starter := newAgentOwner(*systemctl, *agentUnit, env.Stderr)") ||
+		!strings.Contains(serve, "Starter: starter,") {
+		t.Errorf("checkoutServe does not give its service the guest's starter:\n%s", serve)
+	}
+
+	owner := bodyOf(t, "agentowner.go", "func newAgentOwner(")
+	for _, piece := range []string{"settle: newAgentSettle(systemctl, unit)", "isCgroup2: isCgroup2",
+		"readEvents: readCgroupEvents", "rootOnly: rootOnly}", "startUnit: u.start", "now: time.Now"} {
+		if !strings.Contains(owner, piece) {
+			t.Errorf("newAgentOwner does not judge with %q:\n%s", piece, owner)
+		}
+	}
+
+	if run := bodyOf(t, "agentexec.go", "func runAgent("); !strings.Contains(run, "stop, stopGrace, killGrace)") {
+		t.Errorf("the exec does not kill a hung agent past its time:\n%s", run)
+	}
+
+	// THE STATE SERVICE ANSWERS THE OWNER'S START FROM ITS OWN RECORD.
+	if serve := bodyOf(t, "agent.go", "func agentServe("); !strings.Contains(serve,
+		`fs.StringVar(&c.ownerStart, "owner-start", defaultAgentOwnerStart,`) {
+		t.Errorf("agentServe does not read the owner's start where it is recorded:\n%s", serve)
+	}
+}
